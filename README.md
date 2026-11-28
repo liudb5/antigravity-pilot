@@ -11,13 +11,14 @@
    - 右侧控制面板基于 Antigravity 原生 **MCP App（`stdio` 通道 + `ui://` 单文件资源）** 运行，**不监听任何 HTTP 端口**，受隔离 iframe `default-src 'none'` CSP 物理禁止外联。
    - 内置 AST + HTML 静态隐私审计工具，可随时一键自检验证零外联。
 
-2. **解决“不知道选哪种模式”的五级自动路由 + 专属首行徽章**
+2. **解决“不知道选哪种模式”的五级自动路由 + 执行前实时徽章**
    - **⚡ L0 直出**：问答、只读排查、1–2 文件微调（≤ 30 行）→ 直接处理。
    - **🧭 L1 澄清（等价 `/grill-me`）**：需求模糊或关键约束缺失 → 集中选择题对齐。
    - **🗺️ L2 规划（等价 `/plan`）**：≥ 3 文件或高风险改动 → 先出计划等待批准。
    - **🧩 L3 多 Agent 编排**：自动按 `L1(flash_lite)` / `L2(flash)` / `L3(pro)` / `L4(inherit)` 调度内置 6 大 `pilot-*` 专家子 Agent，严格隔离文件所有权；超大型并行任务提示切 `/swarm`。
    - **🛡️ L4 攻坚与熔断（等价 `/boost` 引导）**：疑难故障或连续失败达到阈值 → 立即锁写切只读诊断。
-   - **零 Token 实时 Hook 状态条**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）在对话中实时展示预判模式徽章、单轮口头覆写及锁状态，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**，可在面板随时切换显示频率。
+   - **执行前实时亮牌 + 最终确认**：需要调用工具时，首轮同步通过 `update_focus` 展示带模式徽章的实时状态条（长任务可附前置短播报），避免等到执行结束才知道所选轨道；最终回复首行输出最终确认徽章。
+   - **零 Token 实时 Hook 状态条**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）注入预判模式徽章、单轮口头覆写及锁状态，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**（实际即时渲染效果取决于宿主客户端版本对 `PreInvocation` `user_markdown` 的支持）。
 
 3. **确定性本地安全护栏（`hooks.json`）**
    - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/config`、`~/.npmrc`、`~/.pypirc` 等敏感路径。

@@ -185,15 +185,25 @@ def _handle_pre_invocation(
     conv_id = payload.get("conversationId")
     user_input = str(payload.get("lastUserInput") or "")
     initial_steps = payload.get("initialNumSteps")
+    invocation_num = payload.get("invocationNum")
     session = load_session(conv_id, data_dir=data_dir)
 
     input_hash = _hash_input(user_input)
-    steps_changed = (
-        isinstance(initial_steps, int)
-        and initial_steps != session.get("lastTurnInitialSteps")
+    last_invocation = session.get("lastInvocationNum")
+    last_initial_steps = session.get("lastTurnInitialSteps")
+    # 同一用户回合内多次模型调用会递增 invocationNum 与 initialNumSteps；
+    # 仅当输入内容变化，或同一输入下 invocationNum 重启且步数变化时才视为新一轮
+    same_input_new_round = (
+        isinstance(invocation_num, int)
+        and isinstance(last_invocation, int)
+        and invocation_num <= last_invocation
+        and (
+            not isinstance(initial_steps, int)
+            or initial_steps != last_initial_steps
+        )
     )
     is_new_turn = bool(user_input) and (
-        input_hash != session.get("lastTurnInputHash") or steps_changed
+        input_hash != session.get("lastTurnInputHash") or same_input_new_round
     )
     inject_steps: list[dict[str, Any]] = []
     session_dirty = False
@@ -203,6 +213,8 @@ def _handle_pre_invocation(
         session["lastTurnInputHash"] = input_hash
         if isinstance(initial_steps, int):
             session["lastTurnInitialSteps"] = initial_steps
+        if isinstance(invocation_num, int):
+            session["lastInvocationNum"] = invocation_num
         session["retryCount"] = 0
         session["turnOverrides"] = directives
         session["editedSourceFiles"] = []
@@ -242,6 +254,14 @@ def _handle_pre_invocation(
             )
             if notice_md and (notice_mode == "all" or (notice_mode == "events_only" and has_special)):
                 inject_steps.append(_user_markdown_step(notice_md))
+    else:
+        # 同一回合内不重置源码编辑/失败计数，仅同步推进调用游标
+        if isinstance(invocation_num, int) and invocation_num != last_invocation:
+            session["lastInvocationNum"] = invocation_num
+            session_dirty = True
+        if isinstance(initial_steps, int) and initial_steps != last_initial_steps:
+            session["lastTurnInitialSteps"] = initial_steps
+            session_dirty = True
 
     messages: list[str] = []
     overrides = session.get("turnOverrides") or {}
@@ -269,7 +289,7 @@ def _handle_pre_invocation(
     if messages:
         inject_steps.append({"systemMessage": {"systemMessage": "\n".join(messages)}})
 
-    return {"injectSteps": inject_steps} if inject_steps else {}
+    return {"injectSteps": inject_steps, "terminationBehavior": ""} if inject_steps else {}
 
 
 def _handle_pre_tool_use(

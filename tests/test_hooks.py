@@ -642,7 +642,7 @@ class TestHooksEngine(unittest.TestCase):
         self.assertTrue(load_session(conv, data_dir=self.data_dir)["circuitBreakerTripped"])
 
     def test_same_prompt_new_turn_and_policy_injection(self) -> None:
-        """连续相同指令若 initialNumSteps 变化应识别为新回合；guard_only 与 pro_ultra 仅变更时注入一次。"""
+        """同回合 invocationNum 递增不误清状态；新一轮相同指令应识别并重置；策略仅变更时注入一次。"""
         save_config({"routingMode": "guard_only", "accountTier": "pro_ultra"}, data_dir=self.data_dir)
         conv = "c-turn"
 
@@ -651,6 +651,7 @@ class TestHooksEngine(unittest.TestCase):
                 "hookEventName": "PreInvocation",
                 "conversationId": conv,
                 "lastUserInput": "继续",
+                "invocationNum": 1,
                 "initialNumSteps": 4,
             },
             data_dir=self.data_dir,
@@ -664,22 +665,46 @@ class TestHooksEngine(unittest.TestCase):
         self.assertIn("guard_only", joined)
         self.assertIn("/boost", joined)
 
-        # 模拟上一回合产生了重试计数
+        # 模拟同一回合内已改源码并产生了测试失败与重试计数
         sess = load_session(conv, data_dir=self.data_dir)
+        sess["editedSourceFiles"] = ["/repo/a.py"]
+        sess["dirtySinceLastTest"] = True
         sess["retryCount"] = 2
+        sess["consecutiveCmdFailures"] = 1
         save_session(sess, data_dir=self.data_dir)
 
-        # 再次发送完全相同的文本 "继续"，但 initialNumSteps 递增
+        # 同一回合内工具执行后再次触发 PreInvocation（invocationNum=2, initialNumSteps=7）
+        res_same_turn = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "继续",
+                "invocationNum": 2,
+                "initialNumSteps": 7,
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(res_same_turn, {})
+        sess_after_same = load_session(conv, data_dir=self.data_dir)
+        self.assertEqual(sess_after_same["editedSourceFiles"], ["/repo/a.py"])
+        self.assertTrue(sess_after_same["dirtySinceLastTest"])
+        self.assertEqual(sess_after_same["retryCount"], 2)
+        self.assertEqual(sess_after_same["consecutiveCmdFailures"], 1)
+
+        # 下一回合用户再次发送完全相同的文本 "继续"（invocationNum 重置为 1，initialNumSteps 递增）
         res2 = process_hook_event(
             {
                 "hookEventName": "PreInvocation",
                 "conversationId": conv,
                 "lastUserInput": "继续",
+                "invocationNum": 1,
                 "initialNumSteps": 9,
             },
             data_dir=self.data_dir,
         )
-        self.assertEqual(load_session(conv, data_dir=self.data_dir)["retryCount"], 0)
+        sess_new_turn = load_session(conv, data_dir=self.data_dir)
+        self.assertEqual(sess_new_turn["retryCount"], 0)
+        self.assertEqual(sess_new_turn["editedSourceFiles"], [])
         # 策略未变更，不应重复注入 guard_only / pro_ultra 系统提示
         self.assertEqual(res2, {})
 

@@ -34,6 +34,7 @@ DEFAULT_SESSION: dict[str, Any] = {
     "turnOverrides": {},
     "lastTurnInputHash": "",
     "lastTurnInitialSteps": None,
+    "lastInvocationNum": None,
     "lastInjectedPolicyKey": "",
 }
 
