@@ -34,16 +34,16 @@
 
 - **Google Antigravity Desktop / IDE / CLI**
 - **Python 3.8+**
-- 同事直接安装分发包或 Git 仓库**无需安装 Node.js / npm**（单文件面板 `mcp/panel/panel.html` 已预打包）。
+- 直接通过分发包或 Git 仓库安装**无需安装 Node.js / npm**（单文件面板 `mcp/panel/panel.html` 已预打包）。
 
 ---
 
-## 安装方式（团队共享）
+## 安装方式
 
 ### 方式 1：从仓库安装（macOS / Linux）
 
 ```bash
-git clone <内部仓库地址> agy-pilot
+git clone https://github.com/liudb5/antigravity-pilot.git agy-pilot
 cd agy-pilot
 bash ./scripts/install.sh
 ```
@@ -57,22 +57,22 @@ bash ./scripts/install.sh --link
 ### 方式 2：Windows PowerShell 安装
 
 ```powershell
-git clone <内部仓库地址> agy-pilot
+git clone https://github.com/liudb5/antigravity-pilot.git agy-pilot
 cd agy-pilot
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
 > 说明：Windows 环境若仅有 `python` 而无 `python3` 别名，安装脚本会自动将目标目录中的 `hooks.json` 与 `mcp_config.json` 入口适配为 `python`。
 
-### 方式 3：离线 ZIP 包安装（推荐发给同事）
+### 方式 3：离线 ZIP 包安装（适合离线环境或分发）
 
-打包方执行：
+可从 GitHub Releases 下载发布包，或自行执行打包脚本生成离线包：
 
 ```bash
 bash ./scripts/package.sh
 ```
 
-将生成的 `dist/agy-pilot-v1.0.0.zip` 与 `dist/SHA256SUMS.txt` 发给同事；同事解压到 `~/.gemini/config/plugins/agy-pilot/`，或直接用 `agy` CLI 校验并安装：
+获取 `dist/agy-pilot-v1.0.0.zip` 与 `dist/SHA256SUMS.txt` 后，解压到 `~/.gemini/config/plugins/agy-pilot/`，或直接使用 `agy` CLI 校验并安装：
 
 ```bash
 agy plugin validate --strict ./dist/agy-pilot-v1.0.0.zip
@@ -81,9 +81,9 @@ agy plugin install ./dist/agy-pilot-v1.0.0.zip
 
 ---
 
-## 团队项目级共享配置（可选）
+## 项目级共享配置（可选）
 
-在任意业务代码仓库根目录创建 `.agents/agy-pilot.json`，即可让团队成员统一测试门禁与白名单规则：
+在任意代码仓库根目录创建 `.agents/agy-pilot.json`，即可为项目统一测试门禁、路由策略与敏感路径白名单规则（适合个人多项目复用或多人协作）：
 
 ```json
 {
