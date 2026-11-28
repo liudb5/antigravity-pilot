@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""AGY Pilot 统一生命周期 Hook 入口（支持 SessionStart/PreInvocation/PreToolUse/PostToolUse/Stop）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+# 确保无论宿主以何种工作目录调用，都能正确导入同仓库下的 hooks 包
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+from hooks.config import load_config, resolve_data_dir  # noqa: E402
+from hooks.guards import (  # noqa: E402
+    FILE_READ_TOOLS,
+    FILE_SEARCH_TOOLS,
+    FILE_WRITE_TOOLS,
+    MODE_BADGES,
+    check_command_sensitive_read,
+    check_dangerous_command,
+    check_outbound_network,
+    estimate_turn_mode,
+    extract_command_line,
+    extract_file_paths,
+    extract_search_targets,
+    has_masked_exit_code,
+    is_outside_workspace,
+    is_readonly_shell_command,
+    is_sensitive_path,
+    is_source_file,
+    is_test_or_verify_command,
+    normalize_tool_name,
+    parse_turn_directives,
+)
+from hooks.state import (  # noqa: E402
+    append_audit,
+    cleanup_old_sessions,
+    load_session,
+    save_session,
+)
+
+STOP_ALLOW_REASONS: frozenset[str] = frozenset(
+    {
+        "USER_CANCELED",
+        "MAX_INVOCATIONS",
+        "MAX_FORCED_INVOCATIONS",
+        "MAX_TOKEN_BUDGET_EXCEEDED",
+        "TERMINAL_CUSTOM_HOOK",
+        "INJECTED_RESPONSE",
+    }
+)
+
+
+def _hash_input(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _user_markdown_step(markdown_text: str) -> dict[str, Any]:
+    """构造仅渲染给用户的零 Token 提示 step（systemMessage 为空串，模型完全不可见）。"""
+    return {
+        "systemMessage": {
+            "systemMessage": "",
+            "metadata": {"user_markdown": markdown_text},
+        }
+    }
+
+
+def _badge_preference_message(badge_mode: str) -> str | None:
+    """当徽章策略不是默认的 all 时，向模型说明首行徽章显示偏好。"""
+    if badge_mode == "non_trivial":
+        return "[AGY Pilot 徽章策略] 当前仅 L1–L4 任务需要输出回复首行模式徽章，L0 直出模式请省略徽章。"
+    if badge_mode == "off":
+        return "[AGY Pilot 徽章策略] 用户已关闭回复首行模式徽章，请勿在回复开头输出模式徽章。"
+    return None
+
+
+def _policy_messages(config: dict[str, Any]) -> tuple[str, list[str]]:
+    """根据当前路由策略、徽章模式与账号档位生成策略指纹与精简系统指令。"""
+    routing_mode = str(config.get("routingMode", "auto"))
+    badge_mode = str(config.get("routingBadgeMode", "all"))
+    account_tier = str(config.get("accountTier", "free"))
+    policy_key = f"{routing_mode}|{badge_mode}|{account_tier}"
+
+    msgs: list[str] = []
+    if routing_mode == "guard_only":
+        msgs.append(
+            "[AGY Pilot 路由策略] 当前处于 guard_only 模式：仅保留安全护栏，请按常规对话流直接响应，无需强行套用 L0–L4 路由流程或首行徽章。"
+        )
+    else:
+        badge_msg = _badge_preference_message(badge_mode)
+        if badge_msg:
+            msgs.append(badge_msg)
+
+    if account_tier == "pro_ultra":
+        msgs.append(
+            "[AGY Pilot 配额档位] 当前账号为 Pro/Ultra 档位：遇疑难死锁/并发故障或熔断时可主动建议 /boost。"
+        )
+
+    return policy_key, msgs
+
+
+def _build_pre_invocation_notice(
+    mode_key: str,
+    directives: dict[str, Any],
+    session: dict[str, Any],
+    config: dict[str, Any],
+) -> tuple[str, bool]:
+    """构建 PreInvocation 零 Token 实时提示文案，返回 (markdown, has_special_event)。"""
+    tags: list[str] = []
+    has_special_event = False
+
+    if directives.get("skipTests"):
+        tags.append("⏭️ 本轮跳过测试门禁")
+        has_special_event = True
+    if "maxRetries" in directives:
+        tags.append(f"🔁 重试上限={directives['maxRetries']}")
+        has_special_event = True
+    if directives.get("readOnlyOnly"):
+        tags.append("🔒 只读锁定")
+        has_special_event = True
+    if directives.get("skipApproval"):
+        tags.append("⚡ 跳过审批")
+        has_special_event = True
+    if directives.get("isApproval"):
+        tags.append("✅ 已批准执行")
+        has_special_event = True
+
+    if session.get("circuitBreakerTripped"):
+        tags.append("🛡️ 熔断锁激活")
+        has_special_event = True
+    elif session.get("planLockActive") and not session.get("planApproved"):
+        tags.append("🗺️ Plan 锁等待批准")
+        has_special_event = True
+
+    if config.get("deliveryTestGate"):
+        tags.append("🧪 交付测试门禁已开")
+
+    suffix = f" · {' · '.join(tags)}" if tags else ""
+    if config.get("routingMode") == "guard_only":
+        if not has_special_event:
+            return "", False
+        return f"> 🛡️ [AGY Pilot · 仅安全护栏]{suffix}", True
+
+    badge = MODE_BADGES.get(mode_key, MODE_BADGES["L0"])["badge"]
+    return f"> {badge}（预判）· 零外联护栏运行中{suffix}", has_special_event
+
+
+def _handle_session_start(
+    payload: dict[str, Any], config: dict[str, Any], data_dir: Path
+) -> dict[str, Any]:
+    """初始化会话文件、清理过期会话，并按配置注入零 Token 绿盾启动条。"""
+    cleanup_old_sessions(data_dir=data_dir)
+    conv_id = payload.get("conversationId")
+    session = load_session(conv_id, data_dir=data_dir)
+    policy_key, policy_msgs = _policy_messages(config)
+    session["lastInjectedPolicyKey"] = policy_key
+    save_session(session, data_dir=data_dir)
+
+    inject_steps: list[dict[str, Any]] = []
+    if config.get("hookNoticeMode", "all") != "off":
+        routing = config.get("routingMode", "auto")
+        retries = config.get("maxRetries", 3)
+        privacy = config.get("privacyGuardMode", "deny")
+        notice = (
+            f"> 🛡️ **AGY Pilot 已就绪** · 100% 离线零外联"
+            f" · 路由 `{routing}` · 重试上限 `{retries}` · 隐私守卫 `{privacy}`"
+        )
+        inject_steps.append(_user_markdown_step(notice))
+
+    if policy_msgs:
+        inject_steps.append({"systemMessage": {"systemMessage": "\n".join(policy_msgs)}})
+
+    return {"injectSteps": inject_steps} if inject_steps else {}
+
+
+def _handle_pre_invocation(
+    payload: dict[str, Any], config: dict[str, Any], data_dir: Path
+) -> dict[str, Any]:
+    """检测新一轮用户输入、注入零 Token 实时提示并在必要时注入最小系统约束。"""
+    conv_id = payload.get("conversationId")
+    user_input = str(payload.get("lastUserInput") or "")
+    initial_steps = payload.get("initialNumSteps")
+    session = load_session(conv_id, data_dir=data_dir)
+
+    input_hash = _hash_input(user_input)
+    steps_changed = (
+        isinstance(initial_steps, int)
+        and initial_steps != session.get("lastTurnInitialSteps")
+    )
+    is_new_turn = bool(user_input) and (
+        input_hash != session.get("lastTurnInputHash") or steps_changed
+    )
+    inject_steps: list[dict[str, Any]] = []
+    session_dirty = False
+
+    if is_new_turn:
+        directives = parse_turn_directives(user_input)
+        session["lastTurnInputHash"] = input_hash
+        if isinstance(initial_steps, int):
+            session["lastTurnInitialSteps"] = initial_steps
+        session["retryCount"] = 0
+        session["turnOverrides"] = directives
+        session["editedSourceFiles"] = []
+        session["dirtySinceLastTest"] = False
+        session["lastTestPassed"] = None
+        # 新一轮用户消息到达时解除旧熔断提示状态，允许用户确认新方向后继续
+        session["circuitBreakerTripped"] = False
+        session["breakerPrompted"] = False
+        session["consecutiveCmdFailures"] = 0
+        session["editFailCycles"] = 0
+
+        if directives.get("isApproval") or directives.get("skipApproval"):
+            session["planApproved"] = True
+            session["planLockActive"] = False
+        elif (
+            config.get("routingMode") == "plan_first"
+            and config.get("planApprovalGuard", True)
+            and not directives.get("isReadOnlyPrompt")
+        ):
+            is_major_new_task = bool(
+                re.search(
+                    r"(重构|架构|新增模块|迁移|重新设计|\brefactor\b|\barchitect)",
+                    user_input.lower(),
+                )
+            )
+            if not session.get("planApproved") or is_major_new_task:
+                session["planApproved"] = False
+                session["planLockActive"] = True
+
+        session_dirty = True
+
+        notice_mode = config.get("hookNoticeMode", "all")
+        if notice_mode != "off":
+            mode_key = estimate_turn_mode(user_input, config, directives, session)
+            notice_md, has_special = _build_pre_invocation_notice(
+                mode_key, directives, session, config
+            )
+            if notice_md and (notice_mode == "all" or (notice_mode == "events_only" and has_special)):
+                inject_steps.append(_user_markdown_step(notice_md))
+
+    messages: list[str] = []
+    overrides = session.get("turnOverrides") or {}
+    if overrides.get("readOnlyOnly"):
+        messages.append("[AGY Pilot] 本轮已启用只读覆写：严禁修改任何文件，仅输出分析结论。")
+    if session.get("circuitBreakerTripped"):
+        messages.append(
+            "[AGY Pilot 熔断中] 写操作已锁定，请切只读视角排查根因并向用户汇报方案。"
+        )
+    elif session.get("planLockActive") and not session.get("planApproved"):
+        messages.append(
+            "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
+        )
+
+    policy_key, policy_msgs = _policy_messages(config)
+    if policy_key != session.get("lastInjectedPolicyKey"):
+        session["lastInjectedPolicyKey"] = policy_key
+        session_dirty = True
+        if policy_msgs:
+            messages.extend(policy_msgs)
+
+    if session_dirty:
+        save_session(session, data_dir=data_dir)
+
+    if messages:
+        inject_steps.append({"systemMessage": {"systemMessage": "\n".join(messages)}})
+
+    return {"injectSteps": inject_steps} if inject_steps else {}
+
+
+def _handle_pre_tool_use(
+    payload: dict[str, Any], config: dict[str, Any], data_dir: Path
+) -> dict[str, Any]:
+    """在工具执行前进行确定性安全与护栏校验：安全操作放行，越界/提权交宿主确认，违规拦截。"""
+    conv_id = payload.get("conversationId")
+    tool_call = payload.get("toolCall") or {}
+    tool_name = normalize_tool_name(tool_call.get("name"))
+    args = tool_call.get("args") or {}
+    session = load_session(conv_id, data_dir=data_dir)
+    overrides = session.get("turnOverrides") or {}
+
+    # 1. 隐私敏感路径防泄密守卫
+    privacy_mode = config.get("privacyGuardMode", "deny")
+    if privacy_mode != "off":
+        if tool_name in FILE_READ_TOOLS or tool_name in FILE_WRITE_TOOLS:
+            for path_str in extract_file_paths(args):
+                if is_sensitive_path(path_str, config):
+                    reason = "[AGY Pilot 隐私守卫] 目标路径命中敏感凭据保护规则，已禁止访问。"
+                    append_audit("PreToolUse", privacy_mode, reason, conv_id, tool_name, data_dir)
+                    return {"decision": privacy_mode, "reason": reason}
+        elif tool_name in FILE_SEARCH_TOOLS:
+            for target in extract_search_targets(args):
+                if is_sensitive_path(target, config):
+                    reason = "[AGY Pilot 隐私守卫] 检索范围命中敏感凭据保护规则，已禁止检索。"
+                    append_audit("PreToolUse", privacy_mode, reason, conv_id, tool_name, data_dir)
+                    return {"decision": privacy_mode, "reason": reason}
+        elif tool_name == "run_command":
+            cmd = extract_command_line(args)
+            cmd_reason = check_command_sensitive_read(cmd, config)
+            if cmd_reason:
+                reason = f"[AGY Pilot 隐私守卫] {cmd_reason}，已拦截以防凭据泄露。"
+                append_audit("PreToolUse", privacy_mode, reason, conv_id, tool_name, data_dir)
+                return {"decision": privacy_mode, "reason": reason}
+
+    # 2. 外传网络与高危命令守卫
+    if tool_name == "run_command":
+        cmd = extract_command_line(args)
+        net_mode = config.get("outboundNetworkGuard", "force_ask")
+        if net_mode != "off":
+            net_reason = check_outbound_network(cmd)
+            if net_reason:
+                reason = f"[AGY Pilot 零外联守卫] {net_reason}。"
+                append_audit("PreToolUse", net_mode, reason, conv_id, tool_name, data_dir)
+                return {"decision": net_mode, "reason": reason}
+
+        danger_mode = config.get("dangerousCommandGuard", "force_ask")
+        if danger_mode != "off":
+            danger_reason = check_dangerous_command(cmd)
+            if danger_reason:
+                reason = f"[AGY Pilot 高危命令守卫] {danger_reason}。"
+                append_audit("PreToolUse", danger_mode, reason, conv_id, tool_name, data_dir)
+                return {"decision": danger_mode, "reason": reason}
+
+    # 3. 写文件工具的只读覆写 / 熔断锁 / Plan 审批锁 / 工作区边界守卫
+    if tool_name in FILE_WRITE_TOOLS:
+        if overrides.get("readOnlyOnly"):
+            reason = "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，已拦截文件写入。"
+            append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
+            return {"decision": "deny", "reason": reason}
+
+        if session.get("circuitBreakerTripped"):
+            reason = (
+                "[AGY Pilot 熔断锁] 连续失败次数已达上限，当前禁止继续盲改代码。"
+                "请先只读排查根因并向用户汇报方案。"
+            )
+            append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
+            return {"decision": "deny", "reason": reason}
+
+        if (
+            config.get("planApprovalGuard", True)
+            and session.get("planLockActive")
+            and not session.get("planApproved")
+            and not overrides.get("skipApproval")
+        ):
+            # 仅在修改非纯文档的源码时强拦截
+            paths = extract_file_paths(args)
+            if any(is_source_file(p) for p in paths):
+                reason = (
+                    "[AGY Pilot Plan 守卫] 计划尚未获得用户批准，已拦截修改源码。"
+                    "请先在对话中输出完整计划等待确认（或由用户在提示中加上“跳过审批”）。"
+                )
+                append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
+                return {"decision": "deny", "reason": reason}
+
+        workspace_paths = payload.get("workspacePaths")
+        if not isinstance(workspace_paths, list):
+            cwd = payload.get("cwd")
+            workspace_paths = [cwd] if isinstance(cwd, str) and cwd else []
+        artifact_dir = payload.get("artifactDirectoryPath")
+        for path_str in extract_file_paths(args):
+            if is_outside_workspace(
+                path_str,
+                workspace_paths,
+                artifact_dir if isinstance(artifact_dir, str) else None,
+            ):
+                reason = "[AGY Pilot 边界守卫] 目标文件位于当前工作区之外，请确认是否允许写入。"
+                append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
+                return {"decision": "ask", "reason": reason}
+
+    # 4. 未命中拦截规则时的精确放行：出沙箱提权命令交由宿主审批("ask")，其余安全操作明确放行("allow")
+    if tool_name == "run_command" and (
+        args.get("BypassSandbox") is True or args.get("bypassSandbox") is True
+    ):
+        return {"decision": "ask"}
+
+    return {"decision": "allow"}
+
+
+def _handle_post_tool_use(
+    payload: dict[str, Any], config: dict[str, Any], data_dir: Path
+) -> dict[str, Any]:
+    """纯本地更新会话源码修改、测试状态与失败熔断计数。"""
+    conv_id = payload.get("conversationId")
+    tool_call = payload.get("toolCall") or {}
+    tool_name = normalize_tool_name(tool_call.get("name"))
+    args = tool_call.get("args") or {}
+    error = str(payload.get("error") or "").strip()
+
+    session = load_session(conv_id, data_dir=data_dir)
+    changed = False
+
+    if tool_name in FILE_WRITE_TOOLS and not error:
+        edited = list(session.get("editedSourceFiles") or [])
+        for p in extract_file_paths(args):
+            if is_source_file(p):
+                if p not in edited:
+                    edited.append(p)
+                session["dirtySinceLastTest"] = True
+                changed = True
+        session["editedSourceFiles"] = edited
+
+    elif tool_name == "run_command":
+        cmd = extract_command_line(args)
+        is_test = is_test_or_verify_command(cmd, config)
+        threshold = int(config.get("circuitBreakerThreshold") or 3)
+
+        if error:
+            session["consecutiveCmdFailures"] = int(session.get("consecutiveCmdFailures") or 0) + 1
+            if is_test:
+                session["lastTestPassed"] = False
+                session["lastTestCmd"] = cmd[:160]
+                if session.get("dirtySinceLastTest"):
+                    session["editFailCycles"] = int(session.get("editFailCycles") or 0) + 1
+            changed = True
+        else:
+            if is_test:
+                if has_masked_exit_code(cmd):
+                    session["lastTestCmd"] = cmd[:160]
+                else:
+                    session["consecutiveCmdFailures"] = 0
+                    session["lastTestPassed"] = True
+                    session["lastTestCmd"] = cmd[:160]
+                    session["dirtySinceLastTest"] = False
+                    session["editFailCycles"] = 0
+                changed = True
+            elif not is_readonly_shell_command(cmd):
+                session["consecutiveCmdFailures"] = 0
+                changed = True
+
+        if (
+            session["consecutiveCmdFailures"] >= threshold
+            or session["editFailCycles"] >= threshold
+        ) and not session.get("circuitBreakerTripped"):
+            session["circuitBreakerTripped"] = True
+            append_audit(
+                "PostToolUse",
+                "circuit_breaker",
+                f"连续失败达到阈值 ({threshold})，已触发只读熔断锁",
+                conv_id,
+                tool_name,
+                data_dir,
+            )
+            changed = True
+
+    if changed:
+        save_session(session, data_dir=data_dir)
+    return {}
+
+
+def _handle_stop(
+    payload: dict[str, Any], config: dict[str, Any], data_dir: Path
+) -> dict[str, Any]:
+    """在 Agent 准备结束当前回合时，判定是否拦截并拉回修复或执行交付门禁。"""
+    termination_reason = str(payload.get("terminationReason") or "")
+    if termination_reason in STOP_ALLOW_REASONS:
+        return {}
+
+    if payload.get("fullyIdle") is False:
+        return {}
+
+    conv_id = payload.get("conversationId")
+    session = load_session(conv_id, data_dir=data_dir)
+    overrides = session.get("turnOverrides") or {}
+
+    if overrides.get("skipTests") or overrides.get("readOnlyOnly"):
+        return {}
+
+    # 1. 若触发熔断：首次拉回要求输出只读根因诊断，已提示过则直接放行停止（避免与写锁死循环）
+    if session.get("circuitBreakerTripped"):
+        if not session.get("breakerPrompted"):
+            session["breakerPrompted"] = True
+            save_session(session, data_dir=data_dir)
+            return {
+                "decision": "continue",
+                "reason": (
+                    "[AGY Pilot 卡死熔断] 连续失败次数已触及阈值，写操作已被锁定。"
+                    "请切换只读视角梳理根因与失败点，向用户清晰汇报问题原因和可选方案。"
+                ),
+            }
+        return {}
+
+    # 仅在当前回合确实修改了源码时才触发测试重试或交付门禁
+    if not session.get("editedSourceFiles"):
+        return {}
+
+    effective_max = int(
+        overrides["maxRetries"]
+        if "maxRetries" in overrides
+        else config.get("maxRetries", 3)
+    )
+    current_retries = int(session.get("retryCount") or 0)
+    continuation_active = bool(payload.get("continuationActive"))
+
+    if current_retries >= effective_max:
+        return {}
+    if continuation_active and effective_max <= 0:
+        return {}
+
+    # 2. 最近一次测试失败 -> 拉回自动修复
+    if session.get("lastTestPassed") is False:
+        session["retryCount"] = current_retries + 1
+        save_session(session, data_dir=data_dir)
+        reason = (
+            f"[AGY Pilot 自动重试 {session['retryCount']}/{effective_max}] "
+            "最近一次测试/校验尚未通过，请继续定位报错根因并修复后再结束。"
+        )
+        append_audit("Stop", "continue", reason, conv_id, "", data_dir)
+        return {"decision": "continue", "reason": reason}
+
+    # 3. 开启交付测试门禁且改完源码后尚未跑过验证 -> 拉回补跑验证
+    if config.get("deliveryTestGate") and session.get("dirtySinceLastTest"):
+        session["retryCount"] = current_retries + 1
+        save_session(session, data_dir=data_dir)
+        custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
+        cmd_hint = f"（建议执行 `{custom_cmd}`）" if custom_cmd else ""
+        reason = (
+            f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
+            f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{cmd_hint}，请补跑验证后再交付。"
+        )
+        append_audit("Stop", "continue", reason, conv_id, "", data_dir)
+        return {"decision": "continue", "reason": reason}
+
+    return {}
+
+
+def process_hook_event(
+    payload: dict[str, Any], data_dir: str | Path | None = None
+) -> dict[str, Any]:
+    """统一分发处理 Hook 事件（便于单测直接调用或 CLI stdin 执行）。"""
+    resolved_data = resolve_data_dir(data_dir)
+    workspace_paths = payload.get("workspacePaths")
+    if not isinstance(workspace_paths, list):
+        cwd = payload.get("cwd")
+        workspace_paths = [cwd] if isinstance(cwd, str) and cwd else []
+
+    config = load_config(workspace_paths=workspace_paths, data_dir=resolved_data)
+    event = str(payload.get("hookEventName") or "")
+
+    if event == "SessionStart":
+        return _handle_session_start(payload, config, resolved_data)
+    if event == "PreInvocation":
+        return _handle_pre_invocation(payload, config, resolved_data)
+    if event == "PreToolUse":
+        return _handle_pre_tool_use(payload, config, resolved_data)
+    if event == "PostToolUse":
+        return _handle_post_tool_use(payload, config, resolved_data)
+    if event == "Stop":
+        return _handle_stop(payload, config, resolved_data)
+    return {}
+
+
+def main() -> int:
+    payload: dict[str, Any] = {}
+    try:
+        raw = sys.stdin.read()
+        parsed = json.loads(raw) if raw.strip() else {}
+        if isinstance(parsed, dict):
+            payload = parsed
+        result = process_hook_event(payload)
+        sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        # PreToolUse 异常时绝不返回空对象（fail-closed 会误杀工具），回退为 ask 由宿主处理
+        sys.stderr.write(f"[agy-pilot hook error] {exc}\n")
+        if str(payload.get("hookEventName") or "") == "PreToolUse":
+            fallback = {
+                "decision": "ask",
+                "reason": "AGY Pilot Hook 异常，已回退至宿主默认审批",
+            }
+            sys.stdout.write(json.dumps(fallback, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write("{}\n")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

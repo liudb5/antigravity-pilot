@@ -1,0 +1,13 @@
+{
+  "name": "agy-pilot",
+  "displayName": "AGY Pilot",
+  "version": "1.0.0",
+  "description": "100% 离线零外联的 Google Antigravity 模式自动路由、多 Agent 编排与安全护栏插件，提供隐私防泄密拦截、测试失败自动重试、卡死熔断、Plan 审批守卫及原生右侧控制面板。",
+  "logo": "assets/logo.svg",
+  "author": "liudb5",
+  "suggestedPrompts": [
+    "打开 AGY Pilot 右侧控制面板，帮我查看当前护栏与隐私自检状态",
+    "帮我判断当前任务最适合哪种 Antigravity 模式（直出 / Plan / 多 Agent / Boost / Swarm）",
+    "对当前插件和工作区运行一次离线隐私安全自检"
+  ]
+}

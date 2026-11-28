@@ -1,0 +1,14 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 前端构建依赖（已打包输出至 mcp/panel/panel.html）
+ui-src/node_modules/
+
+# 打包产物与临时文件
+dist/
+.DS_Store
+*.tmp
+*.log

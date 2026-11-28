@@ -1,0 +1,24 @@
+---
+name: privacy-audit
+description: 零外联与敏感凭据防泄露本地自检手册。当用户要求验证插件本身是否绝对零外联、排查敏感文件泄露风险或检查工作区隐私护栏配置时使用。
+---
+
+# 零外联与敏感凭据防泄露自检手册
+
+## 1. 插件自身零外联校验
+
+运行以下纯离线自检（不发任何网络请求）：
+- 调用 MCP 工具 `pilot_check_privacy`，或在终端执行：
+  ```bash
+  python3 "${PLUGIN_ROOT}/scripts/pilot_cli.py" --privacy-audit
+  ```
+- 检查项包括：
+  1. AST 遍历 `hooks/`、`mcp/`、`scripts/` 下全部 `.py` 文件，确认无 `socket`、`urllib`、`http`、`ssl`、`requests`、`httpx`、`aiohttp` 等任何网络库导入。
+  2. 正则检查 `mcp/panel/panel.html`，确认无任何外链脚本、样式、字体、`fetch`、`XMLHttpRequest` 或 `WebSocket`。
+  3. 确认面板运行在无 HTTP 端口的 MCP App stdio 模式下，CSP 为最严默认 `default-src 'none'`。
+
+## 2. 敏感文件与外传拦截规则说明
+
+- **默认拦截读取/修改的敏感路径**：`.env`（放行 `.env.example` / `.env.sample` / `.env.template`）、`~/.ssh/`、`*.pem`、`*.key`、`*.p12`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/config`、`~/.npmrc`、`~/.pypirc`。
+- **默认弹窗/拦截的外传命令**：`curl`/`wget`/`nc`/`ncat`/`scp`/`rsync`/`sftp` 或内联脚本向非本机（非 `localhost` / `127.0.0.1` / `::1`）上传数据的命令。
+- **团队自定义白名单**：若某个开发测试文件需要临时读取，可在右侧控制面板添加路径白名单，或在项目根目录 `.agents/agy-pilot.json` 中配置 `sensitivePathAllowlist`。

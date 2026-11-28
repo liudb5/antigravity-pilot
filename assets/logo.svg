@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="pilot-shield-bg" x1="20" y1="14" x2="108" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F766E" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    <linearGradient id="pilot-accent" x1="44" y1="36" x2="84" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#60A5FA" />
+    </linearGradient>
+  </defs>
+  <!-- 外层护盾（留足约 10% 安全边距） -->
+  <path
+    d="M64 14L106 29V61C106 86.5 88.2 106.7 64 114C39.8 106.7 22 86.5 22 61V29L64 14Z"
+    fill="url(#pilot-shield-bg)"
+    stroke="#E2E8F0"
+    stroke-opacity="0.35"
+    stroke-width="3"
+    stroke-linejoin="round"
+  />
+  <!-- 内环刻度 -->
+  <circle cx="64" cy="62" r="24" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="2.5" />
+  <!-- 罗盘路由指针（指向右上角与左下角，兼顾亮暗主题高对比度） -->
+  <path
+    d="M64 34L75 58L94 62L71 71L64 92L57 69L34 62L55 55L64 34Z"
+    fill="#FFFFFF"
+  />
+  <circle cx="64" cy="62" r="6" fill="url(#pilot-accent)" />
+</svg>

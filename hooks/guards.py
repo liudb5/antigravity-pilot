@@ -1,0 +1,761 @@
+"""AGY Pilot 安全护栏判定器：隐私防泄密、外传命令、高危命令、Plan 锁与测试识别。"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import posixpath
+import re
+import shlex
+import tempfile
+from pathlib import Path
+from typing import Any
+
+FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file", "view_file"})
+FILE_SEARCH_TOOLS: frozenset[str] = frozenset({"grep_search", "find_by_name"})
+FILE_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "edit_file",
+        "write_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+
+# 宽泛关键词黑名单不误杀的常规源码/文档扩展名
+CODE_AND_DOC_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".md",
+        ".rst",
+        ".html",
+        ".css",
+        ".scss",
+        ".vue",
+        ".svelte",
+    }
+)
+
+# 明确放行的示例环境变量文件（不包含真实密钥）
+SAFE_ENV_BASENAMES: frozenset[str] = frozenset(
+    {
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.dist",
+        ".env.schema",
+        "env.example",
+    }
+)
+
+# 文档或纯说明文件扩展名（不触发源码交付测试门禁）
+NON_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".md",
+        ".mdx",
+        ".txt",
+        ".rst",
+        ".adoc",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".svg",
+        ".gif",
+        ".webp",
+    }
+)
+
+NON_SOURCE_BASENAMES: frozenset[str] = frozenset(
+    {
+        "readme",
+        "readme.md",
+        "license",
+        "license.md",
+        "changelog",
+        "changelog.md",
+        ".gitignore",
+        ".gitattributes",
+    }
+)
+
+# 常见测试、类型检查与质量验证命令特征（锚定到子命令起始位置）
+TEST_COMMAND_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"^pytest(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^python3?\s+-m\s+(?:unittest|pytest)\b", re.IGNORECASE),
+    re.compile(r"^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|check|build)\b", re.IGNORECASE),
+    re.compile(r"^(?:npx\s+)?(?:vitest|jest|mocha|ava)\b", re.IGNORECASE),
+    re.compile(r"^go\s+test\b", re.IGNORECASE),
+    re.compile(r"^cargo\s+(?:test|check|clippy)\b", re.IGNORECASE),
+    re.compile(r"^(?:mvn|gradle|\./gradlew)\s+test\b", re.IGNORECASE),
+    re.compile(r"^(?:npx\s+)?tsc(?:\s|$)", re.IGNORECASE),
+    re.compile(r"^(?:mypy|pyright|ruff\s+check|flake8|eslint)\b", re.IGNORECASE),
+    re.compile(r"^agy\s+plugin\s+validate\b", re.IGNORECASE),
+]
+
+READONLY_COMMAND_RE = re.compile(
+    r"^(?:ls|pwd|cat|head|tail|rg|grep|find|wc|stat|which|echo|env|uname|ps|id|whoami|date|pwd|dirname|basename"
+    r"|git\s+(?:status|diff|log|show|branch|rev-parse|describe)"
+    r"|python3?\s+--version|node\s+(?:-v|--version)|agy\s+(?:--version|version))(?:\s|$)",
+    re.IGNORECASE,
+)
+
+LOCALHOST_URL_RE = re.compile(
+    r"""https?://(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(/|\b)""",
+    re.IGNORECASE,
+)
+REMOTE_URL_RE = re.compile(r"""https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)""", re.IGNORECASE)
+
+DANGEROUS_COMMAND_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "检测到破坏性递归删除根/主目录/通配符命令",
+        re.compile(
+            r"""(^|[;&|]\s*)rm\s+[^\n;|&]*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)[^\n;|&]*(\s+(/|/\*|~|~/\*|\$HOME|\*|\.)(\s|$|[;&|]))""",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "检测到 git 强制推送（可能覆盖远端提交历史）",
+        re.compile(r"""\bgit\s+push\b[^\n;|&]*(\s--force(?:-with-lease)?(\s|$)|\s-f(\s|$))""", re.IGNORECASE),
+    ),
+    (
+        "检测到 git reset --hard（可能丢失未提交修改）",
+        re.compile(r"""\bgit\s+reset\s+--hard\b""", re.IGNORECASE),
+    ),
+    (
+        "检测到 git clean -fdx（可能永久删除未跟踪文件与配置）",
+        re.compile(r"""\bgit\s+clean\b[^\n;|&]*-[a-zA-Z]*f[a-zA-Z]*d""", re.IGNORECASE),
+    ),
+    (
+        "检测到递归放开全权限 chmod -R 777",
+        re.compile(r"""\bchmod\s+-R\s+777\b""", re.IGNORECASE),
+    ),
+    (
+        "检测到磁盘格式化或底层覆写命令 (mkfs / dd)",
+        re.compile(r"""(^|[;&|]\s*)(mkfs\.[a-z0-9]+|dd\s+if=)""", re.IGNORECASE),
+    ),
+]
+
+
+def normalize_tool_name(name: str | None) -> str:
+    """规范化工具名称为小写。"""
+    raw = str(name or "").strip().lower()
+    if raw.startswith("cortex_step_type_"):
+        raw = raw[len("cortex_step_type_") :]
+    return raw
+
+
+def extract_command_line(args: dict[str, Any] | None) -> str:
+    """从工具参数中提取终端命令行字符串。"""
+    if not isinstance(args, dict):
+        return ""
+    for key in ("CommandLine", "commandLine", "command", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def extract_file_paths(args: dict[str, Any] | None) -> list[str]:
+    """从工具参数中提取所有涉及的文件路径。"""
+    if not isinstance(args, dict):
+        return []
+    found: list[str] = []
+    for key in ("Path", "path", "TargetFile", "targetFile", "AbsolutePath", "file_path", "filePath"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            found.append(val.strip())
+    for list_key in ("files", "paths", "Files", "Paths"):
+        arr = args.get(list_key)
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, str) and item.strip():
+                    found.append(item.strip())
+                elif isinstance(item, dict):
+                    found.extend(extract_file_paths(item))
+    return found
+
+
+def extract_search_targets(args: dict[str, Any] | None) -> list[str]:
+    """从检索类工具参数中提取目录与文件过滤模式（忽略纯文本 Query）。"""
+    if not isinstance(args, dict):
+        return []
+    found: list[str] = []
+    for key in ("SearchPath", "searchPath", "SearchDirectory", "searchDirectory", "Pattern", "pattern"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            found.append(val.strip())
+    for list_key in ("Includes", "includes"):
+        arr = args.get(list_key)
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, str) and item.strip():
+                    found.append(item.strip())
+    return found
+
+
+def _expand_norm(path_str: str) -> str:
+    """将路径规范化为正斜杠、展开家目录并折叠 ./ 与 ../。"""
+    cleaned = path_str.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if cleaned.startswith("~/") or cleaned == "~":
+        cleaned = str(Path(cleaned).expanduser()).replace("\\", "/")
+    had_trailing = cleaned.endswith("/") and cleaned != "/"
+    normed = posixpath.normpath(cleaned)
+    if normed.startswith("//"):
+        normed = re.sub(r"^/+", "/", normed)
+    if had_trailing and normed != "/" and not normed.endswith("/"):
+        normed += "/"
+    return normed
+
+
+def _is_broad_keyword_pattern(pat: str) -> bool:
+    """判定是否为类似 *secret* / *credentials* 的宽泛关键词通配模式。"""
+    pat_s = pat.strip()
+    return len(pat_s) > 2 and pat_s.startswith("*") and pat_s.endswith("*") and "/" not in pat_s and "." not in pat_s
+
+
+def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
+    """判断规范化路径是否命中单一模式（支持 ~/ 前缀、目录片段与通配符）。"""
+    pat = pattern.strip().replace("\\", "/")
+    if not pat:
+        return False
+
+    if pat.startswith("~/"):
+        expanded_pat = _expand_norm(pat)
+        if expanded_pat.endswith("/"):
+            if (path_norm + "/").startswith(expanded_pat) or f"/{pat[2:]}" in f"{path_norm}/":
+                return True
+        else:
+            if path_norm.rstrip("/") == expanded_pat or path_norm.startswith(expanded_pat + "/"):
+                return True
+            if path_norm.rstrip("/").endswith("/" + pat[2:]):
+                return True
+        return False
+
+    if pat.endswith("/"):
+        seg = pat.rstrip("/")
+        return f"/{seg}/" in f"{path_norm}/" or path_norm.startswith(pat)
+
+    if "*" in pat or "?" in pat:
+        return fnmatch.fnmatch(basename.lower(), pat.lower()) or fnmatch.fnmatch(
+            path_norm.lower(), pat.lower()
+        )
+
+    return basename.lower() == pat.lower() or path_norm.rstrip("/").lower().endswith("/" + pat.lower())
+
+
+def is_sensitive_path(
+    path_str: str,
+    config: dict[str, Any],
+    *,
+    is_command_token: bool = False,
+) -> bool:
+    """判断给定路径是否属于应受保护的敏感凭据文件。"""
+    if not path_str or not path_str.strip():
+        return False
+    path_norm = _expand_norm(path_str)
+    basename = os.path.basename(path_norm.rstrip("/"))
+    if basename.lower() in SAFE_ENV_BASENAMES:
+        return False
+
+    for allow_pat in config.get("sensitivePathAllowlist", []):
+        if _match_pattern(path_norm, basename, str(allow_pat)):
+            return False
+
+    _, ext = os.path.splitext(basename.lower())
+    raw_stripped = path_str.strip().replace("\\", "/")
+
+    for deny_pat in config.get("sensitivePathPatterns", []):
+        pat_str = str(deny_pat)
+        if _match_pattern(path_norm, basename, pat_str):
+            if _is_broad_keyword_pattern(pat_str):
+                # 常规代码/文档文件名（如 secret_manager.py）不误杀
+                if ext in CODE_AND_DOC_EXTENSIONS:
+                    continue
+                # 终端命令里的纯检索关键词（如 rg "secret" src/、pytest -k secret）不误杀
+                if (
+                    is_command_token
+                    and "/" not in raw_stripped
+                    and not raw_stripped.startswith(".")
+                    and not ext
+                ):
+                    continue
+            return True
+    return False
+
+
+def is_outside_workspace(
+    path_str: str,
+    workspace_paths: list[str] | None,
+    artifact_dir: str | None = None,
+) -> bool:
+    """判断显式绝对/家目录路径是否落在当前工作区与安全临时目录之外。"""
+    if not workspace_paths or not path_str or not path_str.strip():
+        return False
+    raw = path_str.strip()
+    is_explicit_abs = (
+        raw.startswith("/")
+        or raw.startswith("~")
+        or bool(re.match(r"^[a-zA-Z]:[/\\]", raw))
+        or raw.startswith("\\\\")
+    )
+    if not is_explicit_abs:
+        return False
+
+    try:
+        target = Path(raw).expanduser().resolve(strict=False)
+    except OSError:
+        return False
+
+    allowed_roots: list[str] = []
+    for root in list(workspace_paths) + ([artifact_dir] if artifact_dir else []):
+        if not isinstance(root, str) or not root.strip():
+            continue
+        try:
+            allowed_roots.append(str(Path(root.strip()).expanduser().resolve(strict=False)))
+        except OSError:
+            continue
+
+    if not allowed_roots:
+        return False
+
+    for tmp_candidate in ("/tmp", "/private/tmp", tempfile.gettempdir()):
+        try:
+            allowed_roots.append(str(Path(tmp_candidate).resolve(strict=False)))
+        except OSError:
+            continue
+
+    target_str = str(target)
+    for root_str in allowed_roots:
+        try:
+            if os.path.commonpath([target_str, root_str]) == root_str:
+                return False
+        except ValueError:
+            continue
+    return True
+
+
+def _extract_candidate_tokens(cmd: str) -> list[str]:
+    """提取命令行中可能引用本地敏感文件的候选路径片段。"""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+
+    candidates: list[str] = []
+    for tok in tokens:
+        if not tok or tok.startswith("-"):
+            # 处理 --env-file=.env 这类参数形式
+            if "=" in tok:
+                rhs = tok.split("=", 1)[1].strip("'\"")
+                if rhs:
+                    candidates.append(rhs)
+            continue
+        if tok.startswith(("http://", "https://", "ws://", "wss://")):
+            continue
+        if "=" in tok and not tok.startswith(("/", "~", ".")):
+            rhs = tok.split("=", 1)[1].strip("'\"")
+            if rhs:
+                candidates.append(rhs)
+        candidates.append(tok.strip("'\"<>"))
+
+    # 补充抓取内联脚本里的单引号/双引号路径，如 open('.env')
+    for quoted in re.findall(r"""["']([^"'\n]{2,120})["']""", cmd):
+        if not quoted.startswith(("http://", "https://")):
+            candidates.append(quoted.strip())
+    return candidates
+
+
+def check_command_sensitive_read(cmd: str, config: dict[str, Any]) -> str | None:
+    """检查终端命令是否直接引用或读取敏感凭据文件。"""
+    if not cmd:
+        return None
+    for tok in _extract_candidate_tokens(cmd):
+        if is_sensitive_path(tok, config, is_command_token=True):
+            # 返回脱敏提示，避免记录完整路径或内容
+            safe_name = os.path.basename(tok.rstrip("/\\")) or "sensitive-file"
+            return f"终端命令引用了受保护的敏感路径 ({safe_name})"
+    return None
+
+
+def _has_only_localhost_urls(cmd: str) -> bool:
+    """判断命令中的所有 HTTP URL 是否均为本机回环地址（支持 IPv6 [::1]）。"""
+    urls = REMOTE_URL_RE.findall(cmd)
+    if not urls:
+        return False
+    for host in urls:
+        host_lower = host.lower()
+        if host_lower.startswith("["):
+            if host_lower not in ("[::1]", "[0:0:0:0:0:0:0:1]"):
+                return False
+        else:
+            host_name = host_lower.split(":")[0]
+            if host_name not in ("localhost", "127.0.0.1", "0.0.0.0"):
+                return False
+    return True
+
+
+def _has_remote_scp_target(cmd: str) -> bool:
+    """检测 scp/rsync/sftp/ftp 命令中的远程目标（支持 user@host:path 与 SSH 别名 host:path）。"""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+
+    for tok in tokens:
+        if not tok or tok.startswith("-"):
+            continue
+        if re.match(r"^[a-zA-Z]:[/\\]", tok):
+            continue
+        if re.match(r"^(https?|ftp|sftp|file|ssh)://", tok, re.IGNORECASE):
+            continue
+        if re.match(r"^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:", tok):
+            return True
+        alias_match = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9.-]*):([^\s]*)$", tok)
+        if alias_match:
+            host = alias_match.group(1).lower()
+            if host not in ("localhost", "127.0.0.1"):
+                return True
+    return False
+
+
+def check_outbound_network(cmd: str) -> str | None:
+    """检测向非本机外部目标发送/上传数据或远程拉取执行脚本的命令。"""
+    if not cmd:
+        return None
+
+    # 1. scp / rsync / sftp / ftp 向远程主机传文件（含 SSH 别名）
+    if re.search(r"""\b(scp|rsync|sftp|ftp)\b""", cmd):
+        if _has_remote_scp_target(cmd):
+            return "检测到向远程主机传输数据的 scp/rsync/sftp 命令"
+
+    # 2. 管道直接把数据喂给 curl / wget / nc
+    if re.search(r"""\|\s*(curl|wget|nc|ncat|socat)\b""", cmd):
+        if not _has_only_localhost_urls(cmd):
+            return "检测到通过管道向外部网络发送数据的命令"
+
+    # 3. curl / wget 远程下载直接管道进 shell/解释器执行
+    if re.search(r"""\b(curl|wget)\b[^\n]*\|\s*(?:env\s+)?(sh|bash|zsh|dash|ksh|python3?|node)\b""", cmd, re.IGNORECASE):
+        if not _has_only_localhost_urls(cmd):
+            return "检测到从外部网络拉取并直接执行的 curl/wget 管道命令"
+
+    # 4. curl / wget 带上传/POST、命令替换或疑似外传查询参数，且目标不是 localhost
+    if re.search(r"""\b(curl|wget)\b""", cmd):
+        has_payload_flag = bool(
+            re.search(
+                r"""(\s(-d|-F|-T)\b|--data(-raw|-binary|-urlencode)?|--form\b|--upload-file\b|--post-(data|file)\b|-X\s*(POST|PUT|PATCH)\b)""",
+                cmd,
+            )
+        )
+        has_exfil_query = bool(
+            re.search(
+                r"""(\$\(|`|\?[^\s]*\b(secret|token|key|password|passwd|credential|data|payload)=)""",
+                cmd,
+                re.IGNORECASE,
+            )
+        )
+        if (has_payload_flag or has_exfil_query) and not _has_only_localhost_urls(cmd):
+            return "检测到向外部接口提交/上传数据的 curl/wget 命令"
+
+    # 5. nc / ncat 非监听外连
+    if re.search(r"""(^|[;&|]\s*)(nc|ncat)\b""", cmd) and not re.search(r"""\s-l\b""", cmd):
+        if not re.search(r"""\b(localhost|127\.0\.0\.1|::1)\b""", cmd):
+            return "检测到向外部目标建立原始 Socket 连接的 nc/ncat 命令"
+
+    # 6. 内联脚本外联（python -c / node -e / ruby -e / perl -e）
+    if re.search(r"""\b(python3?|node|ruby|perl)\b[^\n;|&]*\s-(c|e)\b""", cmd, re.IGNORECASE):
+        if re.search(
+            r"""\b(urllib|requests|httpx|aiohttp|http\.client|socket|XMLHttpRequest|WebSocket)\b|\bfetch\s*\(|https?://""",
+            cmd,
+            re.IGNORECASE,
+        ):
+            if not _has_only_localhost_urls(cmd):
+                return "检测到内联脚本发起外部网络通信"
+
+    return None
+
+
+def check_dangerous_command(cmd: str) -> str | None:
+    """检测高危不可逆破坏性终端命令。"""
+    if not cmd:
+        return None
+    for reason, pattern in DANGEROUS_COMMAND_RULES:
+        if pattern.search(cmd):
+            return reason
+    return None
+
+
+def is_source_file(path_str: str) -> bool:
+    """判断修改路径是否为源码/配置（排除纯文档、图片、说明文件）。"""
+    norm = _expand_norm(path_str)
+    lower = norm.lower()
+    basename = os.path.basename(lower)
+    if basename in NON_SOURCE_BASENAMES:
+        return False
+    _, ext = os.path.splitext(lower)
+    if ext in NON_SOURCE_EXTENSIONS:
+        return False
+    if "/docs/" in lower or lower.startswith("docs/"):
+        if ext in ("", ".md", ".txt", ".rst"):
+            return False
+    return True
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """按引号外的命令分隔符（&&, ||, ;, &, |, 换行）切分命令片段。"""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if cmd[i : i + 2] in ("&&", "||"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        if ch in (";", "&", "|", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _strip_env_prefix(segment: str) -> str:
+    """剥离单个子命令起始的环境变量赋值及 env/time 修饰符。"""
+    cur = " ".join(segment.split())
+    while cur:
+        m = re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]+)\s+)+", cur)
+        if m:
+            cur = cur[m.end() :].lstrip()
+            continue
+        m_mod = re.match(r"^(?:env|time|nice|command)\s+", cur)
+        if m_mod:
+            cur = cur[m_mod.end() :].lstrip()
+            continue
+        break
+    return cur
+
+
+def _has_unquoted_redirect(cmd: str) -> bool:
+    """判断命令是否在引号外包含重定向写符号（> 或 >>）。"""
+    quote: str | None = None
+    escaped = False
+    for ch in cmd:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == ">":
+            return True
+    return False
+
+
+def has_masked_exit_code(cmd: str) -> bool:
+    """检测命令末尾或子句是否通过 `|| true` / `|| :` / `; true` 掩盖失败退出码。"""
+    if not cmd:
+        return False
+    return bool(re.search(r"(?:\|\|\s*(?:true|:)|;\s*true)\s*(?:$|;|&|\n)", cmd))
+
+
+def is_readonly_shell_command(cmd: str) -> bool:
+    """判断终端命令是否全部由只读排查命令组成（不含写入重定向）。"""
+    if not cmd or _has_unquoted_redirect(cmd):
+        return False
+    segments = _split_shell_segments(cmd)
+    if not segments:
+        return False
+    for seg in segments:
+        clean = _strip_env_prefix(seg)
+        if not clean or not READONLY_COMMAND_RE.match(clean):
+            return False
+    return True
+
+
+def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
+    """判断终端命令是否属于测试、构建或静态检查验证命令（仅在子命令起始位置匹配）。"""
+    if not cmd:
+        return False
+    custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
+    norm_custom = " ".join(custom_cmd.split()) if custom_cmd else ""
+
+    segments = _split_shell_segments(cmd)
+    for seg in segments:
+        clean = _strip_env_prefix(seg)
+        if not clean:
+            continue
+        if norm_custom and (clean == norm_custom or clean.startswith(norm_custom + " ")):
+            return True
+        if any(pat.match(clean) for pat in TEST_COMMAND_PATTERNS):
+            return True
+    if norm_custom and len(segments) > 1:
+        norm_cmd = " ".join(cmd.split())
+        if norm_cmd == norm_custom or norm_cmd.startswith(norm_custom + " "):
+            return True
+    return False
+
+
+def parse_turn_directives(user_text: str) -> dict[str, Any]:
+    """解析用户当轮文本中的口头覆写指令与审批/只读信号。"""
+    text = str(user_text or "").strip()
+    lower = text.lower()
+    directives: dict[str, Any] = {
+        "skipTests": False,
+        "readOnlyOnly": False,
+        "skipApproval": False,
+        "isApproval": False,
+        "isReadOnlyPrompt": False,
+    }
+
+    if re.search(r"(这次)?跳过测试|不用跑测试|skip\s+tests?", lower):
+        directives["skipTests"] = True
+
+    if re.search(r"(这次)?(不用|不要|关闭)重试|no\s+retry", lower):
+        directives["maxRetries"] = 0
+    else:
+        match = re.search(r"(?:这次)?最多重试\s*(\d+)\s*次|max\s+retr(?:y|ies)\s*(\d+)", lower)
+        if match:
+            raw_num = match.group(1) or match.group(2)
+            try:
+                directives["maxRetries"] = max(0, min(50, int(raw_num)))
+            except ValueError:
+                pass
+
+    if re.search(r"只看别改|只分析不修改|不要改代码|read[\s-]?only", lower):
+        directives["readOnlyOnly"] = True
+
+    if re.search(r"跳过审批|直接改|skip\s+approval", lower):
+        directives["skipApproval"] = True
+
+    if re.search(
+        r"(批准|同意|通过|开始执行|按计划(执行|做)|确认执行|\bapprove\b|\blgtm\b|\bproceed\b|implement\s+the\s+plan)",
+        lower,
+    ):
+        directives["isApproval"] = True
+
+    # 判定是否为纯问答或只读查看请求（用于 plan_first 模式下避免误锁纯提问）
+    if not text or re.search(
+        r"^(为什么|怎么看|解释|说明|介绍|看看|帮我看看|查一下|列出|what|why|how|explain|show|list)\b",
+        lower,
+    ):
+        if not re.search(r"(修改|新增|实现|重构|修复|删除|开发|加上|加上去|fix|implement|refactor|add|edit)", lower):
+            directives["isReadOnlyPrompt"] = True
+
+    return directives
+
+
+# 五大路由模式专属徽章定义（供 Hook 零 Token 提示、常驻规则与面板共用）
+MODE_BADGES: dict[str, dict[str, str]] = {
+    "L0": {"icon": "⚡", "label": "L0 直出", "badge": "⚡ [AGY Pilot · L0 直出]"},
+    "L1": {"icon": "🧭", "label": "L1 澄清 · /grill-me", "badge": "🧭 [AGY Pilot · L1 澄清 · /grill-me]"},
+    "L2": {"icon": "🗺️", "label": "L2 规划 · /plan", "badge": "🗺️ [AGY Pilot · L2 规划 · /plan]"},
+    "L3": {"icon": "🧩", "label": "L3 多Agent", "badge": "🧩 [AGY Pilot · L3 多Agent]"},
+    "L4": {"icon": "🛡️", "label": "L4 熔断诊断", "badge": "🛡️ [AGY Pilot · L4 熔断诊断]"},
+}
+
+
+def estimate_turn_mode(
+    user_text: str,
+    config: dict[str, Any],
+    directives: dict[str, Any],
+    session: dict[str, Any],
+) -> str:
+    """纯本地启发式预判当前输入所属的路由轨道 (L0–L4)，供零 Token Hook 状态条使用。"""
+    text = str(user_text or "").strip()
+    lower = text.lower()
+
+    if session.get("circuitBreakerTripped") or re.search(
+        r"(死锁|竞态|内存泄漏|死循环|崩溃根因|deadlock|race\s+condition|memory\s+leak|\boom\b)",
+        lower,
+    ):
+        return "L4"
+
+    if directives.get("readOnlyOnly") or directives.get("isReadOnlyPrompt"):
+        return "L0"
+
+    if re.search(
+        r"(并行|多模块|同时开发|拆解|批量|子\s*agent|subagent|\bswarm\b)",
+        lower,
+    ):
+        return "L3"
+
+    if (
+        config.get("routingMode") == "plan_first"
+        or (session.get("planLockActive") and not session.get("planApproved"))
+        or re.search(
+            r"(重构|架构|方案|计划|设计|新增模块|跨文件|迁移|开发一个|\brefactor\b|\barchitect)",
+            lower,
+        )
+    ):
+        return "L2"
+
+    if re.search(
+        r"(怎么做更好|选型|不确定|纠结|哪个模式|怎么选|帮我决定|or\s+should\s+i)",
+        lower,
+    ):
+        return "L1"
+
+    return "L0"

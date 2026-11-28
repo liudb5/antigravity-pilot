@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "pilot": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

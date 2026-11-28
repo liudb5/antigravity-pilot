@@ -1,0 +1,120 @@
+# AGY Pilot
+
+**100% 离线零外联的 Google Antigravity 自动模式路由、多 Agent 编排与安全护栏插件。**
+
+---
+
+## 核心特性
+
+1. **零外联与绝对隐私（Zero-Network Guarantee）**
+   - 运行时代码（`hooks/`、`mcp/`、`scripts/`）仅使用 **Python 3.8+ 标准库**，不包含任何网络库导入，无在线更新检查、无遥测统计、无第三方请求。
+   - 右侧控制面板基于 Antigravity 原生 **MCP App（`stdio` 通道 + `ui://` 单文件资源）** 运行，**不监听任何 HTTP 端口**，受隔离 iframe `default-src 'none'` CSP 物理禁止外联。
+   - 内置 AST + HTML 静态隐私审计工具，可随时一键自检验证零外联。
+
+2. **解决“不知道选哪种模式”的五级自动路由 + 专属首行徽章**
+   - **⚡ L0 直出**：问答、只读排查、1–2 文件微调（≤ 30 行）→ 直接处理。
+   - **🧭 L1 澄清（等价 `/grill-me`）**：需求模糊或关键约束缺失 → 集中选择题对齐。
+   - **🗺️ L2 规划（等价 `/plan`）**：≥ 3 文件或高风险改动 → 先出计划等待批准。
+   - **🧩 L3 多 Agent 编排**：自动按 `L1(flash_lite)` / `L2(flash)` / `L3(pro)` / `L4(inherit)` 调度内置 6 大 `pilot-*` 专家子 Agent，严格隔离文件所有权；超大型并行任务提示切 `/swarm`。
+   - **🛡️ L4 攻坚与熔断（等价 `/boost` 引导）**：疑难故障或连续失败达到阈值 → 立即锁写切只读诊断。
+   - **零 Token 实时 Hook 状态条**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）在对话中实时展示预判模式徽章、单轮口头覆写及锁状态，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**，可在面板随时切换显示频率。
+
+3. **确定性本地安全护栏（`hooks.json`）**
+   - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/config`、`~/.npmrc`、`~/.pypirc` 等敏感路径。
+   - **外传命令与高危命令门禁**：对向非本机目标上传数据的 `curl`/`wget`/`scp`/`rsync`/`nc` 以及 `rm -rf /`、`git push --force`、`git reset --hard` 等命令强制弹窗确认或拦截。
+   - **Plan 审批守卫**：规划未获批前拦截源码修改与静默退出规划模式。
+   - **Stop 失败自动重试与交付门禁**：测试失败时拉回继续修复，可选开启“改源码后必须跑通测试才允许交付”。
+
+4. **原生右侧控制面板（Side Pane）**
+   - 随时调整路由策略、Free / Pro-Ultra 档位、重试上限、交付门禁命令、敏感路径白名单/黑名单、一键解锁熔断、查看本地脱敏审计日志及执行离线隐私自检。
+
+---
+
+## 环境要求
+
+- **Google Antigravity Desktop / IDE / CLI**
+- **Python 3.8+**
+- 同事直接安装分发包或 Git 仓库**无需安装 Node.js / npm**（单文件面板 `mcp/panel/panel.html` 已预打包）。
+
+---
+
+## 安装方式（团队共享）
+
+### 方式 1：从仓库安装（macOS / Linux）
+
+```bash
+git clone <内部仓库地址> agy-pilot
+cd agy-pilot
+bash ./scripts/install.sh
+```
+
+本地二次开发建议使用软链接模式：
+
+```bash
+bash ./scripts/install.sh --link
+```
+
+### 方式 2：Windows PowerShell 安装
+
+```powershell
+git clone <内部仓库地址> agy-pilot
+cd agy-pilot
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+> 说明：Windows 环境若仅有 `python` 而无 `python3` 别名，安装脚本会自动将目标目录中的 `hooks.json` 与 `mcp_config.json` 入口适配为 `python`。
+
+### 方式 3：离线 ZIP 包安装（推荐发给同事）
+
+打包方执行：
+
+```bash
+bash ./scripts/package.sh
+```
+
+将生成的 `dist/agy-pilot-v1.0.0.zip` 与 `dist/SHA256SUMS.txt` 发给同事；同事解压到 `~/.gemini/config/plugins/agy-pilot/`，或直接用 `agy` CLI 校验并安装：
+
+```bash
+agy plugin validate --strict ./dist/agy-pilot-v1.0.0.zip
+agy plugin install ./dist/agy-pilot-v1.0.0.zip
+```
+
+---
+
+## 团队项目级共享配置（可选）
+
+在任意业务代码仓库根目录创建 `.agents/agy-pilot.json`，即可让团队成员统一测试门禁与白名单规则：
+
+```json
+{
+  "routingMode": "auto",
+  "deliveryTestGate": true,
+  "deliveryTestCmd": "npm run typecheck && npm test",
+  "sensitivePathAllowlist": [".env.example", "tests/fixtures/mock.key"]
+}
+```
+
+可通过 CLI 快速导出模板或查看状态：
+
+```bash
+python3 scripts/pilot_cli.py --export-team-config
+python3 scripts/pilot_cli.py --status
+python3 scripts/pilot_cli.py --privacy-audit
+```
+
+---
+
+## 打开右侧控制面板
+
+- 在 Antigravity Desktop 右侧边栏点击 **`+`** 菜单，选择 **AGY Pilot**。
+- 或者直接在对话中发送：`打开 AGY Pilot 右侧控制面板`。
+
+---
+
+## 自检与测试
+
+```bash
+python3 -m unittest discover -s tests -p "test_*.py" -v
+python3 scripts/pilot_cli.py --privacy-audit
+agy plugin validate --strict .
+```

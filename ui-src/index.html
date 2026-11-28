@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY Pilot 控制面板</title>
+  <!--INLINE_CSS-->
+</head>
+<body>
+  <div id="app" class="pilot-shell">
+    <!-- 顶部零外联状态条 -->
+    <header class="privacy-banner">
+      <div class="privacy-title-row">
+        <div class="brand-group">
+          <span class="shield-dot" id="privacy-dot" aria-hidden="true"></span>
+          <div>
+            <div class="brand-title">AGY Pilot</div>
+            <div class="brand-sub" id="privacy-status-text">离线零外联护栏 · 校验中...</div>
+          </div>
+        </div>
+        <button id="btn-run-privacy" class="btn btn-sm btn-outline" type="button">立即自检</button>
+      </div>
+      <div class="stat-strip" id="stat-strip">
+        <span class="stat-pill">拦截 <strong id="stat-blocked">0</strong></span>
+        <span class="stat-pill">重试 <strong id="stat-retry">0</strong></span>
+        <span class="stat-pill">熔断 <strong id="stat-breaker">0</strong></span>
+        <span class="stat-pill">锁定 <strong id="stat-locked">0</strong></span>
+      </div>
+    </header>
+
+    <!-- 导航 Tab -->
+    <nav class="tab-bar" role="tablist">
+      <button class="tab-btn active" data-tab="config" type="button">护栏与路由</button>
+      <button class="tab-btn" data-tab="modes" type="button">模式决策</button>
+      <button class="tab-btn" data-tab="audit" type="button">审计日志</button>
+    </nav>
+
+    <div id="toast-bar" class="toast-bar hidden"></div>
+
+    <!-- Tab 1: 护栏与路由配置 -->
+    <main class="tab-content active" id="tab-config">
+      <section class="card">
+        <div class="card-title">自动路由与账号配额</div>
+        <div class="field">
+          <label for="cfg-routingMode">默认路由策略</label>
+          <select id="cfg-routingMode">
+            <option value="auto">智能自动路由（按规模直出/规划/多Agent）</option>
+            <option value="plan_first">规划优先（写源码前均需先出计划审批）</option>
+            <option value="guard_only">仅安全护栏（保留默认对话流）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfg-accountTier">账号配额档位</label>
+          <select id="cfg-accountTier">
+            <option value="free">Free（保护周配额，不主动触发付费命令）</option>
+            <option value="pro_ultra">Pro / Ultra（疑难故障可建议 /boost）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfg-routingBadgeMode">回复首行模式徽章</label>
+          <select id="cfg-routingBadgeMode">
+            <option value="all">全部显示（L0–L4 均显示专属徽章）</option>
+            <option value="non_trivial">仅复杂模式显示（仅 L1–L4 显示）</option>
+            <option value="off">关闭徽章</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfg-hookNoticeMode">Hook 零 Token 实时提示</label>
+          <select id="cfg-hookNoticeMode">
+            <option value="all">每轮显示（0 Token 消耗，不发给模型）</option>
+            <option value="events_only">仅覆写/锁事件时显示</option>
+            <option value="off">关闭实时提示</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">测试重试与卡死熔断</div>
+        <div class="field-row">
+          <div class="field">
+            <label for="cfg-maxRetries">自动重试上限 (0–50)</label>
+            <input id="cfg-maxRetries" type="number" min="0" max="50" />
+          </div>
+          <div class="field">
+            <label for="cfg-circuitBreakerThreshold">熔断阈值 (次)</label>
+            <input id="cfg-circuitBreakerThreshold" type="number" min="1" max="20" />
+          </div>
+        </div>
+        <label class="switch-row">
+          <input id="cfg-planApprovalGuard" type="checkbox" />
+          <span>开启 Plan 审批守卫（未批准前禁止改源码）</span>
+        </label>
+        <label class="switch-row">
+          <input id="cfg-deliveryTestGate" type="checkbox" />
+          <span>开启交付测试门禁（改完源码必须跑通测试）</span>
+        </label>
+        <div class="field">
+          <label for="cfg-deliveryTestCmd">自定义交付验证命令（留空则自动识别）</label>
+          <div class="inline-input">
+            <input id="cfg-deliveryTestCmd" type="text" placeholder="例如: npm run typecheck && npm test" />
+            <button id="btn-save-test-cmd" class="btn btn-sm" type="button">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">隐私防泄密与命令门禁</div>
+        <div class="field">
+          <label for="cfg-privacyGuardMode">敏感文件读取/修改守卫</label>
+          <select id="cfg-privacyGuardMode">
+            <option value="deny">硬拦截（推荐：直接禁止读取 .env / 私钥）</option>
+            <option value="force_ask">每次弹窗确认（忽略缓存授权）</option>
+            <option value="off">关闭</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfg-outboundNetworkGuard">外部网络外传命令守卫</label>
+          <select id="cfg-outboundNetworkGuard">
+            <option value="force_ask">每次弹窗确认（推荐）</option>
+            <option value="deny">直接拦截</option>
+            <option value="off">关闭</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfg-dangerousCommandGuard">高危破坏性命令守卫</label>
+          <select id="cfg-dangerousCommandGuard">
+            <option value="force_ask">每次弹窗确认（推荐）</option>
+            <option value="deny">直接拦截</option>
+            <option value="off">关闭</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>敏感路径放行白名单</label>
+          <div class="inline-input">
+            <input id="input-allow-pattern" type="text" placeholder="如 .env.dev 或 config/test.key" />
+            <button id="btn-add-allow" class="btn btn-sm" type="button">添加</button>
+          </div>
+          <div id="allowlist-tags" class="tag-list"></div>
+        </div>
+
+        <div class="field">
+          <div class="card-title-row">
+            <label for="input-deny-pattern">自定义额外敏感路径模式</label>
+            <button id="btn-reset-deny" class="btn btn-sm btn-outline" type="button">恢复默认</button>
+          </div>
+          <div class="inline-input">
+            <input id="input-deny-pattern" type="text" placeholder="如 *.jks 或 secrets/" />
+            <button id="btn-add-deny" class="btn btn-sm" type="button">添加</button>
+          </div>
+          <div id="denylist-tags" class="tag-list"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title-row">
+          <span class="card-title">当前会话锁状态</span>
+          <button id="btn-unlock-all" class="btn btn-sm btn-outline" type="button">全部解锁</button>
+        </div>
+        <div id="sessions-list" class="session-list">暂无活跃本地会话记录</div>
+      </section>
+    </main>
+
+    <!-- Tab 2: 模式决策导航 -->
+    <main class="tab-content" id="tab-modes">
+      <section class="card">
+        <div class="card-title">不知道该用哪种模式？看这里</div>
+        <div class="mode-list">
+          <div class="mode-item">
+            <div class="mode-head"><strong>⚡ L0 直出模式</strong><span class="badge">默认直行</span></div>
+            <p>纯提问、只读排查、1–2 文件微调（≤ 30 行）。直接给出结果并做局部验证。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>🧭 L1 澄清模式</strong><span class="badge">/grill-me</span></div>
+            <p>需求有歧义、缺边界条件或有多个选型。先出选择题对齐方案，再动手写代码。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>🗺️ L2 规划模式</strong><span class="badge">/plan</span></div>
+            <p>修改 ≥ 3 个文件、跨模块重构、数据结构/API 变更。先输出计划等待批准，防止乱改。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>🧩 L3 多 Agent 编排</strong><span class="badge">自动 / /swarm</span></div>
+            <p>独立模块并行、大范围检索或测试日志隔离。按 L1–L4 模型成本自动拆派；超大型并行可切 <code>/swarm</code>。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>🛡️ L4 攻坚与熔断</strong><span class="badge">只读 / /boost</span></div>
+            <p>死锁、竞态、内存泄漏或连续失败触发熔断。先锁写切只读诊断，Pro/Ultra 可切 <code>/boost</code>。</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">单轮口头指令速查（点击复制）</div>
+        <div class="phrase-grid">
+          <button class="phrase-chip" data-copy="这次跳过测试" type="button">这次跳过测试</button>
+          <button class="phrase-chip" data-copy="这次最多重试 5 次" type="button">这次最多重试 5 次</button>
+          <button class="phrase-chip" data-copy="这次不用重试" type="button">这次不用重试</button>
+          <button class="phrase-chip" data-copy="只看别改" type="button">只看别改</button>
+          <button class="phrase-chip" data-copy="跳过审批" type="button">跳过审批</button>
+          <button class="phrase-chip" data-copy="同意，按计划执行" type="button">同意，按计划执行</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Tab 3: 本地审计日志 -->
+    <main class="tab-content" id="tab-audit">
+      <section class="card">
+        <div class="card-title-row">
+          <span class="card-title">本地脱敏审计日志</span>
+          <div class="btn-group">
+            <button id="btn-refresh-audit" class="btn btn-sm btn-outline" type="button">刷新</button>
+            <button id="btn-clear-audit" class="btn btn-sm btn-danger" type="button">清空</button>
+          </div>
+        </div>
+        <p class="hint">仅记录事件类型、动作和脱敏摘要，绝不存储源码内容或敏感凭据。</p>
+        <div id="audit-list" class="audit-list">暂无拦截或重试记录</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">离线隐私自检详情</div>
+        <pre id="privacy-detail" class="code-box">尚未加载</pre>
+      </section>
+    </main>
+  </div>
+  <!--INLINE_JS-->
+</body>
+</html>
