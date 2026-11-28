@@ -149,6 +149,8 @@ function renderDashboard(data) {
   document.getElementById('cfg-accountTier').value = cfg.accountTier || 'free';
   document.getElementById('cfg-routingBadgeMode').value = cfg.routingBadgeMode || 'all';
   document.getElementById('cfg-hookNoticeMode').value = cfg.hookNoticeMode || 'all';
+  const predEl = document.getElementById('cfg-nextPromptPredictions');
+  if (predEl) predEl.checked = Boolean(cfg.nextPromptPredictions);
   document.getElementById('cfg-maxRetries').value = String(cfg.maxRetries ?? 3);
   document.getElementById('cfg-circuitBreakerThreshold').value = String(
     cfg.circuitBreakerThreshold ?? 3
@@ -253,6 +255,36 @@ function bindEvents() {
   });
   document.getElementById('cfg-deliveryTestGate')?.addEventListener('change', (e) => {
     updateConfig({ deliveryTestGate: Boolean(e.target.checked) });
+  });
+  document.getElementById('cfg-nextPromptPredictions')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await callServer('pilot_update_config', {
+      patch: { nextPromptPredictions: enabled },
+    });
+    if (!ok) {
+      // 保存失败时还原界面开关状态，保持与本地落盘一致
+      e.target.checked = !enabled;
+      return;
+    }
+    // 若当前视图绑定了对话上下文，同步透传开关变更确保当前会话即时生效
+    const caps = app.getHostCapabilities?.();
+    if (caps?.updateModelContext) {
+      try {
+        await app.updateModelContext({
+          content: [
+            {
+              type: 'text',
+              text: enabled
+                ? '[AGY Pilot 下一条消息预测] 用户已在控制面板开启此功能：请在每次正式回复末尾附加 2–3 条编号（1/2/3）的下一条消息建议。'
+                : '[AGY Pilot 下一条消息预测] 用户已在控制面板关闭此功能：请停止在回复末尾附加下一条消息建议。',
+            },
+          ],
+        });
+      } catch {
+        // 忽略不支持的视图（如 global 视图）
+      }
+    }
+    showToast(enabled ? '已开启下一条消息预测' : '已关闭下一条消息预测');
   });
 
   document.getElementById('btn-save-test-cmd')?.addEventListener('click', () => {

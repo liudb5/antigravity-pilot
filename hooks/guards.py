@@ -658,6 +658,63 @@ def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
     return False
 
 
+_PREDICTIONS_OFF_RE = re.compile(
+    r"(?:关闭|关掉|停用|禁用|取消)(?:下一条|下条|消息|输入)?(?:消息)?预测"
+    r"|(?:不要|别|不用|无需|停止|不再)(?:开启|打开|启用)(?:下一条|下条|消息|输入)?(?:消息)?预测"
+    r"|\b(?:disable|turn\s+off|stop)\s+(?:next[\s-]?(?:prompt[\s-]?)?)?predictions?\b"
+    r"|\b(?:don'?t|do\s+not)\s+(?:enable|turn\s+on)\s+(?:next[\s-]?(?:prompt[\s-]?)?)?predictions?\b"
+)
+_PREDICTIONS_ON_RE = re.compile(
+    r"(?:开启|打开|启用)(?:下一条|下条|消息|输入)?(?:消息)?预测"
+    r"|\b(?:enable|turn\s+on)\s+(?:next[\s-]?(?:prompt[\s-]?)?)?predictions?\b"
+)
+_PREDICTIONS_CLAUSE_SPLIT_RE = re.compile(r"[，,。\.；;！!？?\n]+")
+_PREDICTIONS_META_PREFIX_RE = re.compile(
+    r"(?:检查|审核|审查|查看|看下|看看|解释|说明|分析|测试|排查|讨论|关于|什么是|为什么|怎么实现|如何实现|review|check|explain|test|debug)"
+)
+_PREDICTIONS_ACTION_GUIDE_RE = re.compile(
+    r"(?:顺便|然后|同时|并且|请帮我|帮我直接|马上|立即)"
+)
+_PREDICTIONS_META_SUFFIX_RE = re.compile(
+    r"^\s*(?:这个|该|的)?(?:功能|逻辑|正则|实现|代码|开关|特性|需求)"
+)
+
+
+def _is_quoted_match(clause: str, match: re.Match[str]) -> bool:
+    """判断匹配片段是否被引号或反引号包裹，避免代码/示例讨论误触发。"""
+    start, end = match.span()
+    left = clause[start - 1] if start > 0 else ""
+    right = clause[end] if end < len(clause) else ""
+    if left == "`" or right == "`":
+        return True
+    return bool(left and right and left in "\"'“‘「『" and right in "\"'”’」』")
+
+
+def _parse_predictions_directive(lower: str) -> bool | None:
+    """按子句解析下一条消息预测开/关指令，排除否定开启与元讨论误触发。"""
+    for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
+        if not clause.strip():
+            continue
+        match = _PREDICTIONS_OFF_RE.search(clause)
+        value: bool | None = False if match else None
+        if match is None:
+            match = _PREDICTIONS_ON_RE.search(clause)
+            if match:
+                value = True
+        if match is None or value is None:
+            continue
+        if _is_quoted_match(clause, match):
+            continue
+        prefix = clause[: match.start()]
+        suffix = clause[match.end() :]
+        if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
+            continue
+        if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
+            continue
+        return value
+    return None
+
+
 def parse_turn_directives(user_text: str) -> dict[str, Any]:
     """解析用户当轮文本中的口头覆写指令与审批/只读信号。"""
     text = str(user_text or "").strip()
@@ -695,6 +752,10 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
         lower,
     ):
         directives["isApproval"] = True
+
+    pred_directive = _parse_predictions_directive(lower)
+    if pred_directive is not None:
+        directives["nextPromptPredictions"] = pred_directive
 
     # 判定是否为纯问答或只读查看请求（用于 plan_first 模式下避免误锁纯提问）
     if not text or re.search(

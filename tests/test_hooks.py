@@ -13,7 +13,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hooks.config import resolve_data_dir, save_config
 from hooks.engine import process_hook_event
-from hooks.state import append_audit, load_session, read_audit, save_session
+from hooks.guards import parse_turn_directives
+from hooks.state import (
+    append_audit,
+    clear_session_predictions_override,
+    load_session,
+    read_audit,
+    save_session,
+)
 
 
 class TestHooksEngine(unittest.TestCase):
@@ -738,6 +745,186 @@ class TestHooksEngine(unittest.TestCase):
                 os.environ.pop("PLUGIN_DATA", None)
             else:
                 os.environ["PLUGIN_DATA"] = old_env
+
+    def test_next_prompt_predictions_default_off_and_toggles(self) -> None:
+        """下一条消息预测默认关闭；支持配置开关与对话口头指令实时开/关。"""
+        conv = "c-pred"
+        # 1. 默认关闭：首次 PreInvocation 不注入下一条消息预测提示
+        res_default = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "帮我看看项目结构",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        default_msgs = [
+            s["systemMessage"]["systemMessage"]
+            for s in res_default.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        ]
+        self.assertNotIn("下一条消息预测", "\n".join(default_msgs))
+
+        # 2. 全局配置开启后注入开启提示；再关闭后注入关闭提示
+        save_config({"nextPromptPredictions": True}, data_dir=self.data_dir)
+        res_cfg_on = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "继续检查",
+                "invocationNum": 1,
+                "initialNumSteps": 3,
+            },
+            data_dir=self.data_dir,
+        )
+        on_msgs = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_cfg_on.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 下一条消息预测] 已开启", on_msgs)
+
+        save_config({"nextPromptPredictions": False}, data_dir=self.data_dir)
+        res_cfg_off = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "好了",
+                "invocationNum": 1,
+                "initialNumSteps": 5,
+            },
+            data_dir=self.data_dir,
+        )
+        off_msgs = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_cfg_off.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 下一条消息预测] 已关闭", off_msgs)
+
+        # 3. 新会话通过对话口头指令开启与关闭
+        conv2 = "c-pred-chat"
+        res_chat_on = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv2,
+                "lastUserInput": "帮我整理下接口，顺便开启下一条预测",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        sess2 = load_session(conv2, data_dir=self.data_dir)
+        self.assertIs(sess2["sessionPredictionsOverride"], True)
+        chat_on_steps = res_chat_on.get("injectSteps", [])
+        md_on = next(
+            s["systemMessage"]["metadata"]["user_markdown"]
+            for s in chat_on_steps
+            if s.get("systemMessage", {}).get("metadata")
+        )
+        self.assertIn("已开启下一条预测", md_on)
+        sys_on = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in chat_on_steps
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 下一条消息预测] 已开启", sys_on)
+
+        res_chat_off = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv2,
+                "lastUserInput": "关闭下一条预测",
+                "invocationNum": 1,
+                "initialNumSteps": 4,
+            },
+            data_dir=self.data_dir,
+        )
+        sess2_off = load_session(conv2, data_dir=self.data_dir)
+        self.assertIs(sess2_off["sessionPredictionsOverride"], False)
+        sys_off = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_chat_off.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 下一条消息预测] 已关闭", sys_off)
+
+    def test_next_prompt_predictions_regex_and_panel_sync(self) -> None:
+        """验证防误触发正则、英文表达识别，以及面板清理会话覆写后的状态翻转。"""
+        # 1. 否定开启与英文关闭
+        for text in (
+            "不要开启下一条预测",
+            "别打开下一条预测",
+            "don't enable predictions",
+            "disable next prompt predictions",
+        ):
+            self.assertIs(
+                parse_turn_directives(text).get("nextPromptPredictions"),
+                False,
+                f"预期解析为 False: {text}",
+            )
+
+        # 2. 英文开启与复合句后半句开启
+        for text in (
+            "enable next prompt predictions",
+            "turn on next-prompt predictions",
+            "先帮我看看代码，顺便开启下一条预测",
+        ):
+            self.assertIs(
+                parse_turn_directives(text).get("nextPromptPredictions"),
+                True,
+                f"预期解析为 True: {text}",
+            )
+
+        # 3. 元讨论与反引号语境不误触发
+        for text in (
+            "帮我审查一下开启下一条预测这个功能的逻辑",
+            "测试 `开启下一条预测` 的正则",
+            "看看关闭下一条预测的实现代码",
+        ):
+            self.assertNotIn(
+                "nextPromptPredictions",
+                parse_turn_directives(text),
+                f"元讨论/反引号语境不应触发开关: {text}",
+            )
+
+        # 4. 会话口头开启后，通过面板关闭并清除覆写，下一轮正确翻转关闭
+        conv = "c-pred-sync"
+        process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "开启下一条预测",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertIs(load_session(conv, data_dir=self.data_dir)["sessionPredictionsOverride"], True)
+
+        save_config({"nextPromptPredictions": False}, data_dir=self.data_dir)
+        cleared = clear_session_predictions_override(data_dir=self.data_dir)
+        self.assertEqual(cleared, 1)
+        self.assertIsNone(load_session(conv, data_dir=self.data_dir)["sessionPredictionsOverride"])
+
+        res_after_panel_off = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "继续",
+                "invocationNum": 1,
+                "initialNumSteps": 3,
+            },
+            data_dir=self.data_dir,
+        )
+        sys_msgs = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_after_panel_off.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 下一条消息预测] 已关闭", sys_msgs)
 
 
 if __name__ == "__main__":

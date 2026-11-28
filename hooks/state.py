@@ -35,6 +35,7 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastTurnInputHash": "",
     "lastTurnInitialSteps": None,
     "lastInvocationNum": None,
+    "sessionPredictionsOverride": None,
     "lastInjectedPolicyKey": "",
 }
 
@@ -118,6 +119,34 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
                 data["editFailCycles"] = 0
                 data["planLockActive"] = False
                 data["planApproved"] = True
+                data["updatedAt"] = time.time()
+                atomic_write_json(path, data)
+                count += 1
+            except (OSError, ValueError):
+                continue
+    return count
+
+
+def clear_session_predictions_override(data_dir: str | Path | None = None) -> int:
+    """清除全部活跃会话的下一条消息预测口头覆写，使全局配置立即生效。"""
+    resolved_dir = resolve_data_dir(data_dir)
+    sessions_dir = resolved_dir / "sessions"
+    if not sessions_dir.is_dir():
+        return 0
+
+    count = 0
+    for path in sessions_dir.glob("*.json"):
+        if not path.is_file():
+            continue
+        with file_lock(_session_lock_path(resolved_dir, path.stem)):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if data.get("sessionPredictionsOverride") is None:
+                    continue
+                # 仅清除口头覆写并保留 lastInjectedPolicyKey，确保下一轮能感知状态翻转
+                data["sessionPredictionsOverride"] = None
                 data["updatedAt"] = time.time()
                 atomic_write_json(path, data)
                 count += 1

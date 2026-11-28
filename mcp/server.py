@@ -23,6 +23,7 @@ from hooks.config import (  # noqa: E402
 from hooks.privacy_scanner import run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
     clear_audit,
+    clear_session_predictions_override,
     compute_stats,
     list_recent_sessions,
     read_audit,
@@ -167,6 +168,7 @@ class PilotMcpServer:
                 "status": "ready",
                 "routingMode": dashboard["config"]["routingMode"],
                 "accountTier": dashboard["config"]["accountTier"],
+                "nextPromptPredictions": dashboard["config"]["nextPromptPredictions"],
                 "maxRetries": dashboard["config"]["maxRetries"],
                 "privacyPassed": dashboard["privacy"]["passed"],
             }
@@ -196,6 +198,8 @@ class PilotMcpServer:
                     "content": [{"type": "text", "text": "配置校验失败: " + "; ".join(errors)}],
                 }
             save_config(cleaned, data_dir=self.data_dir)
+            if "nextPromptPredictions" in cleaned:
+                clear_session_predictions_override(data_dir=self.data_dir)
             dashboard = self.build_dashboard(refresh_privacy=False)
             return {
                 "content": [

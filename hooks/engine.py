@@ -79,12 +79,24 @@ def _badge_preference_message(badge_mode: str) -> str | None:
     return None
 
 
-def _policy_messages(config: dict[str, Any]) -> tuple[str, list[str]]:
-    """根据当前路由策略、徽章模式与账号档位生成策略指纹与精简系统指令。"""
+def _effective_predictions(
+    config: dict[str, Any], session: dict[str, Any] | None = None
+) -> bool:
+    """结合全局配置与本会话口头覆写，计算当前是否开启下一条消息预测。"""
+    if isinstance(session, dict) and isinstance(session.get("sessionPredictionsOverride"), bool):
+        return bool(session["sessionPredictionsOverride"])
+    return bool(config.get("nextPromptPredictions", False))
+
+
+def _policy_messages(
+    config: dict[str, Any], session: dict[str, Any] | None = None
+) -> tuple[str, list[str]]:
+    """根据当前路由策略、徽章模式、账号档位与预测开关生成策略指纹与精简系统指令。"""
     routing_mode = str(config.get("routingMode", "auto"))
     badge_mode = str(config.get("routingBadgeMode", "all"))
     account_tier = str(config.get("accountTier", "free"))
-    policy_key = f"{routing_mode}|{badge_mode}|{account_tier}"
+    pred_on = _effective_predictions(config, session)
+    policy_key = f"{routing_mode}|{badge_mode}|{account_tier}|pred={int(pred_on)}"
 
     msgs: list[str] = []
     if routing_mode == "guard_only":
@@ -99,6 +111,15 @@ def _policy_messages(config: dict[str, Any]) -> tuple[str, list[str]]:
     if account_tier == "pro_ultra":
         msgs.append(
             "[AGY Pilot 配额档位] 当前账号为 Pro/Ultra 档位：遇疑难死锁/并发故障或熔断时可主动建议 /boost。"
+        )
+
+    if pred_on:
+        msgs.append(
+            "[AGY Pilot 下一条消息预测] 已开启：请在每次正式回复正文末尾，结合当前线程上下文附带 2–3 条具体可执行的下一条消息建议（编号 1/2/3，用户可直接回复数字执行）。"
+        )
+    elif isinstance(session, dict) and str(session.get("lastInjectedPolicyKey") or "").endswith("pred=1"):
+        msgs.append(
+            "[AGY Pilot 下一条消息预测] 已关闭：请停止在回复末尾附加下一条消息建议。"
         )
 
     return policy_key, msgs
@@ -129,6 +150,12 @@ def _build_pre_invocation_notice(
     if directives.get("isApproval"):
         tags.append("✅ 已批准执行")
         has_special_event = True
+    if directives.get("nextPromptPredictions") is True:
+        tags.append("💡 已开启下一条预测")
+        has_special_event = True
+    elif directives.get("nextPromptPredictions") is False:
+        tags.append("💡 已关闭下一条预测")
+        has_special_event = True
 
     if session.get("circuitBreakerTripped"):
         tags.append("🛡️ 熔断锁激活")
@@ -157,7 +184,7 @@ def _handle_session_start(
     cleanup_old_sessions(data_dir=data_dir)
     conv_id = payload.get("conversationId")
     session = load_session(conv_id, data_dir=data_dir)
-    policy_key, policy_msgs = _policy_messages(config)
+    policy_key, policy_msgs = _policy_messages(config, session)
     session["lastInjectedPolicyKey"] = policy_key
     save_session(session, data_dir=data_dir)
 
@@ -217,6 +244,8 @@ def _handle_pre_invocation(
             session["lastInvocationNum"] = invocation_num
         session["retryCount"] = 0
         session["turnOverrides"] = directives
+        if "nextPromptPredictions" in directives:
+            session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
         session["editedSourceFiles"] = []
         session["dirtySinceLastTest"] = False
         session["lastTestPassed"] = None
@@ -276,7 +305,7 @@ def _handle_pre_invocation(
             "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
         )
 
-    policy_key, policy_msgs = _policy_messages(config)
+    policy_key, policy_msgs = _policy_messages(config, session)
     if policy_key != session.get("lastInjectedPolicyKey"):
         session["lastInjectedPolicyKey"] = policy_key
         session_dirty = True

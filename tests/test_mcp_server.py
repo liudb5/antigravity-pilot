@@ -10,6 +10,9 @@ import unittest
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN_ROOT))
+
+from hooks.state import load_session, save_session  # noqa: E402
 
 
 class TestMcpStdioServer(unittest.TestCase):
@@ -45,7 +48,13 @@ class TestMcpStdioServer(unittest.TestCase):
                     "method": "tools/call",
                     "params": {
                         "name": "pilot_update_config",
-                        "arguments": {"patch": {"maxRetries": 7, "deliveryTestGate": True}},
+                        "arguments": {
+                            "patch": {
+                                "maxRetries": 7,
+                                "deliveryTestGate": True,
+                                "nextPromptPredictions": True,
+                            }
+                        },
                     },
                 },
                 {
@@ -87,13 +96,16 @@ class TestMcpStdioServer(unittest.TestCase):
 
             html_content = by_id[4]["result"]["contents"][0]["text"]
             self.assertIn("AGY Pilot", html_content)
+            self.assertIn("cfg-nextPromptPredictions", html_content)
 
             open_res = by_id[5]["result"]["structuredContent"]
             self.assertEqual(open_res["config"]["maxRetries"], 3)
+            self.assertFalse(open_res["config"]["nextPromptPredictions"])
 
             upd_res = by_id[6]["result"]["structuredContent"]
             self.assertEqual(upd_res["config"]["maxRetries"], 7)
             self.assertTrue(upd_res["config"]["deliveryTestGate"])
+            self.assertTrue(upd_res["config"]["nextPromptPredictions"])
 
             priv_res = by_id[7]["result"]["structuredContent"]
             self.assertTrue(priv_res["passed"])
@@ -179,6 +191,56 @@ class TestMcpStdioServer(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(json.loads(ok_cli.stdout)["maxRetries"], 5)
+
+    def test_panel_and_cli_override_clears_session_predictions(self) -> None:
+        """验证 MCP 面板与 CLI 修改 nextPromptPredictions 时会清理会话级口头覆写。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess = load_session("c-override", data_dir=tmpdir)
+            sess["sessionPredictionsOverride"] = True
+            save_session(sess, data_dir=tmpdir)
+
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "pilot_update_config",
+                    "arguments": {"patch": {"nextPromptPredictions": False}},
+                },
+            }
+            subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "mcp" / "server.py"), "--data-dir", tmpdir],
+                input=json.dumps(req) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            self.assertIsNone(
+                load_session("c-override", data_dir=tmpdir)["sessionPredictionsOverride"]
+            )
+
+            sess2 = load_session("c-override", data_dir=tmpdir)
+            sess2["sessionPredictionsOverride"] = False
+            save_session(sess2, data_dir=tmpdir)
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(PLUGIN_ROOT / "scripts" / "pilot_cli.py"),
+                    "--data-dir",
+                    tmpdir,
+                    "--set",
+                    "nextPromptPredictions=true",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            self.assertIsNone(
+                load_session("c-override", data_dir=tmpdir)["sessionPredictionsOverride"]
+            )
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from hooks.config import (  # noqa: E402
 from hooks.privacy_scanner import run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
     clear_audit,
+    clear_session_predictions_override,
     compute_stats,
     list_recent_sessions,
     reset_session_locks,
@@ -70,6 +71,7 @@ def main() -> int:
             "accountTier": "free",
             "routingBadgeMode": "all",
             "hookNoticeMode": "all",
+            "nextPromptPredictions": False,
             "maxRetries": 3,
             "deliveryTestGate": True,
             "deliveryTestCmd": "npm test",
@@ -102,6 +104,8 @@ def main() -> int:
             sys.stderr.write("错误: " + "; ".join(errors) + "\n")
             return 2
         updated = save_config(cleaned, data_dir=data_dir)
+        if "nextPromptPredictions" in cleaned:
+            clear_session_predictions_override(data_dir=data_dir)
         sys.stdout.write(json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
         return 0
 
