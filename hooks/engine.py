@@ -88,15 +88,26 @@ def _effective_predictions(
     return bool(config.get("nextPromptPredictions", False))
 
 
+def _effective_quota_saver(
+    config: dict[str, Any], session: dict[str, Any] | None = None
+) -> bool:
+    """结合全局配置与本会话口头覆写，计算当前是否开启省额保缓存模式。"""
+    if isinstance(session, dict) and isinstance(session.get("sessionQuotaSaverOverride"), bool):
+        return bool(session["sessionQuotaSaverOverride"])
+    return bool(config.get("quotaSaverMode", False))
+
+
 def _policy_messages(
     config: dict[str, Any], session: dict[str, Any] | None = None
 ) -> tuple[str, list[str]]:
-    """根据当前路由策略、徽章模式、账号档位与预测开关生成策略指纹与精简系统指令。"""
+    """根据当前路由策略、徽章模式、账号档位与开关状态生成策略指纹与精简系统指令。"""
     routing_mode = str(config.get("routingMode", "auto"))
     badge_mode = str(config.get("routingBadgeMode", "all"))
     account_tier = str(config.get("accountTier", "free"))
     pred_on = _effective_predictions(config, session)
-    policy_key = f"{routing_mode}|{badge_mode}|{account_tier}|pred={int(pred_on)}"
+    quota_on = _effective_quota_saver(config, session)
+    policy_key = f"{routing_mode}|{badge_mode}|{account_tier}|pred={int(pred_on)}|quota={int(quota_on)}"
+    last_tokens = set(str((session or {}).get("lastInjectedPolicyKey") or "").split("|"))
 
     msgs: list[str] = []
     if routing_mode == "guard_only":
@@ -117,9 +128,18 @@ def _policy_messages(
         msgs.append(
             "[AGY Pilot 下一条消息预测] 已开启：请在每次正式回复正文末尾，结合当前线程上下文附带 2–3 条具体可执行的下一条消息建议（编号 1/2/3，用户可直接回复数字执行）。"
         )
-    elif isinstance(session, dict) and str(session.get("lastInjectedPolicyKey") or "").endswith("pred=1"):
+    elif "pred=1" in last_tokens:
         msgs.append(
             "[AGY Pilot 下一条消息预测] 已关闭：请停止在回复末尾附加下一条消息建议。"
+        )
+
+    if quota_on:
+        msgs.append(
+            "[AGY Pilot 省额保缓存] 已开启：优先在当前单主模型会话内按需加载 Skills（如 release-check）完成任务以吃满 Prompt Cache；避免自动派发 pilot-* 插件子 Agent 或高频双模型切换（规避子 Agent 4× 扣额与缓存清空），仅在用户显式要求或大规模独立并行任务时启用多 Agent / /swarm。"
+        )
+    elif "quota=1" in last_tokens:
+        msgs.append(
+            "[AGY Pilot 省额保缓存] 已关闭：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。"
         )
 
     return policy_key, msgs
@@ -155,6 +175,12 @@ def _build_pre_invocation_notice(
         has_special_event = True
     elif directives.get("nextPromptPredictions") is False:
         tags.append("💡 已关闭下一条预测")
+        has_special_event = True
+    if directives.get("quotaSaverMode") is True:
+        tags.append("💰 已开启省额保缓存")
+        has_special_event = True
+    elif directives.get("quotaSaverMode") is False:
+        tags.append("💰 已关闭省额保缓存")
         has_special_event = True
 
     if session.get("circuitBreakerTripped"):
@@ -246,6 +272,8 @@ def _handle_pre_invocation(
         session["turnOverrides"] = directives
         if "nextPromptPredictions" in directives:
             session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
+        if "quotaSaverMode" in directives:
+            session["sessionQuotaSaverOverride"] = directives["quotaSaverMode"]
         session["editedSourceFiles"] = []
         session["dirtySinceLastTest"] = False
         session["lastTestPassed"] = None

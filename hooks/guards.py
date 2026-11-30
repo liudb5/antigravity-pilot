@@ -668,6 +668,17 @@ _PREDICTIONS_ON_RE = re.compile(
     r"(?:开启|打开|启用)(?:下一条|下条|消息|输入)?(?:消息)?预测"
     r"|\b(?:enable|turn\s+on)\s+(?:next[\s-]?(?:prompt[\s-]?)?)?predictions?\b"
 )
+_QUOTA_SAVER_OFF_RE = re.compile(
+    r"(?:关闭|关掉|停用|禁用|取消)(?:省额|保缓存|省额保缓存)(?:模式)?"
+    r"|(?:不要|别|不用|无需|停止|不再)(?:开启|打开|启用)(?:省额|保缓存|省额保缓存)(?:模式)?"
+    r"|\b(?:disable|turn\s+off|stop)\s+quota[\s-]?saver(?:\s+mode)?\b"
+    r"|\bquota[\s-]?saver\s+off\b"
+)
+_QUOTA_SAVER_ON_RE = re.compile(
+    r"(?:开启|打开|启用)(?:省额|保缓存|省额保缓存)(?:模式)?"
+    r"|\b(?:enable|turn\s+on)\s+quota[\s-]?saver(?:\s+mode)?\b"
+    r"|\bquota[\s-]?saver\s+on\b"
+)
 _PREDICTIONS_CLAUSE_SPLIT_RE = re.compile(r"[，,。\.；;！!？?\n]+")
 _PREDICTIONS_META_PREFIX_RE = re.compile(
     r"(?:检查|审核|审查|查看|看下|看看|解释|说明|分析|测试|排查|讨论|关于|什么是|为什么|怎么实现|如何实现|review|check|explain|test|debug)"
@@ -690,15 +701,19 @@ def _is_quoted_match(clause: str, match: re.Match[str]) -> bool:
     return bool(left and right and left in "\"'“‘「『" and right in "\"'”’」』")
 
 
-def _parse_predictions_directive(lower: str) -> bool | None:
-    """按子句解析下一条消息预测开/关指令，排除否定开启与元讨论误触发。"""
+def _parse_bool_clause_directive(
+    lower: str,
+    on_re: re.Pattern[str],
+    off_re: re.Pattern[str],
+) -> bool | None:
+    """按子句解析布尔型口头开关指令，排除否定开启、引号引用与元讨论误触发。"""
     for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
         if not clause.strip():
             continue
-        match = _PREDICTIONS_OFF_RE.search(clause)
+        match = off_re.search(clause)
         value: bool | None = False if match else None
         if match is None:
-            match = _PREDICTIONS_ON_RE.search(clause)
+            match = on_re.search(clause)
             if match:
                 value = True
         if match is None or value is None:
@@ -713,6 +728,16 @@ def _parse_predictions_directive(lower: str) -> bool | None:
             continue
         return value
     return None
+
+
+def _parse_predictions_directive(lower: str) -> bool | None:
+    """按子句解析下一条消息预测开/关指令，排除否定开启与元讨论误触发。"""
+    return _parse_bool_clause_directive(lower, _PREDICTIONS_ON_RE, _PREDICTIONS_OFF_RE)
+
+
+def _parse_quota_saver_directive(lower: str) -> bool | None:
+    """按子句解析省额保缓存模式开/关指令，排除否定开启与元讨论误触发。"""
+    return _parse_bool_clause_directive(lower, _QUOTA_SAVER_ON_RE, _QUOTA_SAVER_OFF_RE)
 
 
 def parse_turn_directives(user_text: str) -> dict[str, Any]:
@@ -756,6 +781,10 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
     pred_directive = _parse_predictions_directive(lower)
     if pred_directive is not None:
         directives["nextPromptPredictions"] = pred_directive
+
+    quota_directive = _parse_quota_saver_directive(lower)
+    if quota_directive is not None:
+        directives["quotaSaverMode"] = quota_directive
 
     # 判定是否为纯问答或只读查看请求（用于 plan_first 模式下避免误锁纯提问）
     if not text or re.search(

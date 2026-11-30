@@ -17,6 +17,7 @@ from hooks.guards import parse_turn_directives
 from hooks.state import (
     append_audit,
     clear_session_predictions_override,
+    clear_session_quota_saver_override,
     load_session,
     read_audit,
     save_session,
@@ -925,6 +926,122 @@ class TestHooksEngine(unittest.TestCase):
             if s.get("systemMessage", {}).get("systemMessage")
         )
         self.assertIn("[AGY Pilot 下一条消息预测] 已关闭", sys_msgs)
+
+    def test_quota_saver_mode_and_policy_flip_isolation(self) -> None:
+        """验证省额保缓存模式默认值、口头指令正则防误触发，以及与预测开关组合时的翻转隔离。"""
+        conv = "c-quota"
+        # 1. 默认关闭，不注入省额提示
+        res_default = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "帮我看看代码",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        default_sys = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_default.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertNotIn("省额保缓存", default_sys)
+
+        # 2. 同时开启省额模式与下一条预测，验证双方提示均注入且能独立翻转关闭
+        save_config(
+            {"quotaSaverMode": True, "nextPromptPredictions": True},
+            data_dir=self.data_dir,
+        )
+        res_both_on = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "继续重构",
+                "invocationNum": 1,
+                "initialNumSteps": 3,
+            },
+            data_dir=self.data_dir,
+        )
+        both_on_sys = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_both_on.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 省额保缓存] 已开启", both_on_sys)
+        self.assertIn("[AGY Pilot 下一条消息预测] 已开启", both_on_sys)
+
+        # 仅关闭预测，保留省额模式：必须正确触发“下一条消息预测已关闭”
+        save_config(
+            {"quotaSaverMode": True, "nextPromptPredictions": False},
+            data_dir=self.data_dir,
+        )
+        res_pred_off = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "下一步",
+                "invocationNum": 1,
+                "initialNumSteps": 5,
+            },
+            data_dir=self.data_dir,
+        )
+        pred_off_sys = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_pred_off.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 下一条消息预测] 已关闭", pred_off_sys)
+        self.assertIn("[AGY Pilot 省额保缓存] 已开启", pred_off_sys)
+
+        # 再关闭省额模式，验证正确翻转提示
+        save_config({"quotaSaverMode": False}, data_dir=self.data_dir)
+        res_quota_off = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "恢复并行",
+                "invocationNum": 1,
+                "initialNumSteps": 7,
+            },
+            data_dir=self.data_dir,
+        )
+        quota_off_sys = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in res_quota_off.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("[AGY Pilot 省额保缓存] 已关闭", quota_off_sys)
+
+        # 3. 口头指令正则与防误触发校验
+        for text in ("开启省额模式", "enable quota saver", "先检查结构，顺便打开保缓存模式"):
+            self.assertIs(parse_turn_directives(text).get("quotaSaverMode"), True, text)
+        for text in ("关闭省额模式", "不要开启省额模式", "disable quota saver", "quota saver off"):
+            self.assertIs(parse_turn_directives(text).get("quotaSaverMode"), False, text)
+        for text in ('检查"开启省额模式"正则逻辑', "测试 `关闭省额模式` 这个功能"):
+            self.assertNotIn("quotaSaverMode", parse_turn_directives(text), text)
+
+        # 4. 会话级口头开启后由面板/CLI 清除覆写
+        conv2 = "c-quota-sync"
+        res_chat = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv2,
+                "lastUserInput": "开启省额模式",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        md_chat = next(
+            s["systemMessage"]["metadata"]["user_markdown"]
+            for s in res_chat.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("metadata")
+        )
+        self.assertIn("已开启省额保缓存", md_chat)
+        self.assertIs(load_session(conv2, data_dir=self.data_dir)["sessionQuotaSaverOverride"], True)
+        self.assertEqual(clear_session_quota_saver_override(data_dir=self.data_dir), 1)
+        self.assertIsNone(load_session(conv2, data_dir=self.data_dir)["sessionQuotaSaverOverride"])
 
 
 if __name__ == "__main__":

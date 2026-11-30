@@ -53,6 +53,7 @@ class TestMcpStdioServer(unittest.TestCase):
                                 "maxRetries": 7,
                                 "deliveryTestGate": True,
                                 "nextPromptPredictions": True,
+                                "quotaSaverMode": True,
                             }
                         },
                     },
@@ -97,15 +98,22 @@ class TestMcpStdioServer(unittest.TestCase):
             html_content = by_id[4]["result"]["contents"][0]["text"]
             self.assertIn("AGY Pilot", html_content)
             self.assertIn("cfg-nextPromptPredictions", html_content)
+            self.assertIn("cfg-quotaSaverMode", html_content)
+
+            open_summary = json.loads(by_id[5]["result"]["content"][0]["text"])
+            self.assertIn("quotaSaverMode", open_summary)
+            self.assertFalse(open_summary["quotaSaverMode"])
 
             open_res = by_id[5]["result"]["structuredContent"]
             self.assertEqual(open_res["config"]["maxRetries"], 3)
             self.assertFalse(open_res["config"]["nextPromptPredictions"])
+            self.assertFalse(open_res["config"]["quotaSaverMode"])
 
             upd_res = by_id[6]["result"]["structuredContent"]
             self.assertEqual(upd_res["config"]["maxRetries"], 7)
             self.assertTrue(upd_res["config"]["deliveryTestGate"])
             self.assertTrue(upd_res["config"]["nextPromptPredictions"])
+            self.assertTrue(upd_res["config"]["quotaSaverMode"])
 
             priv_res = by_id[7]["result"]["structuredContent"]
             self.assertTrue(priv_res["passed"])
@@ -240,6 +248,56 @@ class TestMcpStdioServer(unittest.TestCase):
             )
             self.assertIsNone(
                 load_session("c-override", data_dir=tmpdir)["sessionPredictionsOverride"]
+            )
+
+    def test_panel_and_cli_override_clears_session_quota_saver(self) -> None:
+        """验证 MCP 面板与 CLI 修改 quotaSaverMode 时会清理会话级口头覆写。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess = load_session("c-quota-override", data_dir=tmpdir)
+            sess["sessionQuotaSaverOverride"] = True
+            save_session(sess, data_dir=tmpdir)
+
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "pilot_update_config",
+                    "arguments": {"patch": {"quotaSaverMode": False}},
+                },
+            }
+            subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "mcp" / "server.py"), "--data-dir", tmpdir],
+                input=json.dumps(req) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            self.assertIsNone(
+                load_session("c-quota-override", data_dir=tmpdir)["sessionQuotaSaverOverride"]
+            )
+
+            sess2 = load_session("c-quota-override", data_dir=tmpdir)
+            sess2["sessionQuotaSaverOverride"] = False
+            save_session(sess2, data_dir=tmpdir)
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(PLUGIN_ROOT / "scripts" / "pilot_cli.py"),
+                    "--data-dir",
+                    tmpdir,
+                    "--set",
+                    "quotaSaverMode=true",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            self.assertIsNone(
+                load_session("c-quota-override", data_dir=tmpdir)["sessionQuotaSaverOverride"]
             )
 
 

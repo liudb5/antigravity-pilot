@@ -151,6 +151,8 @@ function renderDashboard(data) {
   document.getElementById('cfg-hookNoticeMode').value = cfg.hookNoticeMode || 'all';
   const predEl = document.getElementById('cfg-nextPromptPredictions');
   if (predEl) predEl.checked = Boolean(cfg.nextPromptPredictions);
+  const quotaEl = document.getElementById('cfg-quotaSaverMode');
+  if (quotaEl) quotaEl.checked = Boolean(cfg.quotaSaverMode);
   document.getElementById('cfg-maxRetries').value = String(cfg.maxRetries ?? 3);
   document.getElementById('cfg-circuitBreakerThreshold').value = String(
     cfg.circuitBreakerThreshold ?? 3
@@ -285,6 +287,34 @@ function bindEvents() {
       }
     }
     showToast(enabled ? '已开启下一条消息预测' : '已关闭下一条消息预测');
+  });
+  document.getElementById('cfg-quotaSaverMode')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await callServer('pilot_update_config', {
+      patch: { quotaSaverMode: enabled },
+    });
+    if (!ok) {
+      e.target.checked = !enabled;
+      return;
+    }
+    const caps = app.getHostCapabilities?.();
+    if (caps?.updateModelContext) {
+      try {
+        await app.updateModelContext({
+          content: [
+            {
+              type: 'text',
+              text: enabled
+                ? '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发插件子 Agent。'
+                : '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。',
+            },
+          ],
+        });
+      } catch {
+        // 忽略不支持的视图
+      }
+    }
+    showToast(enabled ? '已开启省额保缓存模式' : '已关闭省额保缓存模式');
   });
 
   document.getElementById('btn-save-test-cmd')?.addEventListener('click', () => {

@@ -42,6 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "routingBadgeMode": "all",
     "hookNoticeMode": "all",
     "nextPromptPredictions": False,
+    "quotaSaverMode": False,
     "maxRetries": 3,
     "deliveryTestGate": False,
     "deliveryTestCmd": "",
@@ -175,6 +176,8 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["planApprovalGuard"] = raw["planApprovalGuard"]
     if isinstance(raw.get("nextPromptPredictions"), bool):
         cfg["nextPromptPredictions"] = raw["nextPromptPredictions"]
+    if isinstance(raw.get("quotaSaverMode"), bool):
+        cfg["quotaSaverMode"] = raw["quotaSaverMode"]
 
     for guard_key in ("privacyGuardMode", "outboundNetworkGuard", "dangerousCommandGuard"):
         if raw.get(guard_key) in VALID_GUARD_MODES:
@@ -205,7 +208,9 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "circuitBreakerThreshold": (1, 20),
 }
 
-_BOOL_FIELDS: frozenset[str] = frozenset({"deliveryTestGate", "planApprovalGuard", "nextPromptPredictions"})
+_BOOL_FIELDS: frozenset[str] = frozenset(
+    {"deliveryTestGate", "planApprovalGuard", "nextPromptPredictions", "quotaSaverMode"}
+)
 _LIST_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist"})
 
 

@@ -36,6 +36,7 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastTurnInitialSteps": None,
     "lastInvocationNum": None,
     "sessionPredictionsOverride": None,
+    "sessionQuotaSaverOverride": None,
     "lastInjectedPolicyKey": "",
 }
 
@@ -127,8 +128,8 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
     return count
 
 
-def clear_session_predictions_override(data_dir: str | Path | None = None) -> int:
-    """清除全部活跃会话的下一条消息预测口头覆写，使全局配置立即生效。"""
+def _clear_session_override_field(field_name: str, data_dir: str | Path | None = None) -> int:
+    """清除全部活跃会话的指定口头覆写字段，使全局配置立即生效。"""
     resolved_dir = resolve_data_dir(data_dir)
     sessions_dir = resolved_dir / "sessions"
     if not sessions_dir.is_dir():
@@ -143,16 +144,26 @@ def clear_session_predictions_override(data_dir: str | Path | None = None) -> in
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     continue
-                if data.get("sessionPredictionsOverride") is None:
+                if data.get(field_name) is None:
                     continue
                 # 仅清除口头覆写并保留 lastInjectedPolicyKey，确保下一轮能感知状态翻转
-                data["sessionPredictionsOverride"] = None
+                data[field_name] = None
                 data["updatedAt"] = time.time()
                 atomic_write_json(path, data)
                 count += 1
             except (OSError, ValueError):
                 continue
     return count
+
+
+def clear_session_predictions_override(data_dir: str | Path | None = None) -> int:
+    """清除全部活跃会话的下一条消息预测口头覆写，使全局配置立即生效。"""
+    return _clear_session_override_field("sessionPredictionsOverride", data_dir=data_dir)
+
+
+def clear_session_quota_saver_override(data_dir: str | Path | None = None) -> int:
+    """清除全部活跃会话的省额保缓存口头覆写，使全局配置立即生效。"""
+    return _clear_session_override_field("sessionQuotaSaverOverride", data_dir=data_dir)
 
 
 def cleanup_old_sessions(

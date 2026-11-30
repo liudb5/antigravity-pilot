@@ -76,6 +76,10 @@
           <input id="cfg-nextPromptPredictions" type="checkbox" />
           <span>开启下一条消息预测（回复末尾给 2–3 条编号建议，默认关闭）</span>
         </label>
+        <label class="switch-row">
+          <input id="cfg-quotaSaverMode" type="checkbox" />
+          <span>开启省额保缓存模式（优先单主模型 + Skills，避免自动派发子 Agent 触发 4× 扣额）</span>
+        </label>
       </section>
 
       <section class="card">
@@ -194,6 +198,28 @@
       </section>
 
       <section class="card">
+        <div class="card-title">省额与缓存保底速查</div>
+        <div class="mode-list">
+          <div class="mode-item">
+            <div class="mode-head"><strong>单模型吃满 Prompt Cache</strong><span class="badge">防碎切</span></div>
+            <p>长上下文高频迭代时避免双模型乒乓互切；Orchestrator 仅适合大块规划-执行交接。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>谨慎派发子 Agent / /swarm</strong><span class="badge">2–4 : 1</span></div>
+            <p>仅在大规模独立并行或隔离大日志时启用，多实现员建议配比 2–4 实现 : 1 验收。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>长会话防失联</strong><span class="badge">80% 压缩</span></div>
+            <p>CLI 推荐 <code>/thinking on</code> + <code>AGY_CLI_AUTO_COMPACT_OVERRIDE=80%</code>，压缩前保留 5 要素。</p>
+          </div>
+          <div class="mode-item">
+            <div class="mode-head"><strong>原生防封底线</strong><span class="badge">零外联</span></div>
+            <p>100% 离线零外联，仅用原生 <code>/usage</code> 核对额度，远离第三方 OAuth 套壳与外部查额工具。</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
         <div class="card-title">单轮口头指令速查（点击复制）</div>
         <div class="phrase-grid">
           <button class="phrase-chip" data-copy="这次跳过测试" type="button">这次跳过测试</button>
@@ -204,6 +230,8 @@
           <button class="phrase-chip" data-copy="同意，按计划执行" type="button">同意，按计划执行</button>
           <button class="phrase-chip" data-copy="开启下一条预测" type="button">开启下一条预测</button>
           <button class="phrase-chip" data-copy="关闭下一条预测" type="button">关闭下一条预测</button>
+          <button class="phrase-chip" data-copy="开启省额模式" type="button">开启省额模式</button>
+          <button class="phrase-chip" data-copy="关闭省额模式" type="button">关闭省额模式</button>
         </div>
       </section>
     </main>
