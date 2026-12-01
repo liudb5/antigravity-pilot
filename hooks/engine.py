@@ -30,6 +30,7 @@ from hooks.guards import (  # noqa: E402
     extract_search_targets,
     has_masked_exit_code,
     is_outside_workspace,
+    is_protected_guard_config_path,
     is_readonly_shell_command,
     is_sensitive_path,
     is_source_file,
@@ -42,6 +43,7 @@ from hooks.state import (  # noqa: E402
     cleanup_old_sessions,
     load_session,
     save_session,
+    update_session,
 )
 
 STOP_ALLOW_REASONS: frozenset[str] = frozenset(
@@ -239,113 +241,115 @@ def _handle_pre_invocation(
     user_input = str(payload.get("lastUserInput") or "")
     initial_steps = payload.get("initialNumSteps")
     invocation_num = payload.get("invocationNum")
-    session = load_session(conv_id, data_dir=data_dir)
-
     input_hash = _hash_input(user_input)
-    last_invocation = session.get("lastInvocationNum")
-    last_initial_steps = session.get("lastTurnInitialSteps")
-    # 同一用户回合内多次模型调用会递增 invocationNum 与 initialNumSteps；
-    # 仅当输入内容变化，或同一输入下 invocationNum 重启且步数变化时才视为新一轮
-    same_input_new_round = (
-        isinstance(invocation_num, int)
-        and isinstance(last_invocation, int)
-        and invocation_num <= last_invocation
-        and (
-            not isinstance(initial_steps, int)
-            or initial_steps != last_initial_steps
-        )
-    )
-    is_new_turn = bool(user_input) and (
-        input_hash != session.get("lastTurnInputHash") or same_input_new_round
-    )
     inject_steps: list[dict[str, Any]] = []
-    session_dirty = False
 
-    if is_new_turn:
-        directives = parse_turn_directives(user_input)
-        session["lastTurnInputHash"] = input_hash
-        if isinstance(initial_steps, int):
-            session["lastTurnInitialSteps"] = initial_steps
-        if isinstance(invocation_num, int):
-            session["lastInvocationNum"] = invocation_num
-        session["retryCount"] = 0
-        session["turnOverrides"] = directives
-        if "nextPromptPredictions" in directives:
-            session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
-        if "quotaSaverMode" in directives:
-            session["sessionQuotaSaverOverride"] = directives["quotaSaverMode"]
-        session["editedSourceFiles"] = []
-        session["dirtySinceLastTest"] = False
-        session["lastTestPassed"] = None
-        # 新一轮用户消息到达时解除旧熔断提示状态，允许用户确认新方向后继续
-        session["circuitBreakerTripped"] = False
-        session["breakerPrompted"] = False
-        session["consecutiveCmdFailures"] = 0
-        session["editFailCycles"] = 0
+    def _mutate(session: dict[str, Any]) -> bool:
+        nonlocal inject_steps
+        inject_steps = []
+        last_invocation = session.get("lastInvocationNum")
+        last_initial_steps = session.get("lastTurnInitialSteps")
+        # 同一用户回合内多次模型调用会递增 invocationNum 与 initialNumSteps；
+        # 仅当输入内容变化，或同一输入下 invocationNum 重启且步数变化时才视为新一轮
+        same_input_new_round = (
+            isinstance(invocation_num, int)
+            and isinstance(last_invocation, int)
+            and invocation_num <= last_invocation
+            and (
+                not isinstance(initial_steps, int)
+                or initial_steps != last_initial_steps
+            )
+        )
+        is_new_turn = bool(user_input) and (
+            input_hash != session.get("lastTurnInputHash") or same_input_new_round
+        )
+        session_dirty = False
 
-        if directives.get("isApproval") or directives.get("skipApproval"):
-            session["planApproved"] = True
-            session["planLockActive"] = False
-        elif (
-            config.get("routingMode") == "plan_first"
-            and config.get("planApprovalGuard", True)
-            and not directives.get("isReadOnlyPrompt")
-        ):
-            is_major_new_task = bool(
-                re.search(
-                    r"(重构|架构|新增模块|迁移|重新设计|\brefactor\b|\barchitect)",
-                    user_input.lower(),
+        if is_new_turn:
+            directives = parse_turn_directives(user_input)
+            session["lastTurnInputHash"] = input_hash
+            if isinstance(initial_steps, int):
+                session["lastTurnInitialSteps"] = initial_steps
+            if isinstance(invocation_num, int):
+                session["lastInvocationNum"] = invocation_num
+            session["retryCount"] = 0
+            session["turnOverrides"] = directives
+            if "nextPromptPredictions" in directives:
+                session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
+            if "quotaSaverMode" in directives:
+                session["sessionQuotaSaverOverride"] = directives["quotaSaverMode"]
+            session["editedSourceFiles"] = []
+            session["dirtySinceLastTest"] = False
+            session["lastTestPassed"] = None
+            # 新一轮用户消息到达时解除旧熔断提示状态，允许用户确认新方向后继续
+            session["circuitBreakerTripped"] = False
+            session["breakerPrompted"] = False
+            session["consecutiveCmdFailures"] = 0
+            session["editFailCycles"] = 0
+
+            if directives.get("isApproval") or directives.get("skipApproval"):
+                session["planApproved"] = True
+                session["planLockActive"] = False
+            elif (
+                config.get("routingMode") == "plan_first"
+                and config.get("planApprovalGuard", True)
+                and not directives.get("isReadOnlyPrompt")
+            ):
+                is_major_new_task = bool(
+                    re.search(
+                        r"(重构|架构|新增模块|迁移|重新设计|\brefactor\b|\barchitect)",
+                        user_input.lower(),
+                    )
                 )
-            )
-            if not session.get("planApproved") or is_major_new_task:
-                session["planApproved"] = False
-                session["planLockActive"] = True
+                if not session.get("planApproved") or is_major_new_task:
+                    session["planApproved"] = False
+                    session["planLockActive"] = True
 
-        session_dirty = True
-
-        notice_mode = config.get("hookNoticeMode", "all")
-        if notice_mode != "off":
-            mode_key = estimate_turn_mode(user_input, config, directives, session)
-            notice_md, has_special = _build_pre_invocation_notice(
-                mode_key, directives, session, config
-            )
-            if notice_md and (notice_mode == "all" or (notice_mode == "events_only" and has_special)):
-                inject_steps.append(_user_markdown_step(notice_md))
-    else:
-        # 同一回合内不重置源码编辑/失败计数，仅同步推进调用游标
-        if isinstance(invocation_num, int) and invocation_num != last_invocation:
-            session["lastInvocationNum"] = invocation_num
-            session_dirty = True
-        if isinstance(initial_steps, int) and initial_steps != last_initial_steps:
-            session["lastTurnInitialSteps"] = initial_steps
             session_dirty = True
 
-    messages: list[str] = []
-    overrides = session.get("turnOverrides") or {}
-    if overrides.get("readOnlyOnly"):
-        messages.append("[AGY Pilot] 本轮已启用只读覆写：严禁修改任何文件，仅输出分析结论。")
-    if session.get("circuitBreakerTripped"):
-        messages.append(
-            "[AGY Pilot 熔断中] 写操作已锁定，请切只读视角排查根因并向用户汇报方案。"
-        )
-    elif session.get("planLockActive") and not session.get("planApproved"):
-        messages.append(
-            "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
-        )
+            notice_mode = config.get("hookNoticeMode", "all")
+            if notice_mode != "off":
+                mode_key = estimate_turn_mode(user_input, config, directives, session)
+                notice_md, has_special = _build_pre_invocation_notice(
+                    mode_key, directives, session, config
+                )
+                if notice_md and (notice_mode == "all" or (notice_mode == "events_only" and has_special)):
+                    inject_steps.append(_user_markdown_step(notice_md))
+        else:
+            # 同一回合内不重置源码编辑/失败计数，仅同步推进调用游标
+            if isinstance(invocation_num, int) and invocation_num != last_invocation:
+                session["lastInvocationNum"] = invocation_num
+                session_dirty = True
+            if isinstance(initial_steps, int) and initial_steps != last_initial_steps:
+                session["lastTurnInitialSteps"] = initial_steps
+                session_dirty = True
 
-    policy_key, policy_msgs = _policy_messages(config, session)
-    if policy_key != session.get("lastInjectedPolicyKey"):
-        session["lastInjectedPolicyKey"] = policy_key
-        session_dirty = True
-        if policy_msgs:
-            messages.extend(policy_msgs)
+        messages: list[str] = []
+        overrides = session.get("turnOverrides") or {}
+        if overrides.get("readOnlyOnly"):
+            messages.append("[AGY Pilot] 本轮已启用只读覆写：严禁修改任何文件，仅输出分析结论。")
+        if session.get("circuitBreakerTripped"):
+            messages.append(
+                "[AGY Pilot 熔断中] 写操作已锁定，请切只读视角排查根因并向用户汇报方案。"
+            )
+        elif session.get("planLockActive") and not session.get("planApproved"):
+            messages.append(
+                "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
+            )
 
-    if session_dirty:
-        save_session(session, data_dir=data_dir)
+        policy_key, policy_msgs = _policy_messages(config, session)
+        if policy_key != session.get("lastInjectedPolicyKey"):
+            session["lastInjectedPolicyKey"] = policy_key
+            session_dirty = True
+            if policy_msgs:
+                messages.extend(policy_msgs)
 
-    if messages:
-        inject_steps.append({"systemMessage": {"systemMessage": "\n".join(messages)}})
+        if messages:
+            inject_steps.append({"systemMessage": {"systemMessage": "\n".join(messages)}})
 
+        return session_dirty
+
+    update_session(conv_id, _mutate, data_dir=data_dir)
     return {"injectSteps": inject_steps, "terminationBehavior": ""} if inject_steps else {}
 
 
@@ -433,16 +437,23 @@ def _handle_pre_tool_use(
                 append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
                 return {"decision": "deny", "reason": reason}
 
+        for path_str in extract_file_paths(args):
+            if is_protected_guard_config_path(path_str):
+                reason = "[AGY Pilot 自保护守卫] 目标文件属于护栏或 MCP 配置文件，请确认是否允许修改。"
+                append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
+                return {"decision": "ask", "reason": reason}
+
         workspace_paths = payload.get("workspacePaths")
+        cwd_val = payload.get("cwd")
         if not isinstance(workspace_paths, list):
-            cwd = payload.get("cwd")
-            workspace_paths = [cwd] if isinstance(cwd, str) and cwd else []
+            workspace_paths = [cwd_val] if isinstance(cwd_val, str) and cwd_val else []
         artifact_dir = payload.get("artifactDirectoryPath")
         for path_str in extract_file_paths(args):
             if is_outside_workspace(
                 path_str,
                 workspace_paths,
                 artifact_dir if isinstance(artifact_dir, str) else None,
+                cwd=cwd_val if isinstance(cwd_val, str) else None,
             ):
                 reason = "[AGY Pilot 边界守卫] 目标文件位于当前工作区之外，请确认是否允许写入。"
                 append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
@@ -460,71 +471,76 @@ def _handle_pre_tool_use(
 def _handle_post_tool_use(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
-    """纯本地更新会话源码修改、测试状态与失败熔断计数。"""
+    """纯本地加锁更新会话源码修改、测试状态与失败熔断计数。"""
     conv_id = payload.get("conversationId")
     tool_call = payload.get("toolCall") or {}
     tool_name = normalize_tool_name(tool_call.get("name"))
     args = tool_call.get("args") or {}
     error = str(payload.get("error") or "").strip()
+    breaker_triggered = False
+    threshold = int(config.get("circuitBreakerThreshold") or 3)
 
-    session = load_session(conv_id, data_dir=data_dir)
-    changed = False
+    def _mutate(session: dict[str, Any]) -> bool:
+        nonlocal breaker_triggered
+        changed = False
 
-    if tool_name in FILE_WRITE_TOOLS and not error:
-        edited = list(session.get("editedSourceFiles") or [])
-        for p in extract_file_paths(args):
-            if is_source_file(p):
-                if p not in edited:
-                    edited.append(p)
-                session["dirtySinceLastTest"] = True
-                changed = True
-        session["editedSourceFiles"] = edited
+        if tool_name in FILE_WRITE_TOOLS and not error:
+            edited = list(session.get("editedSourceFiles") or [])
+            for p in extract_file_paths(args):
+                if is_source_file(p):
+                    if p not in edited:
+                        edited.append(p)
+                    session["dirtySinceLastTest"] = True
+                    changed = True
+            session["editedSourceFiles"] = edited
 
-    elif tool_name == "run_command":
-        cmd = extract_command_line(args)
-        is_test = is_test_or_verify_command(cmd, config)
-        threshold = int(config.get("circuitBreakerThreshold") or 3)
+        elif tool_name == "run_command":
+            cmd = extract_command_line(args)
+            is_test = is_test_or_verify_command(cmd, config)
 
-        if error:
-            session["consecutiveCmdFailures"] = int(session.get("consecutiveCmdFailures") or 0) + 1
-            if is_test:
-                session["lastTestPassed"] = False
-                session["lastTestCmd"] = cmd[:160]
-                if session.get("dirtySinceLastTest"):
-                    session["editFailCycles"] = int(session.get("editFailCycles") or 0) + 1
-            changed = True
-        else:
-            if is_test:
-                if has_masked_exit_code(cmd):
+            if error:
+                session["consecutiveCmdFailures"] = int(session.get("consecutiveCmdFailures") or 0) + 1
+                if is_test:
+                    session["lastTestPassed"] = False
                     session["lastTestCmd"] = cmd[:160]
-                else:
+                    if session.get("dirtySinceLastTest"):
+                        session["editFailCycles"] = int(session.get("editFailCycles") or 0) + 1
+                changed = True
+            else:
+                if is_test:
+                    if has_masked_exit_code(cmd):
+                        session["lastTestCmd"] = cmd[:160]
+                    else:
+                        session["consecutiveCmdFailures"] = 0
+                        session["lastTestPassed"] = True
+                        session["lastTestCmd"] = cmd[:160]
+                        session["dirtySinceLastTest"] = False
+                        session["editFailCycles"] = 0
+                    changed = True
+                elif not is_readonly_shell_command(cmd):
                     session["consecutiveCmdFailures"] = 0
-                    session["lastTestPassed"] = True
-                    session["lastTestCmd"] = cmd[:160]
-                    session["dirtySinceLastTest"] = False
-                    session["editFailCycles"] = 0
-                changed = True
-            elif not is_readonly_shell_command(cmd):
-                session["consecutiveCmdFailures"] = 0
+                    changed = True
+
+            if (
+                session["consecutiveCmdFailures"] >= threshold
+                or session["editFailCycles"] >= threshold
+            ) and not session.get("circuitBreakerTripped"):
+                session["circuitBreakerTripped"] = True
+                breaker_triggered = True
                 changed = True
 
-        if (
-            session["consecutiveCmdFailures"] >= threshold
-            or session["editFailCycles"] >= threshold
-        ) and not session.get("circuitBreakerTripped"):
-            session["circuitBreakerTripped"] = True
-            append_audit(
-                "PostToolUse",
-                "circuit_breaker",
-                f"连续失败达到阈值 ({threshold})，已触发只读熔断锁",
-                conv_id,
-                tool_name,
-                data_dir,
-            )
-            changed = True
+        return changed
 
-    if changed:
-        save_session(session, data_dir=data_dir)
+    update_session(conv_id, _mutate, data_dir=data_dir)
+    if breaker_triggered:
+        append_audit(
+            "PostToolUse",
+            "circuit_breaker",
+            f"连续失败达到阈值 ({threshold})，已触发只读熔断锁",
+            conv_id,
+            tool_name,
+            data_dir,
+        )
     return {}
 
 
@@ -540,68 +556,81 @@ def _handle_stop(
         return {}
 
     conv_id = payload.get("conversationId")
-    session = load_session(conv_id, data_dir=data_dir)
-    overrides = session.get("turnOverrides") or {}
-
-    if overrides.get("skipTests") or overrides.get("readOnlyOnly"):
-        return {}
-
-    # 1. 若触发熔断：首次拉回要求输出只读根因诊断，已提示过则直接放行停止（避免与写锁死循环）
-    if session.get("circuitBreakerTripped"):
-        if not session.get("breakerPrompted"):
-            session["breakerPrompted"] = True
-            save_session(session, data_dir=data_dir)
-            return {
-                "decision": "continue",
-                "reason": (
-                    "[AGY Pilot 卡死熔断] 连续失败次数已触及阈值，写操作已被锁定。"
-                    "请切换只读视角梳理根因与失败点，向用户清晰汇报问题原因和可选方案。"
-                ),
-            }
-        return {}
-
-    # 仅在当前回合确实修改了源码时才触发测试重试或交付门禁
-    if not session.get("editedSourceFiles"):
-        return {}
-
-    effective_max = int(
-        overrides["maxRetries"]
-        if "maxRetries" in overrides
-        else config.get("maxRetries", 3)
+    continuation_active = bool(
+        payload.get("continuation_active") or payload.get("continuationActive")
     )
-    current_retries = int(session.get("retryCount") or 0)
-    continuation_active = bool(payload.get("continuationActive"))
+    decision_payload: dict[str, Any] = {}
+    audit_reason: str | None = None
 
-    if current_retries >= effective_max:
-        return {}
-    if continuation_active and effective_max <= 0:
-        return {}
+    def _mutate(session: dict[str, Any]) -> bool:
+        nonlocal decision_payload, audit_reason
+        decision_payload = {}
+        audit_reason = None
+        overrides = session.get("turnOverrides") or {}
 
-    # 2. 最近一次测试失败 -> 拉回自动修复
-    if session.get("lastTestPassed") is False:
-        session["retryCount"] = current_retries + 1
-        save_session(session, data_dir=data_dir)
-        reason = (
-            f"[AGY Pilot 自动重试 {session['retryCount']}/{effective_max}] "
-            "最近一次测试/校验尚未通过，请继续定位报错根因并修复后再结束。"
+        if overrides.get("skipTests") or overrides.get("readOnlyOnly"):
+            return False
+
+        # 1. 若触发熔断：首次拉回要求输出只读根因诊断，已提示过则直接放行停止（避免与写锁死循环）
+        if session.get("circuitBreakerTripped"):
+            if not session.get("breakerPrompted"):
+                session["breakerPrompted"] = True
+                decision_payload = {
+                    "decision": "continue",
+                    "reason": (
+                        "[AGY Pilot 卡死熔断] 连续失败次数已触及阈值，写操作已被锁定。"
+                        "请切换只读视角梳理根因与失败点，向用户清晰汇报问题原因和可选方案。"
+                    ),
+                }
+                return True
+            return False
+
+        # 仅在当前回合确实修改了源码时才触发测试重试或交付门禁
+        if not session.get("editedSourceFiles"):
+            return False
+
+        effective_max = int(
+            overrides["maxRetries"]
+            if "maxRetries" in overrides
+            else config.get("maxRetries", 3)
         )
-        append_audit("Stop", "continue", reason, conv_id, "", data_dir)
-        return {"decision": "continue", "reason": reason}
+        current_retries = int(session.get("retryCount") or 0)
 
-    # 3. 开启交付测试门禁且改完源码后尚未跑过验证 -> 拉回补跑验证
-    if config.get("deliveryTestGate") and session.get("dirtySinceLastTest"):
-        session["retryCount"] = current_retries + 1
-        save_session(session, data_dir=data_dir)
-        custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
-        cmd_hint = f"（建议执行 `{custom_cmd}`）" if custom_cmd else ""
-        reason = (
-            f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
-            f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{cmd_hint}，请补跑验证后再交付。"
-        )
-        append_audit("Stop", "continue", reason, conv_id, "", data_dir)
-        return {"decision": "continue", "reason": reason}
+        if current_retries >= effective_max:
+            return False
+        if continuation_active and effective_max <= 0:
+            return False
 
-    return {}
+        # 2. 最近一次测试失败 -> 拉回自动修复
+        if session.get("lastTestPassed") is False:
+            session["retryCount"] = current_retries + 1
+            reason = (
+                f"[AGY Pilot 自动重试 {session['retryCount']}/{effective_max}] "
+                "最近一次测试/校验尚未通过，请继续定位报错根因并修复后再结束。"
+            )
+            decision_payload = {"decision": "continue", "reason": reason}
+            audit_reason = reason
+            return True
+
+        # 3. 开启交付测试门禁且改完源码后尚未跑过验证 -> 拉回补跑验证
+        if config.get("deliveryTestGate") and session.get("dirtySinceLastTest"):
+            session["retryCount"] = current_retries + 1
+            custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
+            cmd_hint = f"（建议执行 `{custom_cmd}`）" if custom_cmd else ""
+            reason = (
+                f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
+                f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{cmd_hint}，请补跑验证后再交付。"
+            )
+            decision_payload = {"decision": "continue", "reason": reason}
+            audit_reason = reason
+            return True
+
+        return False
+
+    update_session(conv_id, _mutate, data_dir=data_dir)
+    if audit_reason:
+        append_audit("Stop", "continue", audit_reason, conv_id, "", data_dir)
+    return decision_payload
 
 
 def process_hook_event(

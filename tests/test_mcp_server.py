@@ -300,6 +300,40 @@ class TestMcpStdioServer(unittest.TestCase):
                 load_session("c-quota-override", data_dir=tmpdir)["sessionQuotaSaverOverride"]
             )
 
+    def test_mcp_active_conversation_id_from_meta(self) -> None:
+        """验证 tools/call 传入 _meta['antigravity.google/root_conversation_id'] 时返回 activeConversationId 且置顶会话。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_old = load_session("conv-older", data_dir=tmpdir)
+            save_session(s_old, data_dir=tmpdir)
+            s_cur = load_session("conv-active", data_dir=tmpdir)
+            save_session(s_cur, data_dir=tmpdir)
+            s_new = load_session("conv-newest", data_dir=tmpdir)
+            save_session(s_new, data_dir=tmpdir)
+
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_control_panel",
+                    "arguments": {},
+                    "_meta": {"antigravity.google/root_conversation_id": "conv-active"},
+                },
+            }
+            proc = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "mcp" / "server.py"), "--data-dir", tmpdir],
+                input=json.dumps(req) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            resp = json.loads(proc.stdout.strip())
+            sc = resp["result"]["structuredContent"]
+            self.assertEqual(sc["activeConversationId"], "conv-active")
+            self.assertEqual(sc["sessions"][0]["conversationId"], "conv-active")
+            self.assertIn("pill-current", (PLUGIN_ROOT / "mcp" / "panel" / "panel.html").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

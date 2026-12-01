@@ -6,17 +6,83 @@ import {
 
 const app = new App({ name: 'AGY Pilot', version: '1.0.0' }, {});
 
+const ROUTING_MODE_DESC = {
+  auto: '按任务规模自动分流至 L0 直出、L1 澄清、L2 规划或 L3 多 Agent。',
+  plan_first: '修改源码前默认进入 Plan 审批锁，经你明确同意后再动手改代码。',
+  guard_only: '保留原生对话节奏，仅运行隐私、外传、高危命令与熔断等确定性护栏。',
+};
+
+const ACTION_META = {
+  deny: { label: '硬拦截', cls: 'pill-danger', group: 'block' },
+  force_ask: { label: '强制确认', cls: 'pill-warn', group: 'block' },
+  ask: { label: '边界确认', cls: 'pill-warn', group: 'block' },
+  continue: { label: '自动重试', cls: 'pill-ok', group: 'retry' },
+  circuit_breaker: { label: '熔断锁定', cls: 'pill-danger', group: 'breaker' },
+};
+
 let currentDashboard = null;
+let currentAuditFilter = 'all';
 let toastTimer = null;
 let receivedInitialResult = false;
+let configReqSeq = 0;
 
-function showToast(text) {
+const stepperDebounceTimers = new Map();
+const chipCopyTimers = new WeakMap();
+
+function showToast(text, isError = false) {
   const el = document.getElementById('toast-bar');
   if (!el) return;
   el.textContent = text;
+  el.classList.toggle('is-error', Boolean(isError));
   el.classList.remove('hidden');
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+}
+
+function formatRelativeTime(tsSeconds) {
+  if (!tsSeconds || Number.isNaN(Number(tsSeconds))) return '刚刚';
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - Number(tsSeconds)));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+function formatAuditTime(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr).slice(11, 19);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes) || 0;
+  if (num < 1024) return `${num} B`;
+  return `${(num / 1024).toFixed(1)} KB`;
+}
+
+function syncSegmentValue(containerId, value) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const valStr = String(value || '');
+  container.dataset.value = valStr;
+  for (const btn of container.querySelectorAll('button[data-value]')) {
+    const active = btn.dataset.value === valStr;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+}
+
+function switchTab(targetTab) {
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    const active = b.dataset.tab === targetTab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.tab-content').forEach((c) => {
+    c.classList.toggle('active', c.id === `tab-${targetTab}`);
+  });
 }
 
 function renderTagList(containerId, items, configKey) {
@@ -25,7 +91,7 @@ function renderTagList(containerId, items, configKey) {
   container.innerHTML = '';
   if (!items || items.length === 0) {
     const empty = document.createElement('span');
-    empty.className = 'hint';
+    empty.className = 'control-desc';
     empty.textContent = '暂无自定义条目';
     container.appendChild(empty);
     return;
@@ -40,7 +106,7 @@ function renderTagList(containerId, items, configKey) {
     btn.className = 'tag-remove';
     btn.type = 'button';
     btn.textContent = '×';
-    btn.title = '移除';
+    btn.title = '移除规则';
     btn.addEventListener('click', () => {
       const next = items.filter((entry) => entry !== item);
       updateConfig({ [configKey]: next });
@@ -50,37 +116,98 @@ function renderTagList(containerId, items, configKey) {
   }
 }
 
-function renderSessions(sessions) {
+function renderSessions(sessions, activeConvId = null) {
   const container = document.getElementById('sessions-list');
   if (!container) return;
   container.innerHTML = '';
   if (!sessions || sessions.length === 0) {
-    container.textContent = '暂无活跃本地会话记录';
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = '暂无活跃本地会话记录';
+    container.appendChild(empty);
     return;
   }
 
   for (const sess of sessions) {
+    const rawId = String(sess.conversationId || 'default');
+    const isCurrent = Boolean(activeConvId && rawId === activeConvId);
+    const locked = Boolean(
+      sess.circuitBreakerTripped || (sess.planLockActive && !sess.planApproved)
+    );
     const card = document.createElement('div');
-    card.className = 'session-item';
+    card.className = `session-item${locked ? ' is-locked' : ''}${isCurrent ? ' is-current' : ''}`;
 
     const head = document.createElement('div');
     head.className = 'session-head';
-    const title = document.createElement('strong');
-    title.textContent = String(sess.conversationId || 'default').slice(0, 18);
 
-    const flags = [];
-    if (sess.circuitBreakerTripped) flags.push('熔断锁定');
-    if (sess.planLockActive && !sess.planApproved) flags.push('待审批');
-    if (flags.length === 0) flags.push('正常');
+    const idWrap = document.createElement('div');
+    idWrap.className = 'session-id-wrap';
+
+    const dot = document.createElement('span');
+    dot.className = 'test-dot';
+    if (sess.lastTestPassed === true) {
+      dot.classList.add('pass');
+      dot.title = '最近测试通过';
+    } else if (sess.lastTestPassed === false) {
+      dot.classList.add('fail');
+      dot.title = '最近测试失败';
+    } else {
+      dot.title = '尚未运行测试';
+    }
+
+    const title = document.createElement('span');
+    title.className = 'session-id';
+    title.textContent = rawId.length > 22 ? `${rawId.slice(0, 20)}…` : rawId;
+    title.title = rawId;
+    idWrap.append(dot, title);
+
+    const actions = document.createElement('div');
+    actions.className = 'session-actions';
+
+    if (isCurrent) {
+      const currentBadge = document.createElement('span');
+      currentBadge.className = 'pill-badge pill-current';
+      currentBadge.textContent = '当前对话';
+      actions.appendChild(currentBadge);
+    }
 
     const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.textContent = flags.join(' / ');
-    head.append(title, badge);
+    badge.className = 'pill-badge';
+    if (sess.circuitBreakerTripped) {
+      badge.classList.add('pill-danger');
+      badge.textContent = '熔断锁定';
+    } else if (sess.planLockActive && !sess.planApproved) {
+      badge.classList.add('pill-warn');
+      badge.textContent = '待审批';
+    } else {
+      badge.classList.add('pill-ok');
+      badge.textContent = '正常';
+    }
+    actions.appendChild(badge);
+
+    if (locked) {
+      const unlockBtn = document.createElement('button');
+      unlockBtn.type = 'button';
+      unlockBtn.className = 'btn btn-xs btn-warning';
+      unlockBtn.textContent = '解锁';
+      unlockBtn.addEventListener('click', () => {
+        callServer('pilot_reset_session', {
+          action: 'unlock_sessions',
+          conversationId: rawId,
+        });
+      });
+      actions.appendChild(unlockBtn);
+    }
+
+    head.append(idWrap, actions);
 
     const meta = document.createElement('div');
-    meta.className = 'hint';
-    meta.textContent = `改源码 ${sess.editedCount || 0} 个 · 重试 ${sess.retryCount || 0} 次`;
+    meta.className = 'session-meta';
+    const leftMeta = document.createElement('span');
+    leftMeta.textContent = `改源码 ${sess.editedCount || 0} 个 · 重试 ${sess.retryCount || 0} 次`;
+    const rightMeta = document.createElement('span');
+    rightMeta.textContent = formatRelativeTime(sess.updatedAt);
+    meta.append(leftMeta, rightMeta);
 
     card.append(head, meta);
     container.appendChild(card);
@@ -91,25 +218,63 @@ function renderAuditLogs(logs) {
   const container = document.getElementById('audit-list');
   if (!container) return;
   container.innerHTML = '';
-  if (!logs || logs.length === 0) {
-    container.textContent = '暂无拦截或重试记录';
+
+  const filtered = (logs || []).filter((log) => {
+    if (currentAuditFilter === 'all') return true;
+    const meta = ACTION_META[log.action] || { group: 'block' };
+    return meta.group === currentAuditFilter;
+  });
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent =
+      currentAuditFilter === 'all' ? '暂无拦截或重试记录' : '当前筛选分类下暂无记录';
+    container.appendChild(empty);
     return;
   }
 
-  for (const log of logs) {
+  for (const log of filtered) {
+    const meta = ACTION_META[log.action] || {
+      label: log.action || '事件',
+      cls: '',
+    };
+
     const item = document.createElement('div');
     item.className = 'audit-item';
 
     const head = document.createElement('div');
     head.className = 'audit-head';
-    const left = document.createElement('strong');
-    left.textContent = `${log.event || ''} · ${log.action || ''}`;
-    const right = document.createElement('span');
-    right.className = 'hint';
-    right.textContent = log.ts || '';
-    head.append(left, right);
+
+    const tags = document.createElement('div');
+    tags.className = 'audit-tags';
+
+    const actionPill = document.createElement('span');
+    actionPill.className = `pill-badge ${meta.cls}`;
+    actionPill.textContent = meta.label;
+    tags.appendChild(actionPill);
+
+    if (log.event) {
+      const eventPill = document.createElement('span');
+      eventPill.className = 'pill-badge';
+      eventPill.textContent = log.event;
+      tags.appendChild(eventPill);
+    }
+
+    if (log.tool) {
+      const toolCode = document.createElement('code');
+      toolCode.textContent = log.tool;
+      tags.appendChild(toolCode);
+    }
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'audit-time';
+    timeEl.textContent = formatAuditTime(log.ts);
+    timeEl.title = log.ts || '';
+    head.append(tags, timeEl);
 
     const body = document.createElement('div');
+    body.className = 'audit-body';
     body.textContent = log.reason || '';
 
     item.append(head, body);
@@ -118,78 +283,130 @@ function renderAuditLogs(logs) {
 }
 
 function renderPrivacy(privacy) {
-  const dot = document.getElementById('privacy-dot');
-  const statusEl = document.getElementById('privacy-status-text');
-  const detailEl = document.getElementById('privacy-detail');
   if (!privacy) return;
+  const passed = Boolean(privacy.passed);
+  const violations =
+    (privacy.pythonViolations?.length || 0) + (privacy.htmlViolations?.length || 0);
 
-  if (privacy.passed) {
-    dot?.classList.remove('warn');
-    if (statusEl) {
-      statusEl.textContent = `100% 离线零外联 · 已审 ${privacy.pythonFilesScanned} 个 Python 模块`;
-    }
-  } else {
-    dot?.classList.add('warn');
-    if (statusEl) {
-      statusEl.textContent = '发现异常项，请检查审计详情';
-    }
+  document.getElementById('privacy-dot')?.classList.toggle('warn', !passed);
+  document.getElementById('privacy-ring')?.classList.toggle('warn', !passed);
+  document.getElementById('cert-badge-icon')?.classList.toggle('warn', !passed);
+
+  const statusEl = document.getElementById('privacy-status-text');
+  if (statusEl) {
+    statusEl.textContent = passed
+      ? `100% 离线零外联 · 已审 ${privacy.pythonFilesScanned || 0} 个模块`
+      : `自检发现 ${violations} 项异常，请查看审计详情`;
   }
 
-  if (detailEl) {
-    detailEl.textContent = JSON.stringify(privacy, null, 2);
+  const certTitle = document.getElementById('cert-title');
+  const certSub = document.getElementById('cert-sub');
+  if (certTitle) {
+    certTitle.textContent = passed ? '离线零外联审计通过' : '发现潜在外联异常项';
   }
+  if (certSub) {
+    certSub.textContent = passed
+      ? '纯标准库 stdio 通信 · 无监听端口 · 物理 CSP 阻断外联'
+      : '请展开下方原始审计 JSON 检查具体违规位置';
+  }
+
+  const pyCount = document.getElementById('cert-py-count');
+  if (pyCount) pyCount.textContent = `${privacy.pythonFilesScanned ?? 0} 个`;
+
+  const violEl = document.getElementById('cert-violations');
+  if (violEl) violEl.textContent = String(violations);
+
+  const sizeEl = document.getElementById('cert-panel-size');
+  if (sizeEl) sizeEl.textContent = formatBytes(privacy.panelHtmlBytes);
+
+  const cspEl = document.getElementById('cert-csp-text');
+  if (cspEl && privacy.cspPolicy) cspEl.textContent = privacy.cspPolicy;
+
+  const detailEl = document.getElementById('privacy-detail');
+  if (detailEl) detailEl.textContent = JSON.stringify(privacy, null, 2);
 }
 
-function renderDashboard(data) {
+function renderDashboard(data, { showActionToast = true } = {}) {
   if (!data || !data.config) return;
-  currentDashboard = data;
+  const { actionResult, ...cleanSnapshot } = data;
+  currentDashboard = cleanSnapshot;
   const cfg = data.config;
 
-  document.getElementById('cfg-routingMode').value = cfg.routingMode || 'auto';
-  document.getElementById('cfg-accountTier').value = cfg.accountTier || 'free';
-  document.getElementById('cfg-routingBadgeMode').value = cfg.routingBadgeMode || 'all';
-  document.getElementById('cfg-hookNoticeMode').value = cfg.hookNoticeMode || 'all';
+  const verEl = document.getElementById('app-version');
+  if (verEl && data.version) verEl.textContent = `v${data.version}`;
+
+  const routingMode = cfg.routingMode || 'auto';
+  syncSegmentValue('cfg-routingMode', routingMode);
+  const descEl = document.getElementById('desc-routingMode');
+  if (descEl) descEl.textContent = ROUTING_MODE_DESC[routingMode] || ROUTING_MODE_DESC.auto;
+
+  syncSegmentValue('cfg-accountTier', cfg.accountTier || 'free');
+  syncSegmentValue('cfg-routingBadgeMode', cfg.routingBadgeMode || 'all');
+  syncSegmentValue('cfg-hookNoticeMode', cfg.hookNoticeMode || 'all');
+  syncSegmentValue('cfg-privacyGuardMode', cfg.privacyGuardMode || 'deny');
+  syncSegmentValue('cfg-outboundNetworkGuard', cfg.outboundNetworkGuard || 'force_ask');
+  syncSegmentValue('cfg-dangerousCommandGuard', cfg.dangerousCommandGuard || 'force_ask');
+
   const predEl = document.getElementById('cfg-nextPromptPredictions');
   if (predEl) predEl.checked = Boolean(cfg.nextPromptPredictions);
   const quotaEl = document.getElementById('cfg-quotaSaverMode');
   if (quotaEl) quotaEl.checked = Boolean(cfg.quotaSaverMode);
-  document.getElementById('cfg-maxRetries').value = String(cfg.maxRetries ?? 3);
-  document.getElementById('cfg-circuitBreakerThreshold').value = String(
-    cfg.circuitBreakerThreshold ?? 3
-  );
-  document.getElementById('cfg-planApprovalGuard').checked = Boolean(cfg.planApprovalGuard);
-  document.getElementById('cfg-deliveryTestGate').checked = Boolean(cfg.deliveryTestGate);
-  document.getElementById('cfg-deliveryTestCmd').value = cfg.deliveryTestCmd || '';
-  document.getElementById('cfg-privacyGuardMode').value = cfg.privacyGuardMode || 'deny';
-  document.getElementById('cfg-outboundNetworkGuard').value =
-    cfg.outboundNetworkGuard || 'force_ask';
-  document.getElementById('cfg-dangerousCommandGuard').value =
-    cfg.dangerousCommandGuard || 'force_ask';
+  const planEl = document.getElementById('cfg-planApprovalGuard');
+  if (planEl) planEl.checked = Boolean(cfg.planApprovalGuard);
+  const gateEl = document.getElementById('cfg-deliveryTestGate');
+  if (gateEl) gateEl.checked = Boolean(cfg.deliveryTestGate);
 
-  renderTagList('allowlist-tags', cfg.sensitivePathAllowlist || [], 'sensitivePathAllowlist');
-  renderTagList('denylist-tags', cfg.sensitivePathPatterns || [], 'sensitivePathPatterns');
+  const retriesEl = document.getElementById('cfg-maxRetries');
+  if (retriesEl) retriesEl.value = String(cfg.maxRetries ?? 3);
+  const breakerEl = document.getElementById('cfg-circuitBreakerThreshold');
+  if (breakerEl) breakerEl.value = String(cfg.circuitBreakerThreshold ?? 3);
+  const cmdEl = document.getElementById('cfg-deliveryTestCmd');
+  if (cmdEl) cmdEl.value = cfg.deliveryTestCmd || '';
+
+  const allowlist = cfg.sensitivePathAllowlist || [];
+  const denylist = cfg.sensitivePathPatterns || [];
+  renderTagList('allowlist-tags', allowlist, 'sensitivePathAllowlist');
+  renderTagList('denylist-tags', denylist, 'sensitivePathPatterns');
+
+  const rulesMeta = document.getElementById('rules-count-meta');
+  if (rulesMeta) {
+    rulesMeta.textContent = `${denylist.length} 条拦截 · ${allowlist.length} 条白名单`;
+  }
 
   const stats = data.stats || {};
+  const lockedCount = Number(stats.lockedSessions ?? 0);
   document.getElementById('stat-blocked').textContent = String(stats.blockedCount ?? 0);
   document.getElementById('stat-retry').textContent = String(stats.retryCount ?? 0);
   document.getElementById('stat-breaker').textContent = String(stats.breakerCount ?? 0);
-  document.getElementById('stat-locked').textContent = String(stats.lockedSessions ?? 0);
+  document.getElementById('stat-locked').textContent = String(lockedCount);
 
-  renderSessions(data.sessions || []);
+  document.getElementById('kpi-locked-tile')?.classList.toggle('has-alert', lockedCount > 0);
+  const banner = document.getElementById('lock-alert-banner');
+  if (banner) {
+    banner.classList.toggle('hidden', lockedCount <= 0);
+    const titleEl = document.getElementById('lock-alert-title');
+    if (titleEl) titleEl.textContent = `当前有 ${lockedCount} 个会话处于写锁保护`;
+  }
+
+  renderSessions(data.sessions || [], data.activeConversationId || null);
   renderAuditLogs(data.auditLogs || []);
   renderPrivacy(data.privacy);
 
-  if (data.actionResult) {
-    showToast(data.actionResult);
+  if (showActionToast && actionResult) {
+    showToast(actionResult);
   }
 }
 
-async function callServer(name, args = {}) {
+async function callServer(name, args = {}, { expectedConfigSeq = null } = {}) {
   try {
     const res = await app.callServerTool({ name, arguments: args });
+    if (expectedConfigSeq !== null && expectedConfigSeq !== configReqSeq) {
+      return false;
+    }
     if (res?.isError) {
       const errText = res.content?.[0]?.text || '参数或执行被拒绝';
-      showToast(`操作失败: ${errText}`);
+      showToast(`操作失败: ${errText}`, true);
+      if (currentDashboard) renderDashboard(currentDashboard, { showActionToast: false });
       return false;
     }
     if (res?.structuredContent) {
@@ -197,8 +414,9 @@ async function callServer(name, args = {}) {
         renderPrivacy(res.structuredContent);
         showToast(
           res.structuredContent.passed
-            ? '离线零外联自检通过（0 外部网络库 / 0 外部 URL）'
-            : '离线自检发现异常项'
+            ? '离线零外联自检通过（0 网络库 / 0 外部 URL）'
+            : '离线自检发现异常项',
+          !res.structuredContent.passed
         );
       } else {
         renderDashboard(res.structuredContent);
@@ -206,157 +424,216 @@ async function callServer(name, args = {}) {
     }
     return true;
   } catch (err) {
-    showToast(`操作失败: ${err?.message || err}`);
+    if (expectedConfigSeq !== null && expectedConfigSeq !== configReqSeq) {
+      return false;
+    }
+    showToast(`操作失败: ${err?.message || err}`, true);
+    if (currentDashboard) renderDashboard(currentDashboard, { showActionToast: false });
     return false;
   }
 }
 
-async function updateConfig(patch) {
-  const ok = await callServer('pilot_update_config', { patch });
-  if (ok) {
-    showToast('配置已保存到本地');
+async function updateConfig(patch, toastMessage = '配置已保存到本地') {
+  const reqSeq = ++configReqSeq;
+  const ok = await callServer('pilot_update_config', { patch }, { expectedConfigSeq: reqSeq });
+  if (ok && toastMessage) {
+    showToast(toastMessage);
+  }
+  return ok;
+}
+
+async function syncContextHint(text) {
+  const caps = app.getHostCapabilities?.();
+  if (!caps?.updateModelContext) return;
+  try {
+    await app.updateModelContext({ content: [{ type: 'text', text }] });
+  } catch {
+    // 忽略 global 等无对话上下文的视图
+  }
+}
+
+async function commitNumericField(inputEl, configKey, min, max) {
+  const raw = (inputEl?.value || '').trim();
+  const isStrictInt = /^\d+$/.test(raw);
+  const parsed = isStrictInt ? Number.parseInt(raw, 10) : Number.NaN;
+  if (!isStrictInt || Number.isNaN(parsed) || parsed < min || parsed > max) {
+    showToast(`请输入 ${min}–${max} 之间的整数`, true);
+    if (currentDashboard?.config) {
+      inputEl.value = String(currentDashboard.config[configKey] ?? min);
+    }
+    return;
+  }
+  if (currentDashboard?.config && currentDashboard.config[configKey] === parsed) {
+    inputEl.value = String(parsed);
+    return;
+  }
+  await updateConfig({ [configKey]: parsed });
+}
+
+async function runPrivacyCheck(triggerBtn) {
+  triggerBtn?.classList.add('busy');
+  try {
+    await callServer('pilot_check_privacy');
+  } finally {
+    triggerBtn?.classList.remove('busy');
   }
 }
 
 function bindEvents() {
-  // Tab 切换
+  // 主导航 Tab
   for (const btn of document.querySelectorAll('.tab-btn')) {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.tab-content').forEach((c) => c.classList.remove('active'));
-      btn.classList.add('active');
-      document.getElementById(`tab-${target}`)?.classList.add('active');
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  }
+
+  // 点击顶部“锁定会话” KPI 直达会话卡片
+  document.getElementById('kpi-locked-tile')?.addEventListener('click', () => {
+    switchTab('config');
+    document.getElementById('sessions-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+
+  // 所有分段控制器（路由策略、档位、三大护栏、徽章与 Hook 提示）
+  for (const group of document.querySelectorAll('[data-config-key]')) {
+    const key = group.dataset.configKey;
+    group.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-value]');
+      if (!btn || !key) return;
+      const nextVal = btn.dataset.value;
+      if (group.dataset.value === nextVal) return;
+      syncSegmentValue(group.id, nextVal);
+      if (key === 'routingMode') {
+        const descEl = document.getElementById('desc-routingMode');
+        if (descEl) descEl.textContent = ROUTING_MODE_DESC[nextVal] || '';
+      }
+      updateConfig({ [key]: nextVal });
     });
   }
 
-  // 下拉与开关即时持久化
-  const selectMap = {
-    'cfg-routingMode': 'routingMode',
-    'cfg-accountTier': 'accountTier',
-    'cfg-routingBadgeMode': 'routingBadgeMode',
-    'cfg-hookNoticeMode': 'hookNoticeMode',
-    'cfg-privacyGuardMode': 'privacyGuardMode',
-    'cfg-outboundNetworkGuard': 'outboundNetworkGuard',
-    'cfg-dangerousCommandGuard': 'dangerousCommandGuard',
-  };
-  for (const [elId, key] of Object.entries(selectMap)) {
-    document.getElementById(elId)?.addEventListener('change', (e) => {
-      updateConfig({ [key]: e.target.value });
+  // 步进器按钮与输入框校验（快速连点使用 180ms 防抖合并请求）
+  const retriesEl = document.getElementById('cfg-maxRetries');
+  const breakerEl = document.getElementById('cfg-circuitBreakerThreshold');
+
+  retriesEl?.addEventListener('change', () => {
+    clearTimeout(stepperDebounceTimers.get('maxRetries'));
+    commitNumericField(retriesEl, 'maxRetries', 0, 50);
+  });
+  breakerEl?.addEventListener('change', () => {
+    clearTimeout(stepperDebounceTimers.get('circuitBreakerThreshold'));
+    commitNumericField(breakerEl, 'circuitBreakerThreshold', 1, 20);
+  });
+
+  for (const stepBtn of document.querySelectorAll('.stepper-btn')) {
+    stepBtn.addEventListener('click', () => {
+      const targetId = stepBtn.dataset.stepTarget;
+      const delta = Number(stepBtn.dataset.step || 0);
+      const input = document.getElementById(targetId);
+      if (!input) return;
+      const min = Number(input.min || 0);
+      const max = Number(input.max || 50);
+      const cur = /^\d+$/.test(input.value.trim()) ? Number.parseInt(input.value.trim(), 10) : min;
+      const next = Math.max(min, Math.min(max, cur + delta));
+      input.value = String(next);
+      const key = targetId === 'cfg-maxRetries' ? 'maxRetries' : 'circuitBreakerThreshold';
+      clearTimeout(stepperDebounceTimers.get(key));
+      const timer = setTimeout(() => {
+        stepperDebounceTimers.delete(key);
+        commitNumericField(input, key, min, max);
+      }, 180);
+      stepperDebounceTimers.set(key, timer);
     });
   }
 
-  document.getElementById('cfg-maxRetries')?.addEventListener('change', (e) => {
-    updateConfig({ maxRetries: Number(e.target.value) });
+  // 核心布尔开关
+  document.getElementById('cfg-planApprovalGuard')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await updateConfig({ planApprovalGuard: enabled });
+    if (!ok) e.target.checked = !enabled;
   });
-  document.getElementById('cfg-circuitBreakerThreshold')?.addEventListener('change', (e) => {
-    updateConfig({ circuitBreakerThreshold: Number(e.target.value) });
+
+  document.getElementById('cfg-deliveryTestGate')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await updateConfig({ deliveryTestGate: enabled });
+    if (!ok) e.target.checked = !enabled;
   });
-  document.getElementById('cfg-planApprovalGuard')?.addEventListener('change', (e) => {
-    updateConfig({ planApprovalGuard: Boolean(e.target.checked) });
-  });
-  document.getElementById('cfg-deliveryTestGate')?.addEventListener('change', (e) => {
-    updateConfig({ deliveryTestGate: Boolean(e.target.checked) });
-  });
+
   document.getElementById('cfg-nextPromptPredictions')?.addEventListener('change', async (e) => {
     const enabled = Boolean(e.target.checked);
-    const ok = await callServer('pilot_update_config', {
-      patch: { nextPromptPredictions: enabled },
-    });
+    const ok = await updateConfig(
+      { nextPromptPredictions: enabled },
+      enabled ? '已开启下一条消息预测' : '已关闭下一条消息预测'
+    );
     if (!ok) {
-      // 保存失败时还原界面开关状态，保持与本地落盘一致
       e.target.checked = !enabled;
       return;
     }
-    // 若当前视图绑定了对话上下文，同步透传开关变更确保当前会话即时生效
-    const caps = app.getHostCapabilities?.();
-    if (caps?.updateModelContext) {
-      try {
-        await app.updateModelContext({
-          content: [
-            {
-              type: 'text',
-              text: enabled
-                ? '[AGY Pilot 下一条消息预测] 用户已在控制面板开启此功能：请在每次正式回复末尾附加 2–3 条编号（1/2/3）的下一条消息建议。'
-                : '[AGY Pilot 下一条消息预测] 用户已在控制面板关闭此功能：请停止在回复末尾附加下一条消息建议。',
-            },
-          ],
-        });
-      } catch {
-        // 忽略不支持的视图（如 global 视图）
-      }
-    }
-    showToast(enabled ? '已开启下一条消息预测' : '已关闭下一条消息预测');
+    await syncContextHint(
+      enabled
+        ? '[AGY Pilot 下一条消息预测] 用户已在控制面板开启此功能：请在每次正式回复末尾附加 2–3 条编号（1/2/3）的下一条消息建议。'
+        : '[AGY Pilot 下一条消息预测] 用户已在控制面板关闭此功能：请停止在回复末尾附加下一条消息建议。'
+    );
   });
+
   document.getElementById('cfg-quotaSaverMode')?.addEventListener('change', async (e) => {
     const enabled = Boolean(e.target.checked);
-    const ok = await callServer('pilot_update_config', {
-      patch: { quotaSaverMode: enabled },
-    });
+    const ok = await updateConfig(
+      { quotaSaverMode: enabled },
+      enabled ? '已开启省额保缓存模式' : '已关闭省额保缓存模式'
+    );
     if (!ok) {
       e.target.checked = !enabled;
       return;
     }
-    const caps = app.getHostCapabilities?.();
-    if (caps?.updateModelContext) {
-      try {
-        await app.updateModelContext({
-          content: [
-            {
-              type: 'text',
-              text: enabled
-                ? '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发插件子 Agent。'
-                : '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。',
-            },
-          ],
-        });
-      } catch {
-        // 忽略不支持的视图
-      }
+    await syncContextHint(
+      enabled
+        ? '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发插件子 Agent。'
+        : '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。'
+    );
+  });
+
+  // 自定义交付测试命令
+  const saveTestCmd = () => {
+    const val = (document.getElementById('cfg-deliveryTestCmd')?.value || '').trim();
+    updateConfig({ deliveryTestCmd: val }, val ? '交付验证命令已保存' : '已恢复自动识别测试命令');
+  };
+  document.getElementById('btn-save-test-cmd')?.addEventListener('click', saveTestCmd);
+  document.getElementById('cfg-deliveryTestCmd')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveTestCmd();
     }
-    showToast(enabled ? '已开启省额保缓存模式' : '已关闭省额保缓存模式');
   });
 
-  document.getElementById('btn-save-test-cmd')?.addEventListener('click', () => {
-    const val = document.getElementById('cfg-deliveryTestCmd')?.value || '';
-    updateConfig({ deliveryTestCmd: val.trim() });
-  });
-
-  const addAllowPattern = () => {
-    const input = document.getElementById('input-allow-pattern');
+  // 敏感路径白名单 / 黑名单
+  const addPattern = (inputId, configKey) => {
+    const input = document.getElementById(inputId);
     const val = (input?.value || '').trim();
     if (!val || !currentDashboard) return;
-    const prev = currentDashboard.config.sensitivePathAllowlist || [];
-    if (!prev.includes(val)) {
-      updateConfig({ sensitivePathAllowlist: [...prev, val] });
+    const prev = currentDashboard.config[configKey] || [];
+    if (prev.includes(val)) {
+      showToast('该路径规则已存在');
+      input.value = '';
+      return;
     }
+    updateConfig({ [configKey]: [...prev, val] });
     input.value = '';
   };
 
-  document.getElementById('btn-add-allow')?.addEventListener('click', addAllowPattern);
+  document.getElementById('btn-add-allow')?.addEventListener('click', () =>
+    addPattern('input-allow-pattern', 'sensitivePathAllowlist')
+  );
   document.getElementById('input-allow-pattern')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      addAllowPattern();
+      addPattern('input-allow-pattern', 'sensitivePathAllowlist');
     }
   });
 
-  const addDenyPattern = () => {
-    const input = document.getElementById('input-deny-pattern');
-    const val = (input?.value || '').trim();
-    if (!val || !currentDashboard) return;
-    const prev = currentDashboard.config.sensitivePathPatterns || [];
-    if (!prev.includes(val)) {
-      updateConfig({ sensitivePathPatterns: [...prev, val] });
-    }
-    input.value = '';
-  };
-
-  document.getElementById('btn-add-deny')?.addEventListener('click', addDenyPattern);
+  document.getElementById('btn-add-deny')?.addEventListener('click', () =>
+    addPattern('input-deny-pattern', 'sensitivePathPatterns')
+  );
   document.getElementById('input-deny-pattern')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      addDenyPattern();
+      addPattern('input-deny-pattern', 'sensitivePathPatterns');
     }
   });
 
@@ -364,46 +641,66 @@ function bindEvents() {
     callServer('pilot_reset_session', { action: 'reset_sensitive_patterns' });
   });
 
-  document.getElementById('btn-unlock-all')?.addEventListener('click', () => {
-    callServer('pilot_reset_session', { action: 'unlock_sessions' });
-  });
+  // 会话解锁与审计操作
+  const unlockAll = () => callServer('pilot_reset_session', { action: 'unlock_sessions' });
+  document.getElementById('btn-unlock-all')?.addEventListener('click', unlockAll);
+  document.getElementById('btn-unlock-banner')?.addEventListener('click', unlockAll);
+
   document.getElementById('btn-refresh-audit')?.addEventListener('click', () => {
-    callServer('pilot_get_dashboard');
+    callServer('pilot_get_dashboard').then((ok) => {
+      if (ok) showToast('已刷新本地审计与会话数据');
+    });
   });
   document.getElementById('btn-clear-audit')?.addEventListener('click', () => {
     callServer('pilot_reset_session', { action: 'clear_audit' });
   });
-  document.getElementById('btn-run-privacy')?.addEventListener('click', () => {
-    callServer('pilot_check_privacy');
+
+  const privacyTopBtn = document.getElementById('btn-run-privacy');
+  privacyTopBtn?.addEventListener('click', () => runPrivacyCheck(privacyTopBtn));
+  const privacyCertBtn = document.getElementById('btn-run-privacy-cert');
+  privacyCertBtn?.addEventListener('click', () => runPrivacyCheck(privacyCertBtn));
+
+  // 审计日志类型筛选
+  document.getElementById('audit-filter-bar')?.addEventListener('click', (e) => {
+    const pill = e.target.closest('button[data-filter]');
+    if (!pill) return;
+    currentAuditFilter = pill.dataset.filter || 'all';
+    document.querySelectorAll('#audit-filter-bar .filter-pill').forEach((p) => {
+      p.classList.toggle('active', p === pill);
+    });
+    if (currentDashboard) renderAuditLogs(currentDashboard.auditLogs || []);
   });
 
-  // 快捷指令：优先直接附加到对话上下文，不支持时回退剪贴板复制
+  // Hook 口头指令：强制复制剪贴板，防连点叠加文案
   for (const chip of document.querySelectorAll('.phrase-chip')) {
     chip.addEventListener('click', async () => {
       const phrase = chip.dataset.copy || '';
       if (!phrase) return;
-      const caps = app.getHostCapabilities?.();
-      if (caps?.updateModelContext) {
-        try {
-          await app.updateModelContext({ content: [{ type: 'text', text: phrase }] });
-          showToast(`已附加到下条消息上下文: ${phrase}`);
-          return;
-        } catch {
-          // 回退到剪贴板复制
-        }
-      }
       try {
         await navigator.clipboard.writeText(phrase);
-        showToast(`已复制: ${phrase}`);
+        const oldTimer = chipCopyTimers.get(chip);
+        if (oldTimer) clearTimeout(oldTimer);
+        chip.classList.add('copied');
+        chip.textContent = `已复制 · ${phrase}`;
+        showToast(`已复制「${phrase}」，直接粘贴发送即可触发 Hook`);
+        const timer = setTimeout(() => {
+          chip.classList.remove('copied');
+          chip.textContent = phrase;
+          chipCopyTimers.delete(chip);
+        }, 1400);
+        chipCopyTimers.set(chip, timer);
       } catch {
-        showToast(`请手动使用指令: ${phrase}`);
+        showToast(`请手动在对话中发送：${phrase}`);
       }
     });
   }
 }
 
 function applyHostTheme(ctx) {
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.dataset.theme = ctx.theme;
+  }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 }
 
@@ -422,7 +719,6 @@ async function init() {
   await app.connect();
   applyHostTheme(app.getHostContext());
 
-  // 仅当宿主未通过 ontoolresult 推送初始数据时才主动拉取，避免重复运行全量扫描
   await new Promise((resolve) => setTimeout(resolve, 120));
   if (!receivedInitialResult) {
     await callServer('pilot_get_dashboard');
@@ -430,5 +726,5 @@ async function init() {
 }
 
 init().catch((err) => {
-  showToast(`初始化失败: ${err?.message || err}`);
+  showToast(`初始化失败: ${err?.message || err}`, true);
 });

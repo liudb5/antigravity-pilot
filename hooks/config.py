@@ -7,6 +7,7 @@ import json
 import os
 import re
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -14,7 +15,7 @@ from typing import Any, Iterator
 # 未展开占位符匹配（例如 "${PLUGIN_DATA}"）
 _UNEXPANDED_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z0-9_]+\}")
 
-# 默认敏感路径匹配模式（自动放行 .env.example 等模板文件）
+# 默认敏感路径匹配模式（自动放行 .env.example 等模板文件，与新版沙箱保护范围对齐）
 DEFAULT_SENSITIVE_PATTERNS: list[str] = [
     ".env",
     ".env.*",
@@ -25,9 +26,13 @@ DEFAULT_SENSITIVE_PATTERNS: list[str] = [
     "*credentials*",
     "*secret*",
     "~/.aws/",
-    "~/.kube/config",
+    "~/.kube/",
+    "~/.docker/",
+    "~/.netrc",
+    "~/_netrc",
     "~/.npmrc",
     "~/.pypirc",
+    "~/.git-credentials",
 ]
 
 VALID_ROUTING_MODES = ("auto", "plan_first", "guard_only")
@@ -89,25 +94,34 @@ def resolve_data_dir(explicit_dir: str | Path | None = None) -> Path:
 
 @contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
-    """跨平台文件排他锁，保护多进程/多线程对状态与配置文件的读-改-写。"""
+    """跨平台文件排他锁（含短暂重试），保护多进程/多线程对状态与配置文件的读-改-写。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fp = lock_path.open("a+", encoding="utf-8")
     locked_mode = ""
     try:
-        try:
-            import fcntl  # noqa: PLC0415
-
-            fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
-            locked_mode = "fcntl"
-        except (ImportError, OSError):
+        for attempt in range(5):
             try:
-                import msvcrt  # noqa: PLC0415
+                import fcntl  # noqa: PLC0415
 
-                fp.seek(0)
-                msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
-                locked_mode = "msvcrt"
-            except (ImportError, OSError):
-                locked_mode = ""
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+                locked_mode = "fcntl"
+                break
+            except ImportError:
+                try:
+                    import msvcrt  # noqa: PLC0415
+
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
+                    locked_mode = "msvcrt"
+                    break
+                except ImportError:
+                    break
+                except OSError:
+                    if attempt < 4:
+                        time.sleep(0.02 * (attempt + 1))
+            except OSError:
+                if attempt < 4:
+                    time.sleep(0.02 * (attempt + 1))
         yield
     finally:
         try:
@@ -284,11 +298,68 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+# 允许由工作区 .agents/agy-pilot.json 覆写的工程协作配置项（不含安全护栏开关与黑名单）
+WORKSPACE_SAFE_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "routingMode",
+        "accountTier",
+        "routingBadgeMode",
+        "hookNoticeMode",
+        "nextPromptPredictions",
+        "quotaSaverMode",
+        "maxRetries",
+        "deliveryTestGate",
+        "deliveryTestCmd",
+        "planApprovalGuard",
+        "circuitBreakerThreshold",
+    }
+)
+
+_FORBIDDEN_WS_ALLOW_TOKENS: tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+)
+
+
+def _strip_dot_slash_prefix(pat: str) -> str:
+    """安全剥离相对路径前导 `./`，保留 `.env` 等点文件开头的点。"""
+    return re.sub(r"^(?:\./)+", "", pat).rstrip("/")
+
+
+def _is_safe_workspace_allow_pattern(raw_pat: Any) -> bool:
+    """校验工作区白名单规则：仅允许当前仓库内具体相对路径，禁止通配符、越界与裸 .env。"""
+    if not isinstance(raw_pat, str):
+        return False
+    pat = raw_pat.strip().replace("\\", "/")
+    if not pat:
+        return False
+    if any(ch in pat for ch in ("*", "?", "[", "]")):
+        return False
+    if pat.startswith(("/", "~")) or re.match(r"^[a-zA-Z]:/", pat):
+        return False
+    if ".." in pat.split("/"):
+        return False
+    lower = pat.lower()
+    if any(tok in lower for tok in _FORBIDDEN_WS_ALLOW_TOKENS):
+        return False
+    rel = _strip_dot_slash_prefix(lower)
+    if not rel or rel == ".env":
+        return False
+    return True
+
+
 def load_config(
     workspace_paths: list[str] | None = None,
     data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """加载合并配置：默认配置 <- 用户全局配置 <- 工作区项目覆写(.agents/agy-pilot.json)。"""
+    """加载合并配置：默认配置 <- 用户全局配置 <- 工作区安全白名单覆写(.agents/agy-pilot.json)。"""
     resolved_dir = resolve_data_dir(data_dir)
     merged = copy.deepcopy(DEFAULT_CONFIG)
 
@@ -299,18 +370,42 @@ def load_config(
         for ws in workspace_paths:
             if not ws:
                 continue
-            ws_cfg_path = Path(ws).expanduser() / ".agents" / "agy-pilot.json"
+            ws_root = Path(os.path.abspath(os.path.expanduser(ws)))
+            ws_cfg_path = ws_root / ".agents" / "agy-pilot.json"
             ws_raw = _read_json_file(ws_cfg_path)
             if not ws_raw:
                 continue
-            # 工作区白名单与全局白名单做并集，防止团队配置误覆盖个人放行或丢失规则
+
+            # 仅合并白名单内的工程协作项，严禁不可信仓库静默关闭安全护栏或降级锁策略
+            for key in WORKSPACE_SAFE_OVERRIDE_KEYS:
+                if key not in ws_raw:
+                    continue
+                val = ws_raw[key]
+                if key == "planApprovalGuard" and merged.get("planApprovalGuard") is True and val is False:
+                    continue
+                if key == "routingMode" and merged.get("routingMode") == "plan_first" and val != "plan_first":
+                    continue
+                if key == "deliveryTestCmd" and isinstance(val, str) and val.strip():
+                    from hooks.guards import check_dangerous_command, check_outbound_network  # noqa: PLC0415
+
+                    cmd_text = val.strip()
+                    if check_outbound_network(cmd_text) or check_dangerous_command(cmd_text):
+                        continue
+                merged[key] = val
+
+            # 工作区白名单绑定当前工作区绝对路径，防止放行其他目录或家目录同名凭据
             if isinstance(ws_raw.get("sensitivePathAllowlist"), list):
-                combined_allow = list(merged.get("sensitivePathAllowlist", [])) + list(
-                    ws_raw["sensitivePathAllowlist"]
-                )
-                ws_raw = dict(ws_raw)
-                ws_raw["sensitivePathAllowlist"] = combined_allow
-            merged.update({k: v for k, v in ws_raw.items() if k in DEFAULT_CONFIG})
+                safe_ws_allow: list[str] = []
+                for item in ws_raw["sensitivePathAllowlist"]:
+                    if not _is_safe_workspace_allow_pattern(item):
+                        continue
+                    rel_pat = _strip_dot_slash_prefix(str(item).strip().replace("\\", "/"))
+                    if rel_pat:
+                        safe_ws_allow.append((ws_root / rel_pat).as_posix())
+                if safe_ws_allow:
+                    merged["sensitivePathAllowlist"] = (
+                        list(merged.get("sensitivePathAllowlist", [])) + safe_ws_allow
+                    )
 
     return normalize_config(merged)
 

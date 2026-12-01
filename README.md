@@ -16,19 +16,20 @@
    - **⚡ L0 直出**：问答、只读排查、1–2 文件微调（≤ 30 行）→ 直接处理。
    - **🧭 L1 澄清（等价 `/grill-me`）**：需求模糊或关键约束缺失 → 集中选择题对齐。
    - **🗺️ L2 规划（等价 `/plan`）**：≥ 3 文件或高风险改动 → 先出计划等待批准。
-   - **🧩 L3 多 Agent 编排**：自动按 `L1(flash_lite)` / `L2(flash)` / `L3(pro)` / `L4(inherit)` 调度内置 6 大 `pilot-*` 专家子 Agent，严格隔离文件所有权；超大型并行任务提示切 `/swarm`。
+   - **🧩 L3 多 Agent 编排**：自动按 `L1(flash_lite)` / `L2(flash)` / `L3(pro)` / `L4(inherit)` 调度内置 6 大 `pilot-*` 专家子 Agent，严格隔离文件所有权；多文件扇出与分阶段流水线采用 `run_workflow`，超大型并行任务提示切 `/swarm`；只读插问优先引导 `/btw` 保护主缓存。
    - **🛡️ L4 攻坚与熔断（等价 `/boost` 引导）**：疑难故障或连续失败达到阈值 → 立即锁写切只读诊断。
-   - **执行前实时亮牌 + 最终确认**：需要调用工具时，首轮同步通过 `update_focus` 展示带模式徽章的实时状态条（长任务可附前置短播报），避免等到执行结束才知道所选轨道；最终回复首行输出最终确认徽章。
+   - **执行前实时亮牌 + 最终确认**：需要调用工具时，首轮同步通过 `update_focus` 展示带模式徽章的实时状态条（L2/L3 多步骤配合 `update_steps` 实时步骤清单），避免等到执行结束才知道所选轨道；最终回复首行输出最终确认徽章。
    - **零 Token 实时 Hook 状态条**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）注入预判模式徽章、单轮口头覆写及锁状态，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**（实际即时渲染效果取决于宿主客户端版本对 `PreInvocation` `user_markdown` 的支持）。
 
 3. **确定性本地安全护栏（`hooks.json`）**
-   - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/config`、`~/.npmrc`、`~/.pypirc` 等敏感路径。
+   - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/`、`~/.docker/`、`~/.netrc`、`~/_netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials` 等敏感路径，支持 `file:///` URI 与 `%XX` 编码绕过还原，与新版 Auto 模式及终端沙箱防线对齐。
+   - **护栏自保护与工作区防降级**：写文件工具修改 `hooks.json`、`mcp_config.json`、`.agents/agy-pilot.json` 时强制确认；工作区 `.agents/agy-pilot.json` 仅可覆写安全协作项，禁止静默关闭全局护栏或放行家目录凭据。
    - **外传命令与高危命令门禁**：对向非本机目标上传数据的 `curl`/`wget`/`scp`/`rsync`/`nc` 以及 `rm -rf /`、`git push --force`、`git reset --hard` 等命令强制弹窗确认或拦截。
    - **Plan 审批守卫**：规划未获批前拦截源码修改与静默退出规划模式。
-   - **Stop 失败自动重试与交付门禁**：测试失败时拉回继续修复，可选开启“改源码后必须跑通测试才允许交付”。
+   - **Stop 失败自动重试与交付门禁**：测试失败时拉回继续修复，兼容宿主 `continuation_active` 防止无限循环，可选开启“改源码后必须跑通测试才允许交付”。
 
 4. **原生右侧控制面板（Side Pane）**
-   - 随时调整路由策略、Free / Pro-Ultra 档位、重试上限、交付门禁命令、敏感路径白名单/黑名单、一键解锁熔断、查看本地脱敏审计日志及执行离线隐私自检。
+   - 自动识别宿主 MCP `_meta["antigravity.google/root_conversation_id"]` 置顶并高亮「当前对话」，支持单会话独立解锁、按动作筛选脱敏审计日志、调整路由/护栏/敏感路径黑白名单及执行可视化零外联隐私自检。
 
 5. **下一条消息预测（默认关闭，实验性）**
    - 可在控制面板、配置文件或对话中随时开启/关闭；开启后在每次回复末尾结合线程上下文提供 2–3 条编号建议，直接回复 `1`/`2`/`3` 即可继续执行，零额外工具延迟、零外部请求。
@@ -81,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 bash ./scripts/package.sh
 ```
 
-获取 `dist/agy-pilot-v1.0.0.zip` 与 `dist/SHA256SUMS.txt` 后，解压到 `~/.gemini/config/plugins/agy-pilot/`，或直接使用 `agy` CLI 校验并安装：
+获取 `dist/agy-pilot-v1.0.0.zip` 与 `dist/SHA256SUMS.txt` 后，解压到 `~/.gemini/config/plugins/agy-pilot/`（宿主亦兼容 `~/.agents/skills` 自动发现全局 Skill，同名时优先 `~/.gemini`），或直接使用 `agy` CLI 校验并安装（`agy plugin validate` 已支持本地目录、`.zip` 及 GitHub 仓库 URL）：
 
 ```bash
 agy plugin validate --strict ./dist/agy-pilot-v1.0.0.zip

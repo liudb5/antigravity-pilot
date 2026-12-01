@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from hooks.config import atomic_write_json, file_lock, resolve_data_dir
 
@@ -91,6 +91,35 @@ def save_session(session: dict[str, Any], data_dir: str | Path | None = None) ->
     with file_lock(_session_lock_path(resolved_dir, safe_id)):
         atomic_write_json(_session_path(resolved_dir, safe_id), session)
     return session
+
+
+def update_session(
+    conv_id: str | None,
+    mutator: Callable[[dict[str, Any]], bool],
+    data_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """在同一把排他文件锁内完成 会话读取 -> 变更 -> 原子写回，避免并发工具调用丢更新。"""
+    resolved_dir = resolve_data_dir(data_dir)
+    safe_id = sanitize_conv_id(conv_id)
+    path = _session_path(resolved_dir, safe_id)
+    with file_lock(_session_lock_path(resolved_dir, safe_id)):
+        session = copy.deepcopy(DEFAULT_SESSION)
+        session["conversationId"] = safe_id
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for key in DEFAULT_SESSION:
+                        if key in data:
+                            session[key] = data[key]
+            except (OSError, ValueError):
+                pass
+        changed = bool(mutator(session))
+        if changed:
+            session["conversationId"] = safe_id
+            session["updatedAt"] = time.time()
+            atomic_write_json(path, session)
+        return session
 
 
 def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None = None) -> int:

@@ -211,9 +211,33 @@ def extract_search_targets(args: dict[str, Any] | None) -> list[str]:
     return found
 
 
+_PERCENT_ESCAPE_SEQ_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+
+
+def _decode_percent_escapes(raw: str) -> str:
+    """纯离线解码路径中的百分号编码（如 %2F/%2E），遇非法 UTF-8 序列保留原样。"""
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        try:
+            return bytes.fromhex(token.replace("%", "")).decode("utf-8", errors="strict")
+        except (ValueError, UnicodeDecodeError):
+            return token
+
+    return _PERCENT_ESCAPE_SEQ_RE.sub(_replace, raw)
+
+
 def _expand_norm(path_str: str) -> str:
-    """将路径规范化为正斜杠、展开家目录并折叠 ./ 与 ../。"""
-    cleaned = path_str.strip().replace("\\", "/")
+    """剥离 file:// URI、解码 %XX 转义、规范化为正斜杠、展开家目录并折叠 ./ 与 ../。"""
+    cleaned = path_str.strip()
+    if not cleaned:
+        return ""
+    uri_match = re.match(r"^file://(?:localhost)?(/.*)$", cleaned, re.IGNORECASE)
+    if uri_match:
+        cleaned = uri_match.group(1)
+        if re.match(r"^/[a-zA-Z]:[/\\]", cleaned):
+            cleaned = cleaned[1:]
+    cleaned = _decode_percent_escapes(cleaned).replace("\\", "/")
     if not cleaned:
         return ""
     if cleaned.startswith("~/") or cleaned == "~":
@@ -227,6 +251,21 @@ def _expand_norm(path_str: str) -> str:
     return normed
 
 
+def is_protected_guard_config_path(path_str: str) -> bool:
+    """判断目标路径是否属于护栏、插件或 MCP 关键配置文件（防止静默自篡改）。"""
+    if not path_str or not path_str.strip():
+        return False
+    norm = _expand_norm(path_str).rstrip("/").lower()
+    base = os.path.basename(norm)
+    if base in ("hooks.json", "mcp_config.json"):
+        return True
+    if norm == ".agents/agy-pilot.json" or norm.endswith("/.agents/agy-pilot.json"):
+        return True
+    if norm.endswith("/agy-pilot/config.json"):
+        return True
+    return False
+
+
 def _is_broad_keyword_pattern(pat: str) -> bool:
     """判定是否为类似 *secret* / *credentials* 的宽泛关键词通配模式。"""
     pat_s = pat.strip()
@@ -234,7 +273,7 @@ def _is_broad_keyword_pattern(pat: str) -> bool:
 
 
 def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
-    """判断规范化路径是否命中单一模式（支持 ~/ 前缀、目录片段与通配符）。"""
+    """判断规范化路径是否命中单一模式（支持 ~/ 前缀、绝对路径、目录片段与通配符）。"""
     pat = pattern.strip().replace("\\", "/")
     if not pat:
         return False
@@ -251,6 +290,12 @@ def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
                 return True
         return False
 
+    if pat.startswith("/") and "*" not in pat and "?" not in pat:
+        expanded_pat = _expand_norm(pat)
+        if expanded_pat.endswith("/"):
+            return (path_norm + "/").lower().startswith(expanded_pat.lower())
+        return path_norm.rstrip("/").lower() == expanded_pat.rstrip("/").lower()
+
     if pat.endswith("/"):
         seg = pat.rstrip("/")
         return f"/{seg}/" in f"{path_norm}/" or path_norm.startswith(pat)
@@ -261,6 +306,10 @@ def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
         )
 
     return basename.lower() == pat.lower() or path_norm.rstrip("/").lower().endswith("/" + pat.lower())
+
+
+_ENV_GLOB_TOKEN_RE = re.compile(r"^\.env[*?\[]", re.IGNORECASE)
+_SHELL_PUNCT_TOKENS: frozenset[str] = frozenset({";", "|", "||", "&", "&&", "<", ">", ">>", "(", ")"})
 
 
 def is_sensitive_path(
@@ -283,9 +332,14 @@ def is_sensitive_path(
 
     _, ext = os.path.splitext(basename.lower())
     raw_stripped = path_str.strip().replace("\\", "/")
+    patterns = [str(p) for p in config.get("sensitivePathPatterns", [])]
 
-    for deny_pat in config.get("sensitivePathPatterns", []):
-        pat_str = str(deny_pat)
+    # 拦截命令中形如 `cat .env*` 的敏感点文件通配读取
+    if is_command_token and _ENV_GLOB_TOKEN_RE.match(basename):
+        if any(p.strip().lower() in (".env", ".env.*") for p in patterns):
+            return True
+
+    for pat_str in patterns:
         if _match_pattern(path_norm, basename, pat_str):
             if _is_broad_keyword_pattern(pat_str):
                 # 常规代码/文档文件名（如 secret_manager.py）不误杀
@@ -307,8 +361,9 @@ def is_outside_workspace(
     path_str: str,
     workspace_paths: list[str] | None,
     artifact_dir: str | None = None,
+    cwd: str | None = None,
 ) -> bool:
-    """判断显式绝对/家目录路径是否落在当前工作区与安全临时目录之外。"""
+    """判断绝对路径或含 `..` 穿越的相对路径是否落在当前工作区与安全临时目录之外。"""
     if not workspace_paths or not path_str or not path_str.strip():
         return False
     raw = path_str.strip()
@@ -318,11 +373,16 @@ def is_outside_workspace(
         or bool(re.match(r"^[a-zA-Z]:[/\\]", raw))
         or raw.startswith("\\\\")
     )
-    if not is_explicit_abs:
+    has_parent_traversal = ".." in raw.replace("\\", "/").split("/")
+    if not is_explicit_abs and not has_parent_traversal:
         return False
 
     try:
-        target = Path(raw).expanduser().resolve(strict=False)
+        if is_explicit_abs:
+            target = Path(raw).expanduser().resolve(strict=False)
+        else:
+            base_dir = cwd if isinstance(cwd, str) and cwd.strip() else str(workspace_paths[0])
+            target = (Path(base_dir).expanduser() / raw).resolve(strict=False)
     except OSError:
         return False
 
@@ -355,28 +415,38 @@ def is_outside_workspace(
 
 
 def _extract_candidate_tokens(cmd: str) -> list[str]:
-    """提取命令行中可能引用本地敏感文件的候选路径片段。"""
+    """提取命令行中可能引用本地敏感文件的候选路径片段（正确切分紧贴的 | / ; / & / < / >）。"""
     try:
-        tokens = shlex.split(cmd)
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
-        tokens = cmd.split()
+        tokens = re.split(r"[\s;|&<>]+", cmd)
 
     candidates: list[str] = []
     for tok in tokens:
-        if not tok or tok.startswith("-"):
-            # 处理 --env-file=.env 这类参数形式
+        if not tok or tok in _SHELL_PUNCT_TOKENS:
+            continue
+        if tok.startswith("-"):
+            # 处理 --env-file=.env 或 -d@secret.json 这类参数形式
             if "=" in tok:
-                rhs = tok.split("=", 1)[1].strip("'\"")
+                rhs = tok.split("=", 1)[1].strip("'\"@")
                 if rhs:
                     candidates.append(rhs)
+            elif re.match(r"^-[dFT]@(.+)$", tok):
+                candidates.append(tok[3:].strip("'\""))
             continue
         if tok.startswith(("http://", "https://", "ws://", "wss://")):
             continue
         if "=" in tok and not tok.startswith(("/", "~", ".")):
-            rhs = tok.split("=", 1)[1].strip("'\"")
+            rhs = tok.split("=", 1)[1].strip("'\"@")
             if rhs:
                 candidates.append(rhs)
-        candidates.append(tok.strip("'\"<>"))
+        cleaned = tok.strip("'\"<>")
+        if cleaned.startswith("@") and len(cleaned) > 1:
+            candidates.append(cleaned[1:])
+        candidates.append(cleaned)
 
     # 补充抓取内联脚本里的单引号/双引号路径，如 open('.env')
     for quoted in re.findall(r"""["']([^"'\n]{2,120})["']""", cmd):
@@ -462,7 +532,7 @@ def check_outbound_network(cmd: str) -> str | None:
     if re.search(r"""\b(curl|wget)\b""", cmd):
         has_payload_flag = bool(
             re.search(
-                r"""(\s(-d|-F|-T)\b|--data(-raw|-binary|-urlencode)?|--form\b|--upload-file\b|--post-(data|file)\b|-X\s*(POST|PUT|PATCH)\b)""",
+                r"""(?:\s-[dFT](?:\b|@|["'{\[]|\w+=)|\s--data(?:-(?:raw|binary|urlencode))?\b|\s--form\b|\s--upload-file\b|\s--post-(?:data|file)\b|\s-X\s*(?:POST|PUT|PATCH)\b)""",
                 cmd,
             )
         )
@@ -679,7 +749,7 @@ _QUOTA_SAVER_ON_RE = re.compile(
     r"|\b(?:enable|turn\s+on)\s+quota[\s-]?saver(?:\s+mode)?\b"
     r"|\bquota[\s-]?saver\s+on\b"
 )
-_PREDICTIONS_CLAUSE_SPLIT_RE = re.compile(r"[，,。\.；;！!？?\n]+")
+_PREDICTIONS_CLAUSE_SPLIT_RE = re.compile(r"(?:[，,。；;！!？?\n]+|(?<!\w)\.(?!\w)|\.(?=\s|$))")
 _PREDICTIONS_META_PREFIX_RE = re.compile(
     r"(?:检查|审核|审查|查看|看下|看看|解释|说明|分析|测试|排查|讨论|关于|什么是|为什么|怎么实现|如何实现|review|check|explain|test|debug)"
 )
@@ -740,43 +810,93 @@ def _parse_quota_saver_directive(lower: str) -> bool | None:
     return _parse_bool_clause_directive(lower, _QUOTA_SAVER_ON_RE, _QUOTA_SAVER_OFF_RE)
 
 
+_DIRECTIVE_NEG_PREFIX_RE = re.compile(
+    r"(?:不要|别|不用|无需|禁止|切勿|不能|未|不|don'?t|do\s+not|never)\s*$"
+)
+_SKIP_TESTS_RE = re.compile(r"(?:这次)?跳过测试|不用跑测试|\bskip\s+tests?\b")
+_READONLY_RE = re.compile(r"只看别改|只分析不修改|不要改代码|\bread[\s-]?only\b")
+_SKIP_APPROVAL_RE = re.compile(r"跳过审批|直接改|\bskip\s+approval\b")
+_APPROVAL_STANDALONE_RE = re.compile(
+    r"^(?:批准|同意|确认|通过了?|可以执行|好的?执行|ok|lgtm|approved?|proceed)$"
+)
+_APPROVAL_EXPLICIT_RE = re.compile(
+    r"(?:批准|同意|确认)(?:该|此|这个|以上|上述)?(?:计划|方案|执行|修改)"
+    r"|按(?:照)?(?:此|该|这个)?计划(?:执行|做|开始|实施)"
+    r"|开始按计划|确认执行"
+    r"|\bapprove\s+(?:the\s+)?plan\b|\bimplement\s+the\s+plan\b|\blgtm\b"
+)
+
+
+def _match_safe_clause(lower: str, pattern: re.Pattern[str]) -> bool:
+    """在子句级别安全匹配指令，过滤引号引用、否定前置词与元讨论语句。"""
+    for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
+        stripped = clause.strip()
+        if not stripped:
+            continue
+        match = pattern.search(stripped)
+        if not match:
+            continue
+        if _is_quoted_match(stripped, match):
+            continue
+        prefix = stripped[: match.start()]
+        suffix = stripped[match.end() :]
+        if _DIRECTIVE_NEG_PREFIX_RE.search(prefix):
+            continue
+        if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
+            continue
+        if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _match_plan_approval(lower: str) -> bool:
+    """仅匹配明确批准计划的独立短确认或显式执行短语，杜绝“通过策略模式重构”误解锁。"""
+    for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
+        stripped = clause.strip()
+        if not stripped:
+            continue
+        if _APPROVAL_STANDALONE_RE.match(stripped):
+            return True
+        match = _APPROVAL_EXPLICIT_RE.search(stripped)
+        if not match:
+            continue
+        if _is_quoted_match(stripped, match):
+            continue
+        prefix = stripped[: match.start()]
+        suffix = stripped[match.end() :]
+        if _DIRECTIVE_NEG_PREFIX_RE.search(prefix):
+            continue
+        if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
+            continue
+        if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
 def parse_turn_directives(user_text: str) -> dict[str, Any]:
     """解析用户当轮文本中的口头覆写指令与审批/只读信号。"""
     text = str(user_text or "").strip()
     lower = text.lower()
     directives: dict[str, Any] = {
-        "skipTests": False,
-        "readOnlyOnly": False,
-        "skipApproval": False,
-        "isApproval": False,
+        "skipTests": _match_safe_clause(lower, _SKIP_TESTS_RE),
+        "readOnlyOnly": _match_safe_clause(lower, _READONLY_RE),
+        "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE),
+        "isApproval": _match_plan_approval(lower),
         "isReadOnlyPrompt": False,
     }
 
-    if re.search(r"(这次)?跳过测试|不用跑测试|skip\s+tests?", lower):
-        directives["skipTests"] = True
-
-    if re.search(r"(这次)?(不用|不要|关闭)重试|no\s+retry", lower):
+    if re.search(r"(?:这次)?(?:不用|不要|关闭)重试|\bno\s+retry\b", lower):
         directives["maxRetries"] = 0
     else:
-        match = re.search(r"(?:这次)?最多重试\s*(\d+)\s*次|max\s+retr(?:y|ies)\s*(\d+)", lower)
+        match = re.search(r"(?:这次)?最多重试\s*(\d+)\s*次|\bmax\s+retr(?:y|ies)\s*(\d+)\b", lower)
         if match:
             raw_num = match.group(1) or match.group(2)
             try:
                 directives["maxRetries"] = max(0, min(50, int(raw_num)))
             except ValueError:
                 pass
-
-    if re.search(r"只看别改|只分析不修改|不要改代码|read[\s-]?only", lower):
-        directives["readOnlyOnly"] = True
-
-    if re.search(r"跳过审批|直接改|skip\s+approval", lower):
-        directives["skipApproval"] = True
-
-    if re.search(
-        r"(批准|同意|通过|开始执行|按计划(执行|做)|确认执行|\bapprove\b|\blgtm\b|\bproceed\b|implement\s+the\s+plan)",
-        lower,
-    ):
-        directives["isApproval"] = True
 
     pred_directive = _parse_predictions_directive(lower)
     if pred_directive is not None:

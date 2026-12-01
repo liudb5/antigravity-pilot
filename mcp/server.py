@@ -29,6 +29,7 @@ from hooks.state import (  # noqa: E402
     list_recent_sessions,
     read_audit,
     reset_session_locks,
+    sanitize_conv_id,
 )
 
 SERVER_INFO = {"name": "agy-pilot", "version": "1.0.0"}
@@ -44,12 +45,17 @@ class PilotMcpServer:
         self.plugin_root = plugin_root or _PLUGIN_ROOT
         self.data_dir = resolve_data_dir(data_dir)
         self._cached_privacy: dict[str, Any] | None = None
+        self._active_conv_id: str | None = None
 
     def build_dashboard(self, refresh_privacy: bool = False) -> dict[str, Any]:
         """聚合面板渲染所需的全部纯本地数据（默认复用已缓存的静态隐私审计结果）。"""
         config = load_config(data_dir=self.data_dir)
         stats = compute_stats(data_dir=self.data_dir)
         sessions = list_recent_sessions(data_dir=self.data_dir, limit=8)
+        if self._active_conv_id:
+            sessions.sort(
+                key=lambda s: 0 if s.get("conversationId") == self._active_conv_id else 1
+            )
         audit_logs = read_audit(data_dir=self.data_dir, limit=30)
         if self._cached_privacy is None or refresh_privacy:
             self._cached_privacy = run_privacy_audit(self.plugin_root)
@@ -57,6 +63,7 @@ class PilotMcpServer:
         return {
             "config": config,
             "stats": stats,
+            "activeConversationId": self._active_conv_id,
             "sessions": [
                 {
                     "conversationId": s.get("conversationId"),
@@ -290,6 +297,11 @@ class PilotMcpServer:
             elif method == "tools/list":
                 result = {"tools": self._tool_definitions()}
             elif method == "tools/call":
+                meta = params.get("_meta")
+                if isinstance(meta, dict):
+                    root_cid = meta.get("antigravity.google/root_conversation_id")
+                    if isinstance(root_cid, str) and root_cid.strip():
+                        self._active_conv_id = sanitize_conv_id(root_cid)
                 tool_name = str(params.get("name") or "")
                 tool_args = params.get("arguments")
                 result = self._call_tool(tool_name, tool_args)
