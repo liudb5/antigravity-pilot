@@ -1,0 +1,12 @@
+{
+  "routingMode": "auto",
+  "quotaSaverMode": true,
+  "preferBuiltinSubagents": true,
+  "planApprovalGuard": true,
+  "deliveryTestGate": true,
+  "deliveryTestCmd": "python3 -m unittest discover -s tests -p \"test_*.py\" -v",
+  "prePlanReview": false,
+  "postPlanBlindReview": true,
+  "maxRetries": 3,
+  "circuitBreakerThreshold": 3
+}
