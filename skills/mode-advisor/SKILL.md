@@ -1,6 +1,6 @@
 ---
 name: mode-advisor
-description: Antigravity 全模式决策矩阵与选型指南。当用户不确定该选普通直出、/grill-me、/plan、子 Agent 编排、/boost、/swarm 还是 /goal 时，或需要将模糊需求自动映射到最优执行轨道时使用。
+description: Antigravity 全模式决策矩阵与选型指南。当用户不确定该选普通直出、/grill-me、/plan、子 Agent 编排、/boost、/swarm 还是 /goal，或需查阅自然语言口令与缓存策略时使用。不适用：需求简单明确可直接 L0 直出，或用户已明确指定执行模式时不要加载。
 ---
 
 # Antigravity 全模式决策矩阵与选型指南
@@ -17,15 +17,17 @@ description: Antigravity 全模式决策矩阵与选型指南。当用户不确�
 | **`/plan`（L2 规划）** | ≥ 3 个文件、跨模块重构、数据结构/API 变更 | 先出施工图并等待批准，再逐步执行 | 适中、单会话规划安全可控 | 全版本可用 |
 | **`invoke_subagent`（L3 子 Agent）** | 2–4 个独立模块并行、大范围检索或日志隔离 | 按 L1–L4 模型矩阵派发 `pilot-*` 专家 | 较高（子会话冷启动且 CLI 自定义 Agent 可能按高倍率扣额） | App/CLI 可用（谨慎碎切） |
 | **`run_workflow`（L3 动态工作流）** | 多文件扇出、分阶段流水线或批量聚合筛选 | 内置 Python 运行时代码编排并行/串行子 Agent | 中高、比手写轮询更紧凑可控 | 全版本可用 |
-| **`/swarm`（L3+ 看板协同）** | 大型子系统构建、前后端/测试多线并行、Best-of-N | 共享看板（含 Overview）多工人并行与分支隔离 | 很高（CLI 标注 `Quota Heavy`；未显式调用时默认隐藏） | App 个人/商业/企业版及 CLI 均支持 |
+| **`/swarm`（L3+ 看板协同）** | 大型子系统构建、前后端/测试多线并行、Best-of-N | 共享看板多工人并行与分支隔离（配跨模型 `@verifier`） | 很高（空闲不耗额，活跃多 worker 各烧一份配额） | App / CLI / Remote 均支持 |
+| **`/teamwork`（L3+ 项目团队）** | 跨小时/天的多里程碑大型重构或迁移 | 先对齐验收标准，按里程碑推进并由评审团逐关签收 | 很高（长周期多阶段） | Pro / Ultra 专属（Preview） |
 | **`/boost`（L4 深度攻坚）** | 死锁、并发竞态、内存泄漏、连续失败难解 Bug | 目标拆解 + 迭代执行 + 独立验证 | 较高 | Pro / Ultra 专属 |
 | **`/goal`（持续目标）** | 批量补单测、夜间重构等明确终态的长循环任务 | 持续推进直到测试全绿或达成目标 | 视耗时而定 | 全版本可用 |
 
-## 2. Orchestrator 与缓存平衡准则
+## 2. 模型选型、Orchestrator 与缓存平衡准则
 
-1. **大块交接划算，高频互切反亏**：`/model` 中 Orchestrator 现已支持分别设置 Planner/Executor 模型与思考 Effort（若选用相同模型与 Effort 则自动退化为单 Agent）；仍仅适合「先整块规划 → 连续执行大块任务 → 最终审一次」，避免高频乒乓切换清空按模型隔离的 Prompt Cache。
-2. **Pro / Ultra 同样要防周配额雪崩**：重度高频迭代优先锁死单一主力模型吃满缓存，临时只读穿插追问用 `/btw`；需要轻量省额或避免子 Agent 倍率扣额时，可在控制面板或对话中开启「省额保缓存模式」，改为单主模型 + 按需加载 `SKILL.md`。
-3. **长会话压缩与存储管理**：CLI 建议保持 `/thinking on` 与 `AGY_CLI_AUTO_COMPACT_OVERRIDE=80%`；`/compact` 与自动压缩现已保留工具声明以复用 Prompt Cache 前缀，压缩前仍保留「目标 / 负责路径 / 接口契约 / 测试结果 / 下一未完成动作」；可用 `agy conversations list` / `compact` / `clean` 清理闲置对话备份。
+1. **按需选档，慎全程挂 `xhigh`**：免费版默认 `Gemini 4 Hydrogen`；Pro/Ultra/Enterprise 日常开发优先用 **`Orchestrator`（`Neon High` 规划 + `Hydrogen` 执行）** 或 `Neon Low/Medium`（实测 `Neon Low` 有时比 `Hydrogen Medium` 更省额），把 `xhigh` 留给架构攻坚与疑难故障；避免同一会话中途频切模型/档位击穿 Prompt Cache。
+2. **省额保缓存与确定性门禁**：重度迭代锁死主力模型吃满缓存，临时只读追问用 `/btw`（终端报错选区按 `Cmd+E` 直问）；开启「省额保缓存模式」后，`PreToolUse` 会对自动派发子 Agent/工作流弹窗确认。
+3. **高效组合与回退**：复杂需求优先 `/plan /grill-me <需求>` 组合对齐再动码；改偏用 `Esc` 打断并 `/rewind`（App `Revert`）回退，探索性方案先 `/fork` 试错再 `/resume`；跨目录任务用 Multi-folder Project；本地工具链留在 **This Computer / Remote Control**，离线长跑与合盖定时任务切 **Remote Agents**。
+4. **长会话与定期体检**：`v2.37+` 轻量续接可拖拽历史对话 `@mention`；CLI 配合 `agy usage --json` 与 `AGY_CLI_AUTO_COMPACT_OVERRIDE=80%`；每周运行 `pilot_cli.py --weekly-audit`（或面板「立即体检」）复盘缓存率与报错热点。
 
 ## 3. 三步速选决策流
 
@@ -42,3 +44,8 @@ description: Antigravity 全模式决策矩阵与选型指南。当用户不确�
 
 当任务明显属于 `/plan`、`/swarm`、`/boost` 或 `/goal` 的强项时，先按等价安全动作稳妥推进，同时用一句话建议用户：
 - 例：*“本任务涉及 5 个独立模块并行改造，当前已按架构拆解推进；如你使用的是 Antigravity Desktop 且希望全速并行，可直接输入 `/swarm` 按本计划执行。”*
+
+## 5. 本地 Hook 自然语言覆写口令速查
+
+- **单轮有效**：`跳过测试` / `skip tests`、`最多重试 N 次` / `这次不用重试`、`只看别改` / `read only`、`跳过审批` / `直接改` / `skip approval`、`同意，按计划执行`、`解除熔断` / `unlock breaker`
+- **本会话生效**：`开启下一条预测` / `关闭下一条预测`（`enable/disable predictions`）、`开启省额模式` / `关闭省额模式`（`enable/disable quota saver`）

@@ -22,12 +22,17 @@ from hooks.config import (  # noqa: E402
 )
 from hooks.privacy_scanner import run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
+    build_session_handoff_markdown,
     clear_audit,
     clear_session_predictions_override,
     clear_session_quota_saver_override,
     compute_stats,
     list_recent_sessions,
     reset_session_locks,
+)
+from hooks.transcript_audit import (  # noqa: E402
+    collect_transcript_audit,
+    render_audit_markdown,
 )
 
 
@@ -57,6 +62,18 @@ def main() -> int:
     parser.add_argument("--export-team-config", action="store_true", help="输出工作区 .agents/agy-pilot.json 模板")
     parser.add_argument("--unlock", action="store_true", help="解除全部会话熔断锁与 Plan 锁")
     parser.add_argument("--reset-audit", action="store_true", help="清空本地脱敏审计日志")
+    parser.add_argument(
+        "--export-handoff",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="CONV_ID",
+        help="导出最近或指定会话的结构化 Markdown 交接卡骨架",
+    )
+    parser.add_argument("--weekly-audit", action="store_true", help="离线扫描近 N 天本地会话日志并输出周度体检报告")
+    parser.add_argument("--days", type=int, default=7, help="配合 --weekly-audit 使用，回溯天数（默认 7，范围 1–90）")
+    parser.add_argument("--top", type=int, default=5, help="配合 --weekly-audit 使用，展示热点会话数量（默认 5）")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="配合 --weekly-audit 使用，以 JSON 格式输出")
     args = parser.parse_args()
 
     data_dir = resolve_data_dir(args.data_dir)
@@ -67,6 +84,7 @@ def main() -> int:
         return 0 if report["passed"] else 1
 
     if args.export_team_config:
+        # 仅导出工作区 .agents/agy-pilot.json 实际允许覆写的安全协作项（全局隐私/外传/高危开关不可由仓库静默降级）
         team_template = {
             "routingMode": "auto",
             "accountTier": "free",
@@ -79,9 +97,6 @@ def main() -> int:
             "deliveryTestCmd": "npm test",
             "planApprovalGuard": True,
             "circuitBreakerThreshold": 3,
-            "privacyGuardMode": "deny",
-            "outboundNetworkGuard": "force_ask",
-            "dangerousCommandGuard": "force_ask",
             "sensitivePathAllowlist": [".env.example"],
         }
         sys.stdout.write(json.dumps(team_template, ensure_ascii=False, indent=2) + "\n")
@@ -121,6 +136,20 @@ def main() -> int:
     if args.reset_audit:
         clear_audit(data_dir=data_dir)
         sys.stdout.write(json.dumps({"auditCleared": True}, ensure_ascii=False) + "\n")
+        return 0
+
+    if args.export_handoff is not None:
+        conv_id = args.export_handoff.strip() or None
+        handoff = build_session_handoff_markdown(conv_id=conv_id, data_dir=data_dir)
+        sys.stdout.write(handoff["markdown"])
+        return 0
+
+    if args.weekly_audit:
+        report = collect_transcript_audit(days=args.days, top_n=args.top, data_dir=data_dir)
+        if args.as_json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(render_audit_markdown(report))
         return 0
 
     # 默认展示 --status 完整信息

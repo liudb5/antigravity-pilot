@@ -995,6 +995,28 @@ code {
   flex-shrink: 0;
 }
 
+.handoff-preview {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.handoff-preview.hidden {
+  display: none;
+}
+
+.handoff-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .pill-badge {
   font-size: 10px;
   font-weight: 600;
@@ -1369,6 +1391,12 @@ code {
 
 .toast-floating.is-error {
   background: rgba(153, 27, 27, 0.94);
+}
+
+.weekly-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
 }
 
 .hidden {

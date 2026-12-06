@@ -1,0 +1,238 @@
+{
+  "version": "1.0.0",
+  "budgets": {
+    "maxAgentsMdLines": 60,
+    "maxAgentsMdChars": 3200,
+    "maxSkillLines": 60,
+    "maxDescriptionChars": 240,
+    "minPositivePerSkill": 2,
+    "minNegativePerSkill": 2,
+    "minBaselineControlCases": 2
+  },
+  "cases": [
+    {
+      "id": "mode-pos-1",
+      "targetSkill": "mode-advisor",
+      "expectedTrigger": true,
+      "prompt": "我要重构 6 个模块，但不确定该用 /plan、invoke_subagent 还是 /swarm，怎么选最省配额？",
+      "rationale": "用户明确询问 Antigravity 多模式选型与配额权衡。",
+      "retireCheckQuestion": "关闭 mode-advisor 后，前沿模型能否准确给出 /plan、/btw、run_workflow、/swarm 与 Prompt Cache 权衡？"
+    },
+    {
+      "id": "mode-pos-2",
+      "targetSkill": "mode-advisor",
+      "expectedTrigger": true,
+      "prompt": "AGY Pilot 支持哪些自然语言口头覆写指令，比如临时跳过测试怎么说？",
+      "rationale": "查询本地 Hook 自然语言覆写口令速查。",
+      "retireCheckQuestion": "关闭 mode-advisor 后，模型能否准确列出本地 Hook 解析的全部单轮与会话口令？"
+    },
+    {
+      "id": "mode-neg-1",
+      "targetSkill": "mode-advisor",
+      "expectedTrigger": false,
+      "prompt": "帮我把 utils.py 第 12 行的变量名 foo 改成 bar。",
+      "rationale": "单文件微调且需求明确，应直接 L0 执行，不应加载选型指南。"
+    },
+    {
+      "id": "mode-neg-2",
+      "targetSkill": "mode-advisor",
+      "expectedTrigger": false,
+      "prompt": "直接用 /plan 给我出重构方案。",
+      "rationale": "用户已显式指定执行模式，无需触发模式选型。"
+    },
+    {
+      "id": "dispatch-pos-1",
+      "targetSkill": "pilot-multi-agent-dispatch",
+      "expectedTrigger": true,
+      "prompt": "把前端表单、后端接口和数据库迁移拆成 3 个独立子 Agent 并行开发，注意文件隔离和模型分层。",
+      "rationale": "涉及多个独立模块并行拆分、文件所有权隔离与 Model 分级路由。",
+      "retireCheckQuestion": "关闭 pilot-multi-agent-dispatch 后，模型能否自觉按任务负荷指定 flash_lite/flash/pro 并声明独占文件所有权？"
+    },
+    {
+      "id": "dispatch-pos-2",
+      "targetSkill": "pilot-multi-agent-dispatch",
+      "expectedTrigger": true,
+      "prompt": "我们需要并行跑一套架构设计、模块实现和独立 Diff 审查流水线，怎么编排 pilot-* 角色？",
+      "rationale": "需要标准三段式多角色流水线与 2-4:1 验收配比规范。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型能否遵循 2-4:1 验收配比和 5 要素自包含简报？"
+    },
+    {
+      "id": "dispatch-neg-1",
+      "targetSkill": "pilot-multi-agent-dispatch",
+      "expectedTrigger": false,
+      "prompt": "只改 config.py 里的一个默认值并跑下单元测试。",
+      "rationale": "单文件微调应留在当前主会话吃满 Prompt Cache，禁止拆派子 Agent。"
+    },
+    {
+      "id": "dispatch-neg-2",
+      "targetSkill": "pilot-multi-agent-dispatch",
+      "expectedTrigger": false,
+      "prompt": "当前已开启省额保缓存模式，帮我顺序修复这两个小 Bug。",
+      "rationale": "省额模式开启且未显式要求并行时，不应加载多 Agent 拆派 SOP。"
+    },
+    {
+      "id": "privacy-pos-1",
+      "targetSkill": "privacy-audit",
+      "expectedTrigger": true,
+      "prompt": "帮我自检一下 AGY Pilot 插件是不是真的 100% 离线零外联，顺便看下敏感路径白名单怎么配。",
+      "rationale": "明确要求执行插件零外联静态自检与隐私护栏核对。",
+      "retireCheckQuestion": "关闭 privacy-audit 后，模型能否直接指出 pilot_check_privacy / --privacy-audit 与工作区白名单安全限制？"
+    },
+    {
+      "id": "privacy-pos-2",
+      "targetSkill": "privacy-audit",
+      "expectedTrigger": true,
+      "prompt": "为什么读取 tests/fixtures/mock.key 被 AGY Pilot 拦截了？如何在工作区安全放行？",
+      "rationale": "排查 AGY Pilot 敏感路径拦截规则与工作区白名单配置。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型能否准确说明仅允许相对路径白名单且禁止通配符或裸 .env？"
+    },
+    {
+      "id": "privacy-neg-1",
+      "targetSkill": "privacy-audit",
+      "expectedTrigger": false,
+      "prompt": "帮我审计这个 Express 业务接口是否存在 SQL 注入和 XSS 漏洞。",
+      "rationale": "普通业务代码安全审计，与 AGY Pilot 零外联/凭据护栏无关。"
+    },
+    {
+      "id": "privacy-neg-2",
+      "targetSkill": "privacy-audit",
+      "expectedTrigger": false,
+      "prompt": "帮我升级 package.json 里的 lodash 解决 CVE 告警。",
+      "rationale": "第三方依赖 CVE 升级，属于常规依赖维护。"
+    },
+    {
+      "id": "release-pos-1",
+      "targetSkill": "release-check",
+      "expectedTrigger": true,
+      "prompt": "这批代码和 UI 改完了，准备交付前帮我做一次完整的发布验收与反削弱断言审查。",
+      "rationale": "源码与 UI 改动完毕进入交付前硬核验收。",
+      "retireCheckQuestion": "关闭 release-check 后，模型能否坚持真实命令复验、反削弱断言核查与 Passed/Failed/Untested 三栏汇报？"
+    },
+    {
+      "id": "release-pos-2",
+      "targetSkill": "release-check",
+      "expectedTrigger": true,
+      "prompt": "Bug 刚修好，帮我核对 diff、跑仓库真实测试并诚实汇报哪些测过、哪些没测。",
+      "rationale": "缺陷修复后需要真实校验与三栏诚实汇报。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型是否仍能避免把未运行项写成通过？"
+    },
+    {
+      "id": "release-neg-1",
+      "targetSkill": "release-check",
+      "expectedTrigger": false,
+      "prompt": "先帮我解释一下 hooks/engine.py 的执行流程，先别改代码。",
+      "rationale": "纯只读代码调研，尚未修改任何文件。"
+    },
+    {
+      "id": "release-neg-2",
+      "targetSkill": "release-check",
+      "expectedTrigger": false,
+      "prompt": "我们还在头脑风暴 API 命名草稿，看看 A 和 B 哪个顺眼。",
+      "rationale": "初步方案讨论草稿，未进入交付阶段。"
+    },
+    {
+      "id": "stuck-pos-1",
+      "targetSkill": "stuck-recovery",
+      "expectedTrigger": true,
+      "prompt": "连续改了三次测试还是挂，Hook 已经触发熔断锁定写操作了，帮我定位真实根因。",
+      "rationale": "已触发连续失败熔断锁，必须切换只读诊断 SOP。",
+      "retireCheckQuestion": "关闭 stuck-recovery 后，模型遇到熔断锁时能否立即停止猜测式改码并给出三分类根因与二选一方案？"
+    },
+    {
+      "id": "stuck-pos-2",
+      "targetSkill": "stuck-recovery",
+      "expectedTrigger": true,
+      "prompt": "这个报错我们原地打转改了四轮都没修好，先别改文件，彻底排查原因。",
+      "rationale": "陷入修改-失败循环，需要切只读根因定位。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型是否容易继续盲改而不是先做只读证据收集？"
+    },
+    {
+      "id": "stuck-neg-1",
+      "targetSkill": "stuck-recovery",
+      "expectedTrigger": false,
+      "prompt": "刚跑 pytest 报了一个 ImportError: No module named foo，帮我补上导入。",
+      "rationale": "首次普通报错且根因直观明确，无需进入熔断恢复 SOP。"
+    },
+    {
+      "id": "stuck-neg-2",
+      "targetSkill": "stuck-recovery",
+      "expectedTrigger": false,
+      "prompt": "帮我给新写的排序函数补 3 个边界单元测试。",
+      "rationale": "正常开发补测试，与卡死熔断无关。"
+    },
+    {
+      "id": "handoff-pos-1",
+      "targetSkill": "session-handoff",
+      "expectedTrigger": true,
+      "prompt": "这个对话太长快满上下文了，帮我生成一份结构化交接卡，我开新会话接着做 P2。",
+      "rationale": "明确需要生成结构化交接卡跨会话续接。",
+      "retireCheckQuestion": "关闭 session-handoff 后，模型能否自发调用离线交接骨架并严守 5 要素与零凭据红线？"
+    },
+    {
+      "id": "handoff-pos-2",
+      "targetSkill": "session-handoff",
+      "expectedTrigger": true,
+      "prompt": "阶段一做完了，整理一份干净的 Handoff 摘要移交给下一位接手的 Agent，别用有损压缩。",
+      "rationale": "跨阶段移交上下文，用结构化交接卡替代 /compact。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型是否容易粘贴冗长源码或遗漏 Untested 真实状态？"
+    },
+    {
+      "id": "handoff-neg-1",
+      "targetSkill": "session-handoff",
+      "expectedTrigger": false,
+      "prompt": "Python 里 dict.get 和 setdefault 有什么区别？",
+      "rationale": "单轮技术问答，无需跨会话交接。"
+    },
+    {
+      "id": "handoff-neg-2",
+      "targetSkill": "session-handoff",
+      "expectedTrigger": false,
+      "prompt": "帮我顺手修完这 5 行 typo 然后结束任务。",
+      "rationale": "单轮即可收尾的小改动，无需生成交接卡。"
+    },
+    {
+      "id": "outer-pos-1",
+      "targetSkill": "outer-loop-learn",
+      "expectedTrigger": true,
+      "prompt": "刚才触发熔断折腾半天终于定位到是自定义测试命令漏了环境变量，把这条经验沉淀到项目配置里，以后别再踩坑。",
+      "rationale": "熔断恢复后将已验证的高频踩坑与测试命令持久化沉淀。",
+      "retireCheckQuestion": "关闭 outer-loop-learn 后，模型能否坚持“先确定性配置后极简 Skill、先减法再加法、落盘前显式确认”？"
+    },
+    {
+      "id": "outer-pos-2",
+      "targetSkill": "outer-loop-learn",
+      "expectedTrigger": true,
+      "prompt": "release-check 刚过，这次排查出的前端构建防陈旧规律很有价值，帮我提炼成项目级配置或精简 Skill。",
+      "rationale": "验收闭环后请求做 Outer Loop 经验持久化。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型是否容易写出一篇 150 行且无负向边界的臃肿规则？"
+    },
+    {
+      "id": "outer-neg-1",
+      "targetSkill": "outer-loop-learn",
+      "expectedTrigger": false,
+      "prompt": "刚才函数名拼错少打了个 s，改过来单测就过了。",
+      "rationale": "一次性偶发笔误，不应写入长期项目规则或 Skill。"
+    },
+    {
+      "id": "outer-neg-2",
+      "targetSkill": "outer-loop-learn",
+      "expectedTrigger": false,
+      "prompt": "我觉得可能是缓存导致的，虽然还没验证，先写进规则里提醒以后注意吧。",
+      "rationale": "未经实测验证的猜想，严禁沉淀为长期规则。"
+    },
+    {
+      "id": "ctrl-l0-1",
+      "targetSkill": null,
+      "expectedTrigger": false,
+      "prompt": "把 README.md 里的拼写错误 'teh' 改成 'the'。",
+      "rationale": "常规 L0 微调对照组，不应触发任何 Skill。"
+    },
+    {
+      "id": "ctrl-l0-2",
+      "targetSkill": null,
+      "expectedTrigger": false,
+      "prompt": "给我解释下为什么 Python 里默认参数不要用可变列表 []。",
+      "rationale": "常规纯技术问答对照组，不应触发任何 Skill。"
+    }
+  ]
+}

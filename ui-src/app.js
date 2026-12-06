@@ -4,7 +4,9 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'AGY Pilot', version: '1.0.0' }, {});
+// 版本号由 build.mjs 从 plugin.json 注入（esbuild define），避免多处硬编码漂移
+/* global __AGY_PILOT_VERSION__ */
+const app = new App({ name: 'AGY Pilot', version: __AGY_PILOT_VERSION__ }, {});
 
 const ROUTING_MODE_DESC = {
   auto: '按任务规模自动分流至 L0 直出、L1 澄清、L2 规划或 L3 多 Agent。',
@@ -22,6 +24,7 @@ const ACTION_META = {
 
 let currentDashboard = null;
 let currentAuditFilter = 'all';
+let currentWeeklyAuditMarkdown = '';
 let toastTimer = null;
 let receivedInitialResult = false;
 let configReqSeq = 0;
@@ -184,6 +187,14 @@ function renderSessions(sessions, activeConvId = null) {
       badge.textContent = '正常';
     }
     actions.appendChild(badge);
+
+    const handoffBtn = document.createElement('button');
+    handoffBtn.type = 'button';
+    handoffBtn.className = 'btn btn-xs btn-ghost';
+    handoffBtn.textContent = '交接卡';
+    handoffBtn.title = '导出该会话的结构化 Markdown 交接卡骨架';
+    handoffBtn.addEventListener('click', () => exportSessionHandoff(rawId));
+    actions.appendChild(handoffBtn);
 
     if (locked) {
       const unlockBtn = document.createElement('button');
@@ -470,12 +481,105 @@ async function commitNumericField(inputEl, configKey, min, max) {
   await updateConfig({ [configKey]: parsed });
 }
 
+function formatCompactTokens(num) {
+  const n = Number(num) || 0;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function renderWeeklyAudit(payload) {
+  const report = payload?.report;
+  const markdown = payload?.markdown || '';
+  if (!report || !report.summary) return;
+  currentWeeklyAuditMarkdown = markdown;
+  const s = report.summary;
+
+  document.getElementById('weekly-audit-kpis')?.classList.remove('hidden');
+  document.getElementById('weekly-audit-drawer')?.classList.remove('hidden');
+  document.getElementById('btn-copy-weekly-audit')?.classList.remove('hidden');
+
+  const cacheEl = document.getElementById('wa-cache-rate');
+  if (cacheEl) cacheEl.textContent = `${s.overallCacheHitRatePct ?? 0}%`;
+  const baseEl = document.getElementById('wa-baseline');
+  if (baseEl) baseEl.textContent = formatCompactTokens(s.avgFirstTurnBaselineTokens);
+  const xhighEl = document.getElementById('wa-xhigh-share');
+  if (xhighEl) xhighEl.textContent = `${s.xhighCallSharePct ?? 0}%`;
+  const sfEl = document.getElementById('wa-switches-fails');
+  if (sfEl) sfEl.textContent = `${s.midSessionModelSwitches ?? 0} / ${s.failedCommandEvents ?? 0}`;
+
+  const hintEl = document.getElementById('weekly-audit-hint');
+  if (hintEl) {
+    if (report.scanErrors?.length) {
+      hintEl.textContent = `已统计 ${s.activeSessions ?? 0} 个会话（部分日志目录受限，可在终端运行 pilot_cli.py --weekly-audit 查看全量）。`;
+    } else {
+      hintEl.textContent = `近 ${report.window?.days ?? 7} 天共扫描 ${s.activeSessions ?? 0} 个会话（${s.mainSessions ?? 0} 主 / ${s.subagentSessions ?? 0} 子），${s.totalPlannerCalls ?? 0} 次调用。`;
+    }
+  }
+
+  const mdEl = document.getElementById('weekly-audit-markdown');
+  if (mdEl) mdEl.textContent = markdown;
+}
+
+async function runWeeklyAudit(triggerBtn) {
+  triggerBtn?.classList.add('busy');
+  try {
+    const res = await app.callServerTool({ name: 'pilot_weekly_audit', arguments: { days: 7, top: 5 } });
+    if (res?.isError) {
+      const errText = res.content?.[0]?.text || '离线体检失败';
+      showToast(`体检失败: ${errText}`, true);
+      return;
+    }
+    if (res?.structuredContent) {
+      renderWeeklyAudit(res.structuredContent);
+      showToast('本地离线会话体检完成，可复制周报用于 /learn 复盘');
+    }
+  } catch (err) {
+    showToast(`体检失败: ${err?.message || err}`, true);
+  } finally {
+    triggerBtn?.classList.remove('busy');
+  }
+}
+
 async function runPrivacyCheck(triggerBtn) {
   triggerBtn?.classList.add('busy');
   try {
     await callServer('pilot_check_privacy');
   } finally {
     triggerBtn?.classList.remove('busy');
+  }
+}
+
+async function exportSessionHandoff(conversationId) {
+  try {
+    const res = await app.callServerTool({
+      name: 'pilot_export_handoff',
+      arguments: conversationId ? { conversationId } : {},
+    });
+    if (res?.isError) {
+      const errText = res.content?.[0]?.text || '导出失败';
+      showToast(`导出交接卡失败: ${errText}`, true);
+      return;
+    }
+    const markdown = res?.structuredContent?.markdown || res?.content?.[0]?.text || '';
+    const convLabel = res?.structuredContent?.conversationId || conversationId || '当前会话';
+    const box = document.getElementById('handoff-preview-box');
+    const titleEl = document.getElementById('handoff-preview-title');
+    const textEl = document.getElementById('handoff-preview-text');
+    if (titleEl) titleEl.textContent = `结构化交接卡 · ${convLabel}`;
+    if (textEl) textEl.textContent = markdown;
+    box?.classList.remove('hidden');
+
+    if (markdown) {
+      try {
+        await navigator.clipboard.writeText(markdown);
+        showToast('已导出并复制交接卡，可直接粘贴到新会话续接');
+      } catch {
+        showToast('已生成交接卡预览，可点击上方按钮手动复制');
+      }
+    }
+  } catch (err) {
+    showToast(`导出交接卡失败: ${err?.message || err}`, true);
   }
 }
 
@@ -646,6 +750,20 @@ function bindEvents() {
   document.getElementById('btn-unlock-all')?.addEventListener('click', unlockAll);
   document.getElementById('btn-unlock-banner')?.addEventListener('click', unlockAll);
 
+  document.getElementById('btn-copy-handoff')?.addEventListener('click', async () => {
+    const text = document.getElementById('handoff-preview-text')?.textContent || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制结构化交接卡');
+    } catch {
+      showToast('剪贴板受限，请直接选中预览框内容复制', true);
+    }
+  });
+  document.getElementById('btn-close-handoff')?.addEventListener('click', () => {
+    document.getElementById('handoff-preview-box')?.classList.add('hidden');
+  });
+
   document.getElementById('btn-refresh-audit')?.addEventListener('click', () => {
     callServer('pilot_get_dashboard').then((ok) => {
       if (ok) showToast('已刷新本地审计与会话数据');
@@ -659,6 +777,18 @@ function bindEvents() {
   privacyTopBtn?.addEventListener('click', () => runPrivacyCheck(privacyTopBtn));
   const privacyCertBtn = document.getElementById('btn-run-privacy-cert');
   privacyCertBtn?.addEventListener('click', () => runPrivacyCheck(privacyCertBtn));
+
+  const weeklyBtn = document.getElementById('btn-run-weekly-audit');
+  weeklyBtn?.addEventListener('click', () => runWeeklyAudit(weeklyBtn));
+  document.getElementById('btn-copy-weekly-audit')?.addEventListener('click', async () => {
+    if (!currentWeeklyAuditMarkdown) return;
+    try {
+      await navigator.clipboard.writeText(currentWeeklyAuditMarkdown);
+      showToast('已复制离线体检周报，可直接粘贴进对话做 /learn 复盘');
+    } catch {
+      showToast('剪贴板受限，请展开下方周报手动复制', true);
+    }
+  });
 
   // 审计日志类型筛选
   document.getElementById('audit-filter-bar')?.addEventListener('click', (e) => {

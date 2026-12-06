@@ -38,6 +38,13 @@ DEFAULT_SESSION: dict[str, Any] = {
     "sessionPredictionsOverride": None,
     "sessionQuotaSaverOverride": None,
     "lastInjectedPolicyKey": "",
+    "lastInjectedLockKey": "",
+    "lastModelName": "",
+    # 会话级累计状态（不随新一轮用户消息重置，供交接卡与跨轮复盘使用）
+    "sessionEditedFiles": [],
+    "sessionLastTestCmd": "",
+    "sessionLastTestPassed": None,
+    "sessionDirtySinceLastTest": False,
 }
 
 
@@ -337,3 +344,170 @@ def compute_stats(data_dir: str | Path | None = None) -> dict[str, int]:
         if sess.get("circuitBreakerTripped") or sess.get("planLockActive"):
             stats["lockedSessions"] += 1
     return stats
+
+
+_HANDOFF_SENSITIVE_HINTS: tuple[str, ...] = (
+    ".env",
+    ".pem",
+    ".key",
+    ".p12",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "secret",
+)
+
+
+def _is_safe_handoff_path(path_text: str) -> bool:
+    """过滤疑似凭据文件名，确保交接卡仅列出普通源码路径。"""
+    name = Path(path_text).name.lower()
+    if name in (".env.example", ".env.sample", ".env.template"):
+        return True
+    return not any(tok in name for tok in _HANDOFF_SENSITIVE_HINTS)
+
+
+def build_session_handoff_markdown(
+    conv_id: str | None = None,
+    data_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """基于本地会话状态与脱敏审计记录生成零敏感信息的 Markdown 交接卡骨架。"""
+    resolved_dir = resolve_data_dir(data_dir)
+    target_id = sanitize_conv_id(conv_id) if conv_id else ""
+    session: dict[str, Any] | None = None
+
+    if target_id:
+        path = _session_path(resolved_dir, target_id)
+        if path.is_file():
+            session = load_session(target_id, data_dir=resolved_dir)
+    else:
+        recent = list_recent_sessions(data_dir=resolved_dir, limit=1)
+        if recent:
+            session = load_session(str(recent[0].get("conversationId") or "default"), data_dir=resolved_dir)
+            target_id = session["conversationId"]
+
+    if session is None:
+        fallback_id = target_id or "none"
+        markdown = (
+            f"# Session Handoff（{fallback_id}）\n\n"
+            "## 1. 目标与已定决策\n"
+            "- （待补充：本阶段目标、关键决策与边界约束）\n\n"
+            "## 2. 本地会话状态与触达文件\n"
+            "- 当前未找到对应的本地会话记录。\n\n"
+            "## 3. 真实校验结论\n"
+            "- **Passed**：无\n"
+            "- **Failed**：无\n"
+            "- **Untested**：尚未记录测试命令\n\n"
+            "## 4. 风险与未决事项\n"
+            "- 无\n\n"
+            "## 5. 新会话首步指令\n"
+            "- （待补充：下一步可执行动作）\n"
+        )
+        return {
+            "conversationId": fallback_id,
+            "found": False,
+            "editedCount": 0,
+            "lastTestPassed": None,
+            "locked": False,
+            "markdown": markdown,
+        }
+
+    edited_raw = session.get("sessionEditedFiles") or session.get("editedSourceFiles") or []
+    edited_files = [str(p) for p in edited_raw if isinstance(p, str) and _is_safe_handoff_path(p)]
+    shown_files = edited_files[:30]
+    locked = bool(
+        session.get("circuitBreakerTripped")
+        or (session.get("planLockActive") and not session.get("planApproved"))
+    )
+    lock_desc = "正常"
+    if session.get("circuitBreakerTripped"):
+        lock_desc = "熔断锁定（仅允许只读排查）"
+    elif session.get("planLockActive") and not session.get("planApproved"):
+        lock_desc = "Plan 待审批锁"
+
+    # 优先读取会话级累计测试状态，兼容旧版本仅有单轮字段的会话文件
+    has_session_test = bool(str(session.get("sessionLastTestCmd") or "").strip()) or isinstance(
+        session.get("sessionLastTestPassed"), bool
+    )
+    if has_session_test:
+        last_test_passed = session.get("sessionLastTestPassed")
+        last_test_cmd = str(session.get("sessionLastTestCmd") or "").strip()
+        dirty = bool(session.get("sessionDirtySinceLastTest"))
+    else:
+        last_test_passed = session.get("lastTestPassed")
+        last_test_cmd = str(session.get("lastTestCmd") or "").strip()
+        dirty = bool(session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest"))
+
+    if last_test_passed is True:
+        passed_line = f"`{last_test_cmd}`（通过）" if last_test_cmd else "最近测试通过"
+        failed_line = "无"
+        untested_line = "存在测试通过后的新增源码修改，交付前需重跑校验" if dirty else "无"
+    elif last_test_passed is False:
+        passed_line = "无"
+        failed_line = f"`{last_test_cmd}`（最近一次失败）" if last_test_cmd else "最近一次校验失败"
+        untested_line = "无"
+    else:
+        passed_line = "无"
+        failed_line = "无"
+        untested_line = "本会话尚未记录到真实测试命令执行"
+
+    all_audits = read_audit(data_dir=resolved_dir, limit=MAX_AUDIT_LINES)
+    sess_audits = [
+        rec for rec in all_audits if rec.get("conversationId") == session["conversationId"]
+    ][:5]
+
+    lines: list[str] = [
+        f"# Session Handoff（{session['conversationId']}）",
+        "",
+        "## 1. 目标与已定决策",
+        "- （待补充：当前目标、已确认架构决策与不可破坏约束）",
+        "",
+        "## 2. 本地会话状态与触达文件",
+        f"- 状态：{lock_desc} · 自动重试 {int(session.get('retryCount') or 0)} 次 · 连续失败 {int(session.get('consecutiveCmdFailures') or 0)} 次",
+        f"- 触达源码文件（{len(edited_files)} 个）：",
+    ]
+    if shown_files:
+        for fpath in shown_files:
+            lines.append(f"  - `{fpath}`")
+        if len(edited_files) > len(shown_files):
+            lines.append(f"  - … 其余 {len(edited_files) - len(shown_files)} 个文件已省略")
+    else:
+        lines.append("  - 暂无记录")
+
+    lines.extend(
+        [
+            "",
+            "## 3. 真实校验结论",
+            f"- **Passed**：{passed_line}",
+            f"- **Failed**：{failed_line}",
+            f"- **Untested**：{untested_line}",
+            "",
+            "## 4. 拦截 / 熔断脱敏摘要",
+        ]
+    )
+    if sess_audits:
+        for rec in sess_audits:
+            ts = str(rec.get("ts") or "")
+            action = str(rec.get("action") or "")
+            event = str(rec.get("event") or "")
+            reason = str(rec.get("reason") or "")
+            lines.append(f"- [{ts}] `{event}/{action}`: {reason}")
+    else:
+        lines.append("- 本会话暂无拦截或熔断事件")
+
+    lines.extend(
+        [
+            "",
+            "## 5. 新会话首步指令",
+            "- （待补充：新会话直接执行的第一步动作与验证命令）",
+            "",
+        ]
+    )
+
+    return {
+        "conversationId": session["conversationId"],
+        "found": True,
+        "editedCount": len(edited_files),
+        "lastTestPassed": last_test_passed,
+        "locked": locked,
+        "markdown": "\n".join(lines),
+    }

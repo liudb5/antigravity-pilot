@@ -16,23 +16,24 @@ trap cleanup EXIT
 
 mkdir -p "${DIST_DIR}"
 
-# 打包前强制校验前端单文件产物是否最新
+# 打包前强制校验前端单文件产物是否最新（比对源码哈希戳，不依赖文件修改时间）
 python3 - "${REPO_ROOT}" <<'PY'
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from hooks.privacy_scanner import check_panel_freshness
+
 panel = root / "mcp" / "panel" / "panel.html"
 if not panel.is_file():
     sys.stderr.write("错误: 缺少 mcp/panel/panel.html，请先运行 cd ui-src && npm run build\n")
     sys.exit(1)
 
-panel_mtime = panel.stat().st_mtime
-for rel in ("ui-src/app.js", "ui-src/index.html", "ui-src/styles.css"):
-    src = root / rel
-    if src.is_file() and src.stat().st_mtime > panel_mtime:
-        sys.stderr.write(f"错误: {rel} 比 mcp/panel/panel.html 更新，请先运行 cd ui-src && npm run build\n")
-        sys.exit(1)
+status = check_panel_freshness(root)
+if status["checked"] and not status["fresh"]:
+    sys.stderr.write("错误: mcp/panel/panel.html 与 ui-src 源码或 plugin.json 版本不一致，请先运行 cd ui-src && npm run build\n")
+    sys.exit(1)
 PY
 
 cp "${REPO_ROOT}/plugin.json" "${REPO_ROOT}/hooks.json" "${REPO_ROOT}/mcp_config.json" "${REPO_ROOT}/README.md" "${STAGE_DIR}/"

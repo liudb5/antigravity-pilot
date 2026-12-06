@@ -334,6 +334,228 @@ class TestMcpStdioServer(unittest.TestCase):
             self.assertEqual(sc["sessions"][0]["conversationId"], "conv-active")
             self.assertIn("pill-current", (PLUGIN_ROOT / "mcp" / "panel" / "panel.html").read_text(encoding="utf-8"))
 
+    def test_mcp_export_handoff_app_only_and_cli(self) -> None:
+        """验证 pilot_export_handoff 仅对面板可见（不占模型上下文），且 MCP 与 CLI 均可导出交接卡。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess = load_session("conv-h1", data_dir=tmpdir)
+            sess["editedSourceFiles"] = ["/repo/hooks/state.py"]
+            sess["lastTestCmd"] = "pytest -q"
+            sess["lastTestPassed"] = False
+            sess["circuitBreakerTripped"] = True
+            save_session(sess, data_dir=tmpdir)
+
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "pilot_export_handoff",
+                        "arguments": {"conversationId": "conv-h1"},
+                    },
+                },
+            ]
+            proc = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "mcp" / "server.py"), "--data-dir", tmpdir],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            by_id = {json.loads(ln)["id"]: json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()}
+
+            handoff_tool = next(
+                t for t in by_id[1]["result"]["tools"] if t["name"] == "pilot_export_handoff"
+            )
+            self.assertEqual(handoff_tool["_meta"]["ui"]["visibility"], ["app"])
+
+            sc = by_id[2]["result"]["structuredContent"]
+            self.assertTrue(sc["found"])
+            self.assertTrue(sc["locked"])
+            self.assertIn("/repo/hooks/state.py", sc["markdown"])
+            self.assertIn("熔断锁定", sc["markdown"])
+
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(PLUGIN_ROOT / "scripts" / "pilot_cli.py"),
+                    "--data-dir",
+                    tmpdir,
+                    "--export-handoff",
+                    "conv-h1",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            self.assertIn("# Session Handoff（conv-h1）", cli_proc.stdout)
+            self.assertIn("pytest -q", cli_proc.stdout)
+            self.assertIn(
+                "handoff-preview-box",
+                (PLUGIN_ROOT / "mcp" / "panel" / "panel.html").read_text(encoding="utf-8"),
+            )
+
+    def test_export_team_config_excludes_global_guard_modes(self) -> None:
+        """--export-team-config 不得导出被 WORKSPACE_SAFE_OVERRIDE_KEYS 静默忽略的全局安全护栏开关。"""
+        cli_proc = subprocess.run(
+            [sys.executable, str(PLUGIN_ROOT / "scripts" / "pilot_cli.py"), "--export-team-config"],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        tpl = json.loads(cli_proc.stdout)
+        self.assertNotIn("privacyGuardMode", tpl)
+        self.assertNotIn("outboundNetworkGuard", tpl)
+        self.assertNotIn("dangerousCommandGuard", tpl)
+        self.assertIn("deliveryTestCmd", tpl)
+        self.assertIn("sensitivePathAllowlist", tpl)
+
+    def test_weekly_audit_module_mcp_and_cli(self) -> None:
+        """验证离线会话日志体检模块、MCP app-only 工具、CLI 参数与面板卡片端到端可用。"""
+        from hooks.state import append_audit  # noqa: PLC0415
+        from hooks.transcript_audit import collect_transcript_audit, render_audit_markdown  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            brain_root = root / "brain"
+            data_dir = root / "pilot_data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. 造一条含模型切换、xhigh、命令报错、截断输出与疑似密钥的主会话日志
+            main_log = brain_root / "conv-main-001" / ".system_generated" / "logs" / "transcript.jsonl"
+            main_log.parent.mkdir(parents=True, exist_ok=True)
+            main_records = [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\n帮我排查问题 api_key=sk-1234567890abcdef123456\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 20000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 500,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest tests/"}}],
+                },
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "content": "Command exited with code 1\n<truncated 1200 bytes>",
+                    "truncated_fields": ["content"],
+                },
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-hydrogen-high",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 20000,
+                    "output_tokens": 300,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/repo/app.py"}}],
+                },
+            ]
+            main_log.write_text("\n".join(json.dumps(r) for r in main_records) + "\n", encoding="utf-8")
+
+            # 2. 造一条后台子 Agent 会话日志（无 USER_INPUT）
+            sub_log = brain_root / "conv-sub-002" / ".system_generated" / "logs" / "transcript.jsonl"
+            sub_log.parent.mkdir(parents=True, exist_ok=True)
+            sub_records = [
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-hydrogen-tiered-high",
+                    "input_tokens": 4000,
+                    "cache_read_tokens": 6000,
+                    "output_tokens": 200,
+                    "tool_calls": [{"name": "webview_browser", "args": {}}],
+                }
+            ]
+            sub_log.write_text("\n".join(json.dumps(r) for r in sub_records) + "\n", encoding="utf-8")
+
+            # 3. 写入一条本地脱敏审计记录
+            append_audit("PreToolUse", "ask", "[AGY Pilot 边界守卫] 越界写入", "conv-main-001", "write_file", data_dir)
+
+            report = collect_transcript_audit(
+                days=7,
+                top_n=5,
+                brain_sources=[("App", brain_root)],
+                data_dir=data_dir,
+                exclude_conv_id="",
+            )
+            summary = report["summary"]
+            self.assertEqual(summary["activeSessions"], 2)
+            self.assertEqual(summary["mainSessions"], 1)
+            self.assertEqual(summary["subagentSessions"], 1)
+            self.assertEqual(summary["avgFirstTurnBaselineTokens"], 20000)
+            self.assertEqual(summary["midSessionModelSwitches"], 1)
+            self.assertEqual(summary["failedCommandEvents"], 1)
+            self.assertEqual(summary["truncatedToolOutputs"], 1)
+            self.assertAlmostEqual(summary["xhighCallSharePct"], 33.3, places=1)
+            self.assertEqual(report["pilotAudit"]["totalEvents"], 1)
+            self.assertIn("PreToolUse:ask (write_file)", report["pilotAudit"]["byEventAction"])
+
+            md = render_audit_markdown(report)
+            self.assertNotIn("sk-1234567890abcdef123456", md)
+            self.assertIn("[REDACTED]", md)
+            self.assertIn("conv-main-001", md)
+
+            # 4. 验证 MCP 工具定义（仅面板可见）与非法参数校验
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "pilot_weekly_audit", "arguments": {"days": 7, "top": 3}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "pilot_weekly_audit", "arguments": {"days": "bad"}},
+                },
+            ]
+            proc = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "mcp" / "server.py"), "--data-dir", str(data_dir)],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            by_id = {json.loads(ln)["id"]: json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()}
+            wa_tool = next(t for t in by_id[1]["result"]["tools"] if t["name"] == "pilot_weekly_audit")
+            self.assertEqual(wa_tool["_meta"]["ui"]["visibility"], ["app"])
+            self.assertIn("report", by_id[2]["result"]["structuredContent"])
+            self.assertIn("markdown", by_id[2]["result"]["structuredContent"])
+            self.assertTrue(by_id[3]["result"].get("isError"))
+
+            # 5. 验证 CLI --weekly-audit --json 与面板 HTML 控件存在
+            cli_wa = subprocess.run(
+                [
+                    sys.executable,
+                    str(PLUGIN_ROOT / "scripts" / "pilot_cli.py"),
+                    "--data-dir",
+                    str(data_dir),
+                    "--weekly-audit",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            cli_payload = json.loads(cli_wa.stdout)
+            self.assertIn("summary", cli_payload)
+            panel_html = (PLUGIN_ROOT / "mcp" / "panel" / "panel.html").read_text(encoding="utf-8")
+            self.assertIn("weekly-audit-card", panel_html)
+            self.assertIn("btn-run-weekly-audit", panel_html)
+
 
 if __name__ == "__main__":
     unittest.main()

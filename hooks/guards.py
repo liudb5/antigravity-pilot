@@ -21,6 +21,7 @@ FILE_WRITE_TOOLS: frozenset[str] = frozenset(
         "multi_replace_file_content",
     }
 )
+SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
 
 # 宽泛关键词黑名单不误杀的常规源码/文档扩展名
 CODE_AND_DOC_EXTENSIONS: frozenset[str] = frozenset(
@@ -96,11 +97,11 @@ NON_SOURCE_BASENAMES: frozenset[str] = frozenset(
     }
 )
 
-# 常见测试、类型检查与质量验证命令特征（锚定到子命令起始位置）
+# 常见测试、类型检查与质量验证命令特征（锚定到子命令起始位置；纯构建命令会写产物且不证明行为正确，不计入测试通过）
 TEST_COMMAND_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^pytest(?:\s|$)", re.IGNORECASE),
     re.compile(r"^python3?\s+-m\s+(?:unittest|pytest)\b", re.IGNORECASE),
-    re.compile(r"^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|check|build)\b", re.IGNORECASE),
+    re.compile(r"^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|check)\b", re.IGNORECASE),
     re.compile(r"^(?:npx\s+)?(?:vitest|jest|mocha|ava)\b", re.IGNORECASE),
     re.compile(r"^go\s+test\b", re.IGNORECASE),
     re.compile(r"^cargo\s+(?:test|check|clippy)\b", re.IGNORECASE),
@@ -111,7 +112,7 @@ TEST_COMMAND_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 READONLY_COMMAND_RE = re.compile(
-    r"^(?:ls|pwd|cat|head|tail|rg|grep|find|wc|stat|which|echo|env|uname|ps|id|whoami|date|pwd|dirname|basename"
+    r"^(?:ls|pwd|cat|head|tail|rg|grep|find|wc|stat|which|echo|uname|ps|id|whoami|date|pwd|dirname|basename"
     r"|git\s+(?:status|diff|log|show|branch|rev-parse|describe)"
     r"|python3?\s+--version|node\s+(?:-v|--version)|agy\s+(?:--version|version))(?:\s|$)",
     re.IGNORECASE,
@@ -467,6 +468,36 @@ def check_command_sensitive_read(cmd: str, config: dict[str, Any]) -> str | None
     return None
 
 
+# 整体输出环境变量（可能包含 API Key / Token）的子命令
+_ENV_DUMP_SEGMENT_RE = re.compile(
+    r"^(?:env|printenv|set|export|export\s+-p|declare\s+-[px]+|typeset\s+-x)\s*$"
+    r"|^printenv\s+\S"
+    r"|/proc/(?:self|\d+|\$\$)/environ\b",
+    re.IGNORECASE,
+)
+_ENV_DUMP_INLINE_RE = re.compile(
+    r"(?:print|pprint|console\.log|json\.dumps|JSON\.stringify)\s*\(\s*(?:dict\s*\(\s*)?"
+    r"(?:os\.environ|process\.env)\s*\)"
+    r"|\bGet-ChildItem\s+env:",
+    re.IGNORECASE,
+)
+
+
+def check_env_dump(cmd: str) -> str | None:
+    """检查终端命令是否整体输出进程环境变量（env / printenv / os.environ 等），防止密钥进入模型上下文。"""
+    if not cmd:
+        return None
+    if _ENV_DUMP_INLINE_RE.search(cmd):
+        return "终端命令会整体输出环境变量，可能泄露密钥"
+    for seg in _split_shell_segments(cmd):
+        clean = " ".join(seg.split())
+        # 剥离前置变量赋值（如 FOO=1 env），保留 env 自身以便识别裸 env
+        clean = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", clean)
+        if _ENV_DUMP_SEGMENT_RE.search(clean):
+            return "终端命令会整体输出环境变量，可能泄露密钥"
+    return None
+
+
 def _has_only_localhost_urls(cmd: str) -> bool:
     """判断命令中的所有 HTTP URL 是否均为本机回环地址（支持 IPv6 [::1]）。"""
     urls = REMOTE_URL_RE.findall(cmd)
@@ -684,6 +715,23 @@ def _has_unquoted_redirect(cmd: str) -> bool:
     return False
 
 
+# 只读命令中仍可能产生写入/删除副作用的参数
+_FIND_WRITE_ARGS_RE = re.compile(r"(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b")
+_GIT_BRANCH_WRITE_ARGS_RE = re.compile(r"(?:^|\s)(?:-[dDmMcC]\b|--delete\b|--move\b|--copy\b|--force\b)")
+
+
+def _is_readonly_segment(clean: str) -> bool:
+    """判定单个子命令是否为无副作用的只读排查命令（排除 find -delete/-exec、git branch -D 等写入型参数）。"""
+    if not READONLY_COMMAND_RE.match(clean):
+        return False
+    lower = clean.lower()
+    if re.match(r"^find\b", lower) and _FIND_WRITE_ARGS_RE.search(clean):
+        return False
+    if re.match(r"^git\s+branch\b", lower) and _GIT_BRANCH_WRITE_ARGS_RE.search(clean):
+        return False
+    return True
+
+
 def has_masked_exit_code(cmd: str) -> bool:
     """检测命令末尾或子句是否通过 `|| true` / `|| :` / `; true` 掩盖失败退出码。"""
     if not cmd:
@@ -692,15 +740,17 @@ def has_masked_exit_code(cmd: str) -> bool:
 
 
 def is_readonly_shell_command(cmd: str) -> bool:
-    """判断终端命令是否全部由只读排查命令组成（不含写入重定向）。"""
+    """判断终端命令是否全部由只读排查命令组成（不含写入重定向或写入型参数）。"""
     if not cmd or _has_unquoted_redirect(cmd):
+        return False
+    if "`" in cmd or "$(" in cmd:
         return False
     segments = _split_shell_segments(cmd)
     if not segments:
         return False
     for seg in segments:
         clean = _strip_env_prefix(seg)
-        if not clean or not READONLY_COMMAND_RE.match(clean):
+        if not clean or not _is_readonly_segment(clean):
             return False
     return True
 
@@ -723,9 +773,44 @@ def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
             return True
     if norm_custom and len(segments) > 1:
         norm_cmd = " ".join(cmd.split())
-        if norm_cmd == norm_custom or norm_cmd.startswith(norm_custom + " "):
+        if norm_custom and (norm_cmd == norm_custom or norm_cmd.startswith(norm_custom + " ")):
             return True
     return False
+
+
+# 锁内放行时允许剥离的无害重定向（2>&1、>/dev/null）
+_HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d+|\d*>\s*/dev/null")
+
+
+def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
+    """判定只读覆写/熔断锁/Plan 锁生效时可放行的终端命令：每个子命令均须为只读排查或测试验证命令。"""
+    if not cmd or not cmd.strip():
+        return False
+    # 命令替换可在只读命令内嵌套任意写操作，直接拒绝
+    if "`" in cmd or "$(" in cmd or "<(" in cmd or ">(" in cmd:
+        return False
+    stripped = _HARMLESS_REDIRECT_RE.sub(" ", cmd)
+    if _has_unquoted_redirect(stripped):
+        return False
+    segments = _split_shell_segments(stripped)
+    if not segments:
+        return False
+
+    custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
+    norm_custom = " ".join(custom_cmd.split()) if custom_cmd else ""
+
+    for seg in segments:
+        clean = _strip_env_prefix(seg)
+        if not clean:
+            return False
+        if _is_readonly_segment(clean):
+            continue
+        if any(pat.match(clean) for pat in TEST_COMMAND_PATTERNS):
+            continue
+        if norm_custom and (clean == norm_custom or clean.startswith(norm_custom + " ")):
+            continue
+        return False
+    return True
 
 
 _PREDICTIONS_OFF_RE = re.compile(
@@ -816,6 +901,7 @@ _DIRECTIVE_NEG_PREFIX_RE = re.compile(
 _SKIP_TESTS_RE = re.compile(r"(?:这次)?跳过测试|不用跑测试|\bskip\s+tests?\b")
 _READONLY_RE = re.compile(r"只看别改|只分析不修改|不要改代码|\bread[\s-]?only\b")
 _SKIP_APPROVAL_RE = re.compile(r"跳过审批|直接改|\bskip\s+approval\b")
+_UNLOCK_BREAKER_RE = re.compile(r"解除熔断|解锁熔断|解除锁定|\bunlock\s+(?:the\s+)?(?:circuit\s+)?breaker\b")
 _APPROVAL_STANDALONE_RE = re.compile(
     r"^(?:批准|同意|确认|通过了?|可以执行|好的?执行|ok|lgtm|approved?|proceed)$"
 )
@@ -883,6 +969,7 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
         "skipTests": _match_safe_clause(lower, _SKIP_TESTS_RE),
         "readOnlyOnly": _match_safe_clause(lower, _READONLY_RE),
         "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE),
+        "unlockBreaker": _match_safe_clause(lower, _UNLOCK_BREAKER_RE),
         "isApproval": _match_plan_approval(lower),
         "isReadOnlyPrompt": False,
     }

@@ -17,6 +17,7 @@ from hooks.engine import process_hook_event
 from hooks.guards import parse_turn_directives
 from hooks.state import (
     append_audit,
+    build_session_handoff_markdown,
     clear_session_predictions_override,
     clear_session_quota_saver_override,
     load_session,
@@ -1338,6 +1339,488 @@ class TestHooksEngine(unittest.TestCase):
                 data_dir=self.data_dir,
             )
             self.assertEqual(res.get("decision"), "ask", f"自保护守卫未触发确认: {target}")
+
+    def test_build_session_handoff_markdown_filters_sensitive_and_tracks_state(self) -> None:
+        """离线交接卡应汇总触达文件、真实校验状态与脱敏审计，并兜底过滤敏感文件名。"""
+        empty_res = build_session_handoff_markdown(conv_id="missing-conv", data_dir=self.data_dir)
+        self.assertFalse(empty_res["found"])
+        self.assertIn("Session Handoff", empty_res["markdown"])
+
+        sess = load_session("conv-handoff", data_dir=self.data_dir)
+        sess["editedSourceFiles"] = [
+            "/repo/src/app.py",
+            "/repo/.env",
+            "/repo/.env.example",
+            "/home/u/.ssh/id_rsa",
+        ]
+        sess["lastTestCmd"] = "python3 -m unittest"
+        sess["lastTestPassed"] = True
+        sess["dirtySinceLastTest"] = True
+        sess["retryCount"] = 2
+        save_session(sess, data_dir=self.data_dir)
+        append_audit(
+            "PreToolUse",
+            "deny",
+            "敏感文件读取拦截",
+            conversation_id="conv-handoff",
+            tool="read_file",
+            data_dir=self.data_dir,
+        )
+
+        res = build_session_handoff_markdown(conv_id="conv-handoff", data_dir=self.data_dir)
+        self.assertTrue(res["found"])
+        self.assertEqual(res["editedCount"], 2)
+        md = res["markdown"]
+        self.assertIn("/repo/src/app.py", md)
+        self.assertIn("/repo/.env.example", md)
+        self.assertNotIn("`/repo/.env`", md)
+        self.assertNotIn("id_rsa", md)
+        self.assertIn("python3 -m unittest", md)
+        self.assertIn("存在测试通过后的新增源码修改", md)
+        self.assertIn("敏感文件读取拦截", md)
+
+    def _pre_tool(self, conv: str, cmd: str) -> dict:
+        return process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            },
+            data_dir=self.data_dir,
+        )
+
+    def test_locks_block_shell_writes_but_allow_readonly_and_tests(self) -> None:
+        """只读覆写/熔断锁下终端写入命令必须拦截；只读排查与测试命令放行；Plan 锁下写入命令交宿主确认。"""
+        write_cmds = (
+            "sed -i 's/a/b/' a.py",
+            "echo x > a.py",
+            "python3 -c \"open('a.py','w').write('x')\"",
+            "pytest && sed -i 's/a/b/' a.py",
+            "cat $(touch evil.py)",
+            "find . -name '*.pyc' -delete",
+            "git branch -D main",
+            "tee a.py < b.py",
+        )
+        safe_cmds = (
+            "git status",
+            "git diff -- hooks/engine.py",
+            "rg -n foo hooks | head -20",
+            "pytest -q 2>&1",
+            "python3 -m unittest discover -s tests > /dev/null",
+        )
+
+        # 1. 只读覆写
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": "c-ro", "lastUserInput": "只看别改，分析 a.py"},
+            data_dir=self.data_dir,
+        )
+        for cmd in write_cmds:
+            self.assertEqual(self._pre_tool("c-ro", cmd).get("decision"), "deny", f"只读覆写未拦截: {cmd}")
+        for cmd in safe_cmds:
+            self.assertEqual(self._pre_tool("c-ro", cmd), {"decision": "allow"}, f"只读覆写误杀: {cmd}")
+
+        # 2. 熔断锁
+        sess = load_session("c-brk", data_dir=self.data_dir)
+        sess["circuitBreakerTripped"] = True
+        save_session(sess, data_dir=self.data_dir)
+        for cmd in write_cmds:
+            self.assertEqual(self._pre_tool("c-brk", cmd).get("decision"), "deny", f"熔断锁未拦截: {cmd}")
+        for cmd in safe_cmds:
+            self.assertEqual(self._pre_tool("c-brk", cmd), {"decision": "allow"}, f"熔断锁误杀: {cmd}")
+
+        # 3. Plan 锁：终端写入命令交宿主确认，只读命令放行
+        sess = load_session("c-plan", data_dir=self.data_dir)
+        sess["planLockActive"] = True
+        sess["planApproved"] = False
+        save_session(sess, data_dir=self.data_dir)
+        self.assertEqual(self._pre_tool("c-plan", "sed -i 's/a/b/' a.py").get("decision"), "ask")
+        self.assertEqual(self._pre_tool("c-plan", "git status"), {"decision": "allow"})
+
+        # 4. 无锁时普通写入命令照常放行（不影响日常开发）
+        self.assertEqual(self._pre_tool("c-free", "sed -i 's/a/b/' a.py"), {"decision": "allow"})
+
+    def test_breaker_requires_explicit_unlock(self) -> None:
+        """熔断锁不随普通“继续”自动解除；回复“解除熔断”或批准方案后才解锁。"""
+        for unlock_text in ("解除熔断", "同意，按计划执行", "跳过审批"):
+            conv = f"c-unlock-{unlock_text}"
+            sess = load_session(conv, data_dir=self.data_dir)
+            sess["circuitBreakerTripped"] = True
+            sess["consecutiveCmdFailures"] = 3
+            save_session(sess, data_dir=self.data_dir)
+
+            res = process_hook_event(
+                {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "继续"},
+                data_dir=self.data_dir,
+            )
+            after = load_session(conv, data_dir=self.data_dir)
+            self.assertTrue(after["circuitBreakerTripped"], "普通“继续”不应解除熔断锁")
+            self.assertEqual(after["consecutiveCmdFailures"], 3)
+            sys_text = "\n".join(
+                s["systemMessage"]["systemMessage"]
+                for s in res.get("injectSteps", [])
+                if s.get("systemMessage", {}).get("systemMessage")
+            )
+            self.assertIn("解除熔断", sys_text)
+
+            process_hook_event(
+                {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": unlock_text},
+                data_dir=self.data_dir,
+            )
+            unlocked = load_session(conv, data_dir=self.data_dir)
+            self.assertFalse(unlocked["circuitBreakerTripped"], f"“{unlock_text}”应解除熔断锁")
+            self.assertEqual(unlocked["consecutiveCmdFailures"], 0)
+
+        # 否定句不得解锁
+        conv = "c-unlock-neg"
+        sess = load_session(conv, data_dir=self.data_dir)
+        sess["circuitBreakerTripped"] = True
+        save_session(sess, data_dir=self.data_dir)
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "先不要解除熔断，继续排查"},
+            data_dir=self.data_dir,
+        )
+        self.assertTrue(load_session(conv, data_dir=self.data_dir)["circuitBreakerTripped"])
+
+    def test_handoff_survives_new_turn(self) -> None:
+        """上一轮改过源码并测试后，新一轮用户请求交接卡时仍应保留会话级触达文件与测试状态。"""
+        conv = "c-handoff-turn"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "修复 app.py 的 bug"},
+            data_dir=self.data_dir,
+        )
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/app.py"}},
+            },
+            data_dir=self.data_dir,
+        )
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            },
+            data_dir=self.data_dir,
+        )
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "帮我生成交接卡"},
+            data_dir=self.data_dir,
+        )
+        sess = load_session(conv, data_dir=self.data_dir)
+        self.assertEqual(sess["editedSourceFiles"], [], "单轮字段仍应按轮重置，保证 Stop 门禁语义不变")
+
+        res = build_session_handoff_markdown(conv_id=conv, data_dir=self.data_dir)
+        self.assertEqual(res["editedCount"], 1)
+        self.assertTrue(res["lastTestPassed"])
+        self.assertIn("/repo/app.py", res["markdown"])
+        self.assertIn("`pytest -q`（通过）", res["markdown"])
+
+    def test_build_command_not_counted_as_test_pass(self) -> None:
+        """纯构建命令成功不得标记测试通过、不得满足交付门禁，且在只读锁下不放行（会写产物）。"""
+        save_config({"deliveryTestGate": True}, data_dir=self.data_dir)
+        conv = "c-build"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "修复 ui 问题"},
+            data_dir=self.data_dir,
+        )
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/ui/app.js"}},
+            },
+            data_dir=self.data_dir,
+        )
+        for build_cmd in ("npm run build", "pnpm build", "yarn build"):
+            process_hook_event(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": conv,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": build_cmd}},
+                },
+                data_dir=self.data_dir,
+            )
+        sess = load_session(conv, data_dir=self.data_dir)
+        self.assertIsNone(sess["lastTestPassed"])
+        self.assertTrue(sess["dirtySinceLastTest"])
+        stop = process_hook_event(
+            {"hookEventName": "Stop", "conversationId": conv, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(stop.get("decision"), "continue", "仅构建不应满足交付测试门禁")
+
+        # 真实测试命令仍正常计入
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "npm test"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertTrue(load_session(conv, data_dir=self.data_dir)["lastTestPassed"])
+
+        sess = load_session("c-build-ro", data_dir=self.data_dir)
+        sess["circuitBreakerTripped"] = True
+        save_session(sess, data_dir=self.data_dir)
+        self.assertEqual(self._pre_tool("c-build-ro", "npm run build").get("decision"), "deny")
+
+    def test_env_dump_requires_confirmation(self) -> None:
+        """整体输出环境变量的命令必须强制确认；读取单个普通变量或带 env 前缀执行命令不误杀。"""
+        dump_cmds = (
+            "env",
+            "env | grep KEY",
+            "printenv",
+            "printenv OPENAI_API_KEY",
+            "export -p",
+            "FOO=1 env",
+            "cat /proc/self/environ",
+            "python3 -c 'import os; print(os.environ)'",
+            "node -e 'console.log(process.env)'",
+            "git status && env",
+        )
+        for cmd in dump_cmds:
+            res = self._pre_tool("c-env", cmd)
+            self.assertEqual(res.get("decision"), "force_ask", f"环境变量整体输出未拦截: {cmd}")
+
+        safe_cmds = (
+            "env NODE_ENV=test npm test",
+            "echo $HOME",
+            "python3 -c 'import os; print(os.environ.get(\"HOME\"))'",
+            "set -e",
+        )
+        for cmd in safe_cmds:
+            self.assertEqual(self._pre_tool("c-env", cmd), {"decision": "allow"}, f"环境变量检查误杀: {cmd}")
+
+        save_config({"privacyGuardMode": "off"}, data_dir=self.data_dir)
+        self.assertEqual(self._pre_tool("c-env", "env"), {"decision": "allow"})
+
+    def test_readonly_whitelist_excludes_write_args(self) -> None:
+        """只读白名单不得把 find -delete/-exec、git branch -D 与命令替换视为只读（避免错误保留失败计数）。"""
+        from hooks.guards import is_readonly_shell_command  # noqa: PLC0415
+
+        for cmd in ("git status", "find . -name '*.py'", "git branch -a", "rg foo | head -5"):
+            self.assertTrue(is_readonly_shell_command(cmd), f"应判定为只读: {cmd}")
+        for cmd in (
+            "find . -name '*.pyc' -delete",
+            "find . -exec rm {} ;",
+            "git branch -D feature",
+            "git branch --move old new",
+            "cat $(touch x)",
+            "env",
+        ):
+            self.assertFalse(is_readonly_shell_command(cmd), f"不应判定为只读: {cmd}")
+
+        # 失败后执行写入型 find，应视为一次非只读操作并清零连续失败计数
+        conv = "c-ro-count"
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                "error": "exit status 1",
+            },
+            data_dir=self.data_dir,
+        )
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "find . -name '*.pyc' -delete"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(load_session(conv, data_dir=self.data_dir)["consecutiveCmdFailures"], 0)
+
+    def test_pre_invocation_lock_message_dedup_within_turn(self) -> None:
+        """同回合内锁状态未变时，PreInvocation 不得重复注入相同的锁 systemMessage；新回合或锁变化时才再次注入。"""
+        conv = "c-lock-dedup"
+        # 1. 新回合启用只读覆写：首次注入只读 systemMessage
+        r1 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "只看别改，分析核心逻辑",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        sys_msgs_1 = [
+            s["systemMessage"]["systemMessage"]
+            for s in r1.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        ]
+        self.assertTrue(any("只读覆写" in m for m in sys_msgs_1))
+
+        # 2. 同一回合内再次调用（invocationNum 递增）：不再重复注入只读 systemMessage
+        r2 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "只看别改，分析核心逻辑",
+                "invocationNum": 2,
+                "initialNumSteps": 5,
+            },
+            data_dir=self.data_dir,
+        )
+        sys_msgs_2 = [
+            s["systemMessage"]["systemMessage"]
+            for s in r2.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        ]
+        self.assertEqual(sys_msgs_2, [])
+
+        # 3. 同一回合中途触发熔断锁（状态发生变化）：重新注入熔断 systemMessage
+        sess = load_session(conv, data_dir=self.data_dir)
+        sess["circuitBreakerTripped"] = True
+        save_session(sess, data_dir=self.data_dir)
+        r3 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "只看别改，分析核心逻辑",
+                "invocationNum": 3,
+                "initialNumSteps": 8,
+            },
+            data_dir=self.data_dir,
+        )
+        sys_msgs_3 = [
+            s["systemMessage"]["systemMessage"]
+            for s in r3.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        ]
+        self.assertTrue(any("熔断中" in m for m in sys_msgs_3))
+
+        # 4. 熔断状态下同回合再次调用：不重复注入
+        r4 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "只看别改，分析核心逻辑",
+                "invocationNum": 4,
+                "initialNumSteps": 10,
+            },
+            data_dir=self.data_dir,
+        )
+        sys_msgs_4 = [
+            s["systemMessage"]["systemMessage"]
+            for s in r4.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        ]
+        self.assertEqual(sys_msgs_4, [])
+
+    def test_pre_invocation_model_name_xhigh_and_switch_warnings(self) -> None:
+        """验证 Hook 原生 modelName 字段在 L0 挂 xhigh 与会话中途切模型时输出零 Token 预警。"""
+        conv = "c-model-warn"
+        # 1. L0 简单提问挂 xhigh -> 零 Token user_markdown 提醒可降档
+        r1 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "解释一下 hooks/config.py 的作用",
+                "modelName": "gemini-4-neon-xhigh",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        md_1 = [
+            s["systemMessage"]["metadata"]["user_markdown"]
+            for s in r1.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("metadata", {}).get("user_markdown")
+        ]
+        self.assertEqual(len(md_1), 1)
+        self.assertIn("xhigh", md_1[0])
+
+        # 2. 同回合内中途切换模型 -> 零 Token 缓存重置预警
+        r2 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "解释一下 hooks/config.py 的作用",
+                "modelName": "gemini-4-hydrogen-high",
+                "invocationNum": 1,
+                "initialNumSteps": 4,
+            },
+            data_dir=self.data_dir,
+        )
+        md_2 = [
+            s["systemMessage"]["metadata"]["user_markdown"]
+            for s in r2.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("metadata", {}).get("user_markdown")
+        ]
+        self.assertEqual(len(md_2), 1)
+        self.assertIn("Prompt Cache", md_2[0])
+
+        # 3. 下一新回合再切回另一个模型（即便 events_only 模式也应展示预警）
+        save_config({"hookNoticeMode": "events_only"}, data_dir=self.data_dir)
+        r3 = process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "顺便看看 guards.py 呢",
+                "modelName": "gemini-4-neon-medium",
+                "invocationNum": 0,
+                "initialNumSteps": 9,
+            },
+            data_dir=self.data_dir,
+        )
+        md_3 = [
+            s["systemMessage"]["metadata"]["user_markdown"]
+            for s in r3.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("metadata", {}).get("user_markdown")
+        ]
+        self.assertEqual(len(md_3), 1)
+        self.assertIn("中途切模型", md_3[0])
+
+    def test_quota_saver_deterministic_subagent_gate(self) -> None:
+        """开启省额保缓存模式时，PreToolUse 应对 invoke_subagent 与 run_workflow 返回 ask 确认并记入审计。"""
+        conv = "c-qs-gate"
+        # 默认关闭省额模式：放行
+        res_off = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "pilot-explorer"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(res_off, {"decision": "allow"})
+
+        # 全局开启省额模式：对 invoke_subagent 和 run_workflow 均要求确认
+        save_config({"quotaSaverMode": True}, data_dir=self.data_dir)
+        for tname in ("invoke_subagent", "run_workflow"):
+            res_on = process_hook_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": conv,
+                    "toolCall": {"name": tname, "args": {}},
+                },
+                data_dir=self.data_dir,
+            )
+            self.assertEqual(res_on.get("decision"), "ask", tname)
+            self.assertIn("省额保缓存", res_on.get("reason", ""))
+
+        logs = read_audit(data_dir=self.data_dir, limit=5)
+        self.assertTrue(any(log.get("tool") == "invoke_subagent" and log.get("action") == "ask" for log in logs))
+
+    def test_outside_workspace_boundary_hint_mentions_multifolder(self) -> None:
+        """工作区外写入边界确认文案应保留核心提示并引导 Multi-folder Project。"""
+        res = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "c-boundary-mf",
+                "workspacePaths": ["/workspace/repo-a"],
+                "toolCall": {"name": "write_file", "args": {"Path": "/workspace/repo-b/out.txt"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(res.get("decision"), "ask")
+        self.assertIn("边界守卫", res.get("reason", ""))
+        self.assertIn("Multi-folder Project", res.get("reason", ""))
 
 
 if __name__ == "__main__":

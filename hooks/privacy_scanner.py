@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -183,6 +185,57 @@ def scan_panel_html(plugin_root: Path) -> tuple[bool, int, list[dict[str, Any]]]
             }
         )
     return True, size_bytes, violations
+
+
+# 与 ui-src/build.mjs 保持完全一致的面板源码哈希输入清单
+PANEL_HASH_SOURCES: tuple[str, ...] = (
+    "ui-src/app.js",
+    "ui-src/index.html",
+    "ui-src/styles.css",
+    "ui-src/build.mjs",
+)
+_PANEL_HASH_STAMP_RE = re.compile(r"<!--\s*agy-pilot-src-hash:([0-9a-f]{64})\s*-->")
+
+
+def read_plugin_version(plugin_root: Path) -> str:
+    """从 plugin.json 读取版本号（版本号唯一来源），缺失时返回 0.0.0。"""
+    try:
+        data = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
+        ver = data.get("version") if isinstance(data, dict) else None
+        return ver if isinstance(ver, str) and ver else "0.0.0"
+    except (OSError, ValueError):
+        return "0.0.0"
+
+
+def compute_panel_src_hash(plugin_root: Path) -> str | None:
+    """按与 build.mjs 相同规则计算面板源码哈希；安装副本缺少 ui-src 时返回 None。"""
+    hasher = hashlib.sha256()
+    for rel in PANEL_HASH_SOURCES:
+        src = plugin_root / rel
+        if not src.is_file():
+            return None
+        text = src.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        hasher.update(f"{rel}\n{text}\n".encode("utf-8"))
+    hasher.update(f"version:{read_plugin_version(plugin_root)}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def check_panel_freshness(plugin_root: Path) -> dict[str, Any]:
+    """比对 panel.html 内嵌哈希戳与当前源码哈希，判断预打包面板是否过期（不依赖文件修改时间）。"""
+    expected = compute_panel_src_hash(plugin_root)
+    panel_path = plugin_root / "mcp" / "panel" / "panel.html"
+    embedded: str | None = None
+    if panel_path.is_file():
+        match = _PANEL_HASH_STAMP_RE.search(panel_path.read_text(encoding="utf-8"))
+        embedded = match.group(1) if match else None
+    if expected is None:
+        return {"checked": False, "fresh": None, "expected": None, "embedded": embedded}
+    return {
+        "checked": True,
+        "fresh": embedded == expected,
+        "expected": expected,
+        "embedded": embedded,
+    }
 
 
 def run_privacy_audit(plugin_root: Path) -> dict[str, Any]:

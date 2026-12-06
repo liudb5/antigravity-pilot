@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <!--SRC_HASH-->
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY Pilot 控制面板</title>
   <!--INLINE_CSS-->
@@ -40,7 +41,7 @@
           <div class="brand-meta">
             <div class="brand-name-row">
               <span class="brand-title">AGY Pilot</span>
-              <span class="version-chip" id="app-version">v1.0.0</span>
+              <span class="version-chip" id="app-version">v__AGY_PILOT_VERSION__</span>
             </div>
             <div class="status-line">
               <span class="status-dot" id="privacy-dot" aria-hidden="true"></span>
@@ -150,7 +151,7 @@
           <label class="toggle-row" for="cfg-quotaSaverMode">
             <div class="toggle-copy">
               <span class="toggle-title">省额保缓存模式</span>
-              <span class="toggle-sub">优先单主模型 + Skills 吃满缓存，避免子 Agent 4× 扣额</span>
+              <span class="toggle-sub">优先单主模型吃满缓存，自动派发子 Agent/工作流时弹窗确认</span>
             </div>
             <span class="toggle-switch">
               <input id="cfg-quotaSaverMode" type="checkbox" />
@@ -287,6 +288,16 @@
         <div id="sessions-list" class="session-list">
           <div class="empty-state">暂无活跃本地会话记录</div>
         </div>
+        <div id="handoff-preview-box" class="handoff-preview hidden">
+          <div class="handoff-preview-head">
+            <span class="control-label" id="handoff-preview-title">结构化交接卡</span>
+            <div class="btn-group">
+              <button id="btn-copy-handoff" class="btn btn-xs btn-secondary" type="button">复制</button>
+              <button id="btn-close-handoff" class="btn btn-xs btn-ghost" type="button">收起</button>
+            </div>
+          </div>
+          <pre id="handoff-preview-text" class="code-box"></pre>
+        </div>
       </section>
 
       <!-- 折叠高级抽屉: 徽章显示与敏感路径规则 -->
@@ -408,6 +419,7 @@
           <button class="phrase-chip" data-copy="只看别改" type="button">只看别改</button>
           <button class="phrase-chip" data-copy="跳过审批" type="button">跳过审批</button>
           <button class="phrase-chip" data-copy="同意，按计划执行" type="button">同意，按计划执行</button>
+          <button class="phrase-chip" data-copy="解除熔断" type="button">解除熔断</button>
         </div>
         <div class="phrase-subhead">会话开关（本会话内生效）</div>
         <div class="phrase-grid">
@@ -424,20 +436,20 @@
         </div>
         <div class="tip-grid">
           <div class="tip-tile">
-            <strong>单模型保缓存 + /btw</strong>
-            <span>高频改测锁死主力模型；临时只读穿插追问用 <code>/btw</code>，不污染主缓存。</span>
+            <strong>Orchestrator + /btw</strong>
+            <span>日常优先 <code>Orchestrator</code>（慎默认挂 <code>xhigh</code>）；中途只读追问用 <code>/btw</code>，切档少清缓存。</span>
           </div>
           <div class="tip-tile">
-            <strong>三档并行 · 2–4:1 配比</strong>
-            <span>按规模选 <code>invoke_subagent</code> / <code>run_workflow</code> / <code>/swarm</code>，配 1 独立验收。</span>
+            <strong>/plan /grill-me · 回退试错</strong>
+            <span>复杂需求先 <code>/plan /grill-me</code> 对齐；跑偏用 <code>/rewind</code> 回退或 <code>/fork</code> 分支试错。</span>
           </div>
           <div class="tip-tile">
-            <strong>80% 压缩 &amp; 对话清理</strong>
-            <span>CLI 开 <code>/thinking on</code>，<code>/compact</code> 复用前缀；可用 <code>agy conversations compact</code>。</span>
+            <strong>Handoff &amp; 日志复盘</strong>
+            <span>轻量续接可拖拽历史对话；超长会话导交接卡，每周跑离线日志体检沉淀 <code>/learn</code>。</span>
           </div>
           <div class="tip-tile">
-            <strong>官方原生防风控</strong>
-            <span>零外联零套壳，仅使用原生 <code>/usage</code> 核对配额。</span>
+            <strong>官方原生与边界</strong>
+            <span>本地零外联，跨仓目录用 Multi-folder Project；云端 Remote Agents 请配 Network Secrets。</span>
           </div>
         </div>
       </section>
@@ -484,6 +496,40 @@
         <details class="raw-json-drawer">
           <summary>查看原始静态审计 JSON</summary>
           <pre id="privacy-detail" class="code-box">尚未加载</pre>
+        </details>
+      </section>
+
+      <!-- 本地会话离线周度体检卡片 -->
+      <section class="panel-card" id="weekly-audit-card">
+        <div class="section-head">
+          <span class="section-title">本地会话离线体检（近 7 天）</span>
+          <div class="btn-group">
+            <button id="btn-run-weekly-audit" class="btn btn-xs btn-secondary" type="button">立即体检</button>
+            <button id="btn-copy-weekly-audit" class="btn btn-xs btn-ghost hidden" type="button">复制周报</button>
+          </div>
+        </div>
+        <p class="control-desc" id="weekly-audit-hint">纯离线扫描本地历史会话与护栏审计，统计缓存率、首轮基线、<code>xhigh</code> 占比与报错热点。</p>
+        <div id="weekly-audit-kpis" class="weekly-kpi-grid hidden">
+          <div class="cert-metric">
+            <span class="cert-metric-label">缓存命中率</span>
+            <strong class="cert-metric-val" id="wa-cache-rate">—</strong>
+          </div>
+          <div class="cert-metric">
+            <span class="cert-metric-label">首轮固定基线</span>
+            <strong class="cert-metric-val" id="wa-baseline">—</strong>
+          </div>
+          <div class="cert-metric">
+            <span class="cert-metric-label">xhigh 占比</span>
+            <strong class="cert-metric-val" id="wa-xhigh-share">—</strong>
+          </div>
+          <div class="cert-metric">
+            <span class="cert-metric-label">切模 / 报错</span>
+            <strong class="cert-metric-val" id="wa-switches-fails">—</strong>
+          </div>
+        </div>
+        <details id="weekly-audit-drawer" class="raw-json-drawer hidden">
+          <summary>展开完整离线体检 Markdown 周报</summary>
+          <pre id="weekly-audit-markdown" class="code-box"></pre>
         </details>
       </section>
 

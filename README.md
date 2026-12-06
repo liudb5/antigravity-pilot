@@ -6,11 +6,11 @@
 
 ## 核心特性
 
-1. **零外联与绝对隐私（Zero-Network Guarantee）**
+1. **零外联与隐私保护（Zero-Network）**
    - 运行时代码（`hooks/`、`mcp/`、`scripts/`）仅使用 **Python 3.8+ 标准库**，不包含任何网络库导入，无在线更新检查、无遥测统计、无第三方请求。
-   - 坚持 **零 OAuth 套壳、零第三方代理、零外部查额接口**（规避账号风控与封号风险），配额核对仅引导使用 Antigravity 官方原生 `/usage`。
+   - 坚持 **零 OAuth 套壳、零第三方代理、零外部查额接口**（契合 Antigravity 2026-12-01 新版 ToS 合规立场：官方允许无修改调用原生 Harness / ACP，仍禁止第三方工具冒用登录凭据），配额核对仅引导使用官方原生 `/usage` 或 `agy usage --json`。
    - 右侧控制面板基于 Antigravity 原生 **MCP App（`stdio` 通道 + `ui://` 单文件资源）** 运行，**不监听任何 HTTP 端口**，受隔离 iframe `default-src 'none'` CSP 物理禁止外联。
-   - 内置 AST + HTML 静态隐私审计工具，可随时一键自检验证零外联。
+   - 内置 AST + HTML 静态隐私审计工具，可随时一键自检插件**自身代码**是否零外联（审计对象是插件源码，而非你业务项目的代码）。
 
 2. **解决“不知道选哪种模式”的五级自动路由 + 执行前实时徽章**
    - **⚡ L0 直出**：问答、只读排查、1–2 文件微调（≤ 30 行）→ 直接处理。
@@ -19,17 +19,18 @@
    - **🧩 L3 多 Agent 编排**：自动按 `L1(flash_lite)` / `L2(flash)` / `L3(pro)` / `L4(inherit)` 调度内置 6 大 `pilot-*` 专家子 Agent，严格隔离文件所有权；多文件扇出与分阶段流水线采用 `run_workflow`，超大型并行任务提示切 `/swarm`；只读插问优先引导 `/btw` 保护主缓存。
    - **🛡️ L4 攻坚与熔断（等价 `/boost` 引导）**：疑难故障或连续失败达到阈值 → 立即锁写切只读诊断。
    - **执行前实时亮牌 + 最终确认**：需要调用工具时，首轮同步通过 `update_focus` 展示带模式徽章的实时状态条（L2/L3 多步骤配合 `update_steps` 实时步骤清单），避免等到执行结束才知道所选轨道；最终回复首行输出最终确认徽章。
-   - **零 Token 实时 Hook 状态条**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）注入预判模式徽章、单轮口头覆写及锁状态，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**（实际即时渲染效果取决于宿主客户端版本对 `PreInvocation` `user_markdown` 的支持）。
+   - **零 Token 实时 Hook 状态条与缓存预警**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）注入预判模式徽章、单轮口头覆写、锁状态，以及基于 Hook 原生 `modelName` 的 **L0 误挂 `xhigh` 提示与会话中途切模型断缓存预警**，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**；同时三把写锁的系统提示做了状态指纹去重，避免同回合内重复注入膨胀历史。
 
-3. **确定性本地安全护栏（`hooks.json`）**
-   - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/`、`~/.docker/`、`~/.netrc`、`~/_netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials` 等敏感路径，支持 `file:///` URI 与 `%XX` 编码绕过还原，与新版 Auto 模式及终端沙箱防线对齐。
+3. **本地安全护栏（`hooks.json`，定位为宿主沙箱之上的额外一层）**
+   - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/`、`~/.docker/`、`~/.netrc`、`~/_netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials` 等敏感路径，支持 `file:///` URI 与 `%XX` 编码绕过还原；`env` / `printenv` / `print(os.environ)` 等整体输出环境变量的命令强制确认。
    - **护栏自保护与工作区防降级**：写文件工具修改 `hooks.json`、`mcp_config.json`、`.agents/agy-pilot.json` 时强制确认；工作区 `.agents/agy-pilot.json` 仅可覆写安全协作项，禁止静默关闭全局护栏或放行家目录凭据。
    - **外传命令与高危命令门禁**：对向非本机目标上传数据的 `curl`/`wget`/`scp`/`rsync`/`nc` 以及 `rm -rf /`、`git push --force`、`git reset --hard` 等命令强制弹窗确认或拦截。
-   - **Plan 审批守卫**：规划未获批前拦截源码修改与静默退出规划模式。
-   - **Stop 失败自动重试与交付门禁**：测试失败时拉回继续修复，兼容宿主 `continuation_active` 防止无限循环，可选开启“改源码后必须跑通测试才允许交付”。
+   - **只读 / 熔断 / Plan 写锁与省额确定性门禁**：锁生效时拦截写文件与非只读终端命令（`sed -i`、重定向写入、命令替换等）；开启「省额保缓存模式」时，`PreToolUse` 对自动派发 `invoke_subagent` / `run_workflow` 执行确定性 `ask` 确认门禁；工作区外写入边界确认同时引导将常用跨仓目录加入 **Antigravity Multi-folder Project**。熔断锁须用户回复「解除熔断」/「同意，按计划执行」或在面板解锁，普通“继续”不会解锁。
+   - **Stop 失败自动重试与交付门禁**：测试失败时拉回继续修复，兼容宿主 `continuation_active` 防止无限循环，可选开启“改源码后必须跑通测试才允许交付”（纯构建命令不计入测试通过）。
 
-4. **原生右侧控制面板（Side Pane）**
+4. **原生右侧控制面板（Side Pane）与离线会话体检**
    - 自动识别宿主 MCP `_meta["antigravity.google/root_conversation_id"]` 置顶并高亮「当前对话」，支持单会话独立解锁、按动作筛选脱敏审计日志、调整路由/护栏/敏感路径黑白名单及执行可视化零外联隐私自检。
+   - **本地会话离线周度体检（v1.2.0 新增）**：在面板「审计隐私」页点击 **「立即体检」**（通过仅面板可见的 `pilot_weekly_audit`，零模型上下文开销）或运行 `python3 scripts/pilot_cli.py --weekly-audit`，纯本地只读扫描近 N 天 `transcript.jsonl` 与 `audit.jsonl`，统计全局 Prompt Cache 命中率、新会话首轮固定基线、`xhigh` 占比、中途切模型次数与报错/截断热点，可直接复制周报配合 `/learn` 或 `outer-loop-learn` 复盘。
 
 5. **下一条消息预测（默认关闭，实验性）**
    - 可在控制面板、配置文件或对话中随时开启/关闭；开启后在每次回复末尾结合线程上下文提供 2–3 条编号建议，直接回复 `1`/`2`/`3` 即可继续执行，零额外工具延迟、零外部请求。
@@ -37,6 +38,22 @@
 6. **省额保缓存模式与 `release-check` 验收闭环（可选）**
    - 可在控制面板、配置文件或对话中通过 `开启省额模式` / `关闭省额模式` 随时切换；开启后优先在当前单主模型会话内按需读取 Skills（如 `release-check`）吃满 Prompt Cache，避免高频切模型或自动派发插件子 Agent 触发高倍率扣额。
    - 内置 `release-check` 交付验收技能：覆盖真实测试执行、UI 交互与持久化复验、反削弱断言审查以及 `Passed / Failed / Untested` 三栏诚实汇报。
+
+7. **强模型友好上下文工程：结构化 Handoff、Outer Loop 沉淀与离线 Skill 评估**
+   - 精简常驻规则 [rules/AGENTS.md](rules/AGENTS.md)（≤ 60 行），减少与 Hook 的重复约束；内置全部 7 个 Skills 均标注显式负向排除边界（Negative Cases），防止误触发劫持常规对话。
+   - **结构化交接卡（`session-handoff`）**：支持在右侧控制面板会话列表一键点击「交接卡」（通过仅面板可见的 `pilot_export_handoff` 导出，零额外模型上下文开销）或通过 CLI `python3 scripts/pilot_cli.py --export-handoff` 导出脱敏 Markdown 骨架，替代多轮有损 `/compact`。
+   - **Outer Loop 本地沉淀（`outer-loop-learn`）**：熔断恢复或验收闭环后，引导将已验证的测试命令、白名单或高频排坑经验（经用户明确确认后）沉淀为项目级 `.agents/agy-pilot.json` 或极简项目 Skill。
+   - **离线 Skill 卫生检查与退化（Retire）对照表**：内置 `scripts/eval_skills.py` 与 `evals/skill_eval_cases.json`，纯离线校验规则预算、负向边界、引用完整性与用例覆盖，并支持导出新模型迭代对照表（`--export-retire-matrix`）。
+
+---
+
+## 安全边界与已知局限（请务必阅读）
+
+- **真正的安全边界是 Antigravity 宿主沙箱与审批机制**。AGY Pilot 的护栏是叠加在其上的额外一层，用于提前拦截常见误操作与泄露途径，不应替代或关闭宿主沙箱。
+- **终端命令检测是启发式的**：基于分词与正则匹配，可以覆盖常见写法，但无法穷举字符串拼接、编码、间接脚本等变形（例如在脚本文件中拼接 `.env` 路径后执行）。防护对象是模型的误操作，而非蓄意对抗的攻击者。
+- **“零外联”指插件自身**：插件代码与面板不发起任何网络请求（可由 `--privacy-audit` 验证）；模型在你项目中执行的命令是否联网，由外传守卫提示确认，最终仍以宿主沙箱为准。
+- **Remote Agents 兼容性边界**：AGY Pilot 作为本地 `stdio` MCP App 与本地生命周期 Hooks 插件，运行于本地 **Antigravity App / CLI / IDE**；根据官方规范，本地 `stdio` 插件不会自动带入云端 **Remote Agents** 会话。若需在云端使用团队规范与密钥，请将精简规则与 `.agents/skills/` 纳入仓库，并使用官方云端 **Network Secrets**（代理按 Host 白名单注入）。
+- **Skill 评估只做静态检查**：`eval_skills.py` 校验格式、负向边界、行数预算与用例覆盖，**不会调用任何模型**。某个 Skill 能否淘汰，需要你用 `--export-retire-matrix` 导出对照表，在新模型上人工关闭该 Skill 跑一遍后自行判断。
 
 ---
 
@@ -82,11 +99,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 bash ./scripts/package.sh
 ```
 
-获取 `dist/agy-pilot-v1.0.0.zip` 与 `dist/SHA256SUMS.txt` 后，解压到 `~/.gemini/config/plugins/agy-pilot/`（宿主亦兼容 `~/.agents/skills` 自动发现全局 Skill，同名时优先 `~/.gemini`），或直接使用 `agy` CLI 校验并安装（`agy plugin validate` 已支持本地目录、`.zip` 及 GitHub 仓库 URL）：
+获取 `dist/agy-pilot-v<版本号>.zip`（版本号以 `plugin.json` 为唯一来源）与 `dist/SHA256SUMS.txt` 后，解压到 `~/.gemini/config/plugins/agy-pilot/`（宿主亦兼容 `~/.agents/skills` 自动发现全局 Skill，同名时优先 `~/.gemini`），或直接使用 `agy` CLI 校验并安装（`agy plugin validate` 已支持本地目录、`.zip` 及 GitHub 仓库 URL）：
 
 ```bash
-agy plugin validate --strict ./dist/agy-pilot-v1.0.0.zip
-agy plugin install ./dist/agy-pilot-v1.0.0.zip
+agy plugin validate --strict ./dist/agy-pilot-v1.2.0.zip
+agy plugin install ./dist/agy-pilot-v1.2.0.zip
 ```
 
 ---
@@ -109,6 +126,8 @@ agy plugin install ./dist/agy-pilot-v1.0.0.zip
 ```bash
 python3 scripts/pilot_cli.py --export-team-config
 python3 scripts/pilot_cli.py --status
+python3 scripts/pilot_cli.py --export-handoff
+python3 scripts/pilot_cli.py --weekly-audit
 python3 scripts/pilot_cli.py --privacy-audit
 ```
 
@@ -126,5 +145,8 @@ python3 scripts/pilot_cli.py --privacy-audit
 ```bash
 python3 -m unittest discover -s tests -p "test_*.py" -v
 python3 scripts/pilot_cli.py --privacy-audit
+python3 scripts/eval_skills.py
 agy plugin validate --strict .
 ```
+
+修改 `ui-src/` 或 `plugin.json` 版本号后，需运行 `npm --prefix ui-src run build` 重新生成面板；测试与打包脚本会比对 `panel.html` 内嵌的源码哈希，不一致时报错。

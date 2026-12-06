@@ -20,8 +20,9 @@ from hooks.config import (  # noqa: E402
     save_config,
     validate_config_patch,
 )
-from hooks.privacy_scanner import run_privacy_audit  # noqa: E402
+from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
+    build_session_handoff_markdown,
     clear_audit,
     clear_session_predictions_override,
     clear_session_quota_saver_override,
@@ -31,8 +32,12 @@ from hooks.state import (  # noqa: E402
     reset_session_locks,
     sanitize_conv_id,
 )
+from hooks.transcript_audit import (  # noqa: E402
+    collect_transcript_audit,
+    render_audit_markdown,
+)
 
-SERVER_INFO = {"name": "agy-pilot", "version": "1.0.0"}
+SERVER_INFO = {"name": "agy-pilot", "version": read_plugin_version(_PLUGIN_ROOT)}
 PANEL_RESOURCE_URI = "ui://agy-pilot/panel.html"
 PANEL_MIME_TYPE = "text/html;profile=mcp-app"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -165,6 +170,33 @@ class PilotMcpServer:
                 },
                 "_meta": {"ui": {"visibility": ["app", "model"]}},
             },
+            {
+                "name": "pilot_export_handoff",
+                "title": "导出会话结构化交接卡",
+                "description": "基于本地脱敏会话状态导出 Markdown 交接卡骨架，便于新会话无损续接（仅控制面板可见，不占模型上下文）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "conversationId": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+                "_meta": {"ui": {"visibility": ["app"]}},
+            },
+            {
+                "name": "pilot_weekly_audit",
+                "title": "离线会话日志周度体检",
+                "description": "纯本地扫描近 N 天 Antigravity 会话日志与 AGY Pilot 审计日志，统计缓存命中率、首轮基线、xhigh 占比与热点异常（仅控制面板可见，不占模型上下文）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "minimum": 1, "maximum": 90},
+                        "top": {"type": "integer", "minimum": 1, "maximum": 20},
+                    },
+                    "additionalProperties": False,
+                },
+                "_meta": {"ui": {"visibility": ["app"]}},
+            },
         ]
 
     def _call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
@@ -264,6 +296,39 @@ class PilotMcpServer:
                     {"type": "text", "text": json.dumps(report, ensure_ascii=False)}
                 ],
                 "structuredContent": report,
+            }
+
+        if name == "pilot_export_handoff":
+            raw_conv = args.get("conversationId")
+            conv_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else self._active_conv_id
+            handoff = build_session_handoff_markdown(conv_id=conv_id, data_dir=self.data_dir)
+            return {
+                "content": [{"type": "text", "text": handoff["markdown"]}],
+                "structuredContent": handoff,
+            }
+
+        if name == "pilot_weekly_audit":
+            raw_days = args.get("days", 7)
+            raw_top = args.get("top", 5)
+            try:
+                days = max(1, min(90, int(raw_days)))
+                top_n = max(1, min(20, int(raw_top)))
+            except (TypeError, ValueError):
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "days 与 top 必须是合法整数"}],
+                }
+            report = collect_transcript_audit(
+                days=days,
+                top_n=top_n,
+                data_dir=self.data_dir,
+                exclude_conv_id=self._active_conv_id,
+            )
+            markdown = render_audit_markdown(report)
+            payload = {"report": report, "markdown": markdown}
+            return {
+                "content": [{"type": "text", "text": markdown}],
+                "structuredContent": payload,
             }
 
         return {
