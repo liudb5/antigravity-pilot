@@ -48,6 +48,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hookNoticeMode": "all",
     "nextPromptPredictions": False,
     "quotaSaverMode": False,
+    "preferBuiltinSubagents": True,
+    "prePlanReview": False,
+    "postPlanBlindReview": False,
     "maxRetries": 3,
     "deliveryTestGate": False,
     "deliveryTestCmd": "",
@@ -192,6 +195,12 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["nextPromptPredictions"] = raw["nextPromptPredictions"]
     if isinstance(raw.get("quotaSaverMode"), bool):
         cfg["quotaSaverMode"] = raw["quotaSaverMode"]
+    if isinstance(raw.get("preferBuiltinSubagents"), bool):
+        cfg["preferBuiltinSubagents"] = raw["preferBuiltinSubagents"]
+    if isinstance(raw.get("prePlanReview"), bool):
+        cfg["prePlanReview"] = raw["prePlanReview"]
+    if isinstance(raw.get("postPlanBlindReview"), bool):
+        cfg["postPlanBlindReview"] = raw["postPlanBlindReview"]
 
     for guard_key in ("privacyGuardMode", "outboundNetworkGuard", "dangerousCommandGuard"):
         if raw.get(guard_key) in VALID_GUARD_MODES:
@@ -223,7 +232,15 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
 }
 
 _BOOL_FIELDS: frozenset[str] = frozenset(
-    {"deliveryTestGate", "planApprovalGuard", "nextPromptPredictions", "quotaSaverMode"}
+    {
+        "deliveryTestGate",
+        "planApprovalGuard",
+        "nextPromptPredictions",
+        "quotaSaverMode",
+        "preferBuiltinSubagents",
+        "prePlanReview",
+        "postPlanBlindReview",
+    }
 )
 _LIST_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist"})
 
@@ -307,6 +324,9 @@ WORKSPACE_SAFE_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "hookNoticeMode",
         "nextPromptPredictions",
         "quotaSaverMode",
+        "preferBuiltinSubagents",
+        "prePlanReview",
+        "postPlanBlindReview",
         "maxRetries",
         "deliveryTestGate",
         "deliveryTestCmd",

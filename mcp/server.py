@@ -210,6 +210,9 @@ class PilotMcpServer:
                 "accountTier": dashboard["config"]["accountTier"],
                 "nextPromptPredictions": dashboard["config"]["nextPromptPredictions"],
                 "quotaSaverMode": dashboard["config"]["quotaSaverMode"],
+                "preferBuiltinSubagents": dashboard["config"]["preferBuiltinSubagents"],
+                "prePlanReview": dashboard["config"]["prePlanReview"],
+                "postPlanBlindReview": dashboard["config"]["postPlanBlindReview"],
                 "maxRetries": dashboard["config"]["maxRetries"],
                 "privacyPassed": dashboard["privacy"]["passed"],
             }

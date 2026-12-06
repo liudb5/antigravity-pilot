@@ -17,6 +17,7 @@ FILE_WRITE_TOOLS: frozenset[str] = frozenset(
     {
         "edit_file",
         "write_file",
+        "apply_edits",
         "replace_file_content",
         "multi_replace_file_content",
     }
@@ -183,7 +184,7 @@ def extract_file_paths(args: dict[str, Any] | None) -> list[str]:
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             found.append(val.strip())
-    for list_key in ("files", "paths", "Files", "Paths"):
+    for list_key in ("files", "paths", "Files", "Paths", "edits", "Edits"):
         arr = args.get(list_key)
         if isinstance(arr, list):
             for item in arr:
@@ -899,6 +900,8 @@ _DIRECTIVE_NEG_PREFIX_RE = re.compile(
     r"(?:不要|别|不用|无需|禁止|切勿|不能|未|不|don'?t|do\s+not|never)\s*$"
 )
 _SKIP_TESTS_RE = re.compile(r"(?:这次)?跳过测试|不用跑测试|\bskip\s+tests?\b")
+_SKIP_PLAN_REVIEW_RE = re.compile(r"(?:这次)?跳过计划(?:冷)?审(?:查)?|不用计划(?:冷)?审|\bskip\s+plan\s+review\b")
+_ALLOW_TEST_WEAKENING_RE = re.compile(r"允许删改(?:测试)?断言|允许跳过测试|\ballow\s+test\s+weakening\b")
 _READONLY_RE = re.compile(r"只看别改|只分析不修改|不要改代码|\bread[\s-]?only\b")
 _SKIP_APPROVAL_RE = re.compile(r"跳过审批|直接改|\bskip\s+approval\b")
 _UNLOCK_BREAKER_RE = re.compile(r"解除熔断|解锁熔断|解除锁定|\bunlock\s+(?:the\s+)?(?:circuit\s+)?breaker\b")
@@ -967,6 +970,8 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
     lower = text.lower()
     directives: dict[str, Any] = {
         "skipTests": _match_safe_clause(lower, _SKIP_TESTS_RE),
+        "skipPlanReview": _match_safe_clause(lower, _SKIP_PLAN_REVIEW_RE),
+        "allowTestWeakening": _match_safe_clause(lower, _ALLOW_TEST_WEAKENING_RE),
         "readOnlyOnly": _match_safe_clause(lower, _READONLY_RE),
         "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE),
         "unlockBreaker": _match_safe_clause(lower, _UNLOCK_BREAKER_RE),

@@ -19,12 +19,12 @@
 
 ## 2. 缓存优先与多 Agent 铁律
 
-- **缓存优先**：高频改测迭代优先留在当前单主模型吃满 Prompt Cache，临时只读穿插追问用 `/btw`；收到 `[AGY Pilot 省额保缓存] 已开启` 时禁止自动派发 `pilot-*` 子 Agent，改为当前主会话按需加载 Skills。
-- **模型分级与隔离**：派发 `invoke_subagent` 时必须按子任务负荷显式传入 `Model`（`flash_lite` / `flash` / `pro` / `inherit`，严禁无脑全 `inherit`），无依赖任务同轮并行、写文件严格隔离所有权。完整矩阵与 5 要素简报模板按需读取 `pilot-multi-agent-dispatch` skill。
+- **缓存优先**：高频改测迭代优先留在当前单主模型吃满 Prompt Cache，临时只读穿插追问用 `/btw`；收到 `[AGY Pilot 省额保缓存] 已开启` 时避免自动派发子 Agent，改为当前主会话按需加载 Skills。
+- **内置 1× 优先与隔离**：只读调研/盲审默认优先派官方内置 1× `research`、轻执行派内置 1× `self`（规避自定义子 Agent 4× 倍率），仅在需要专职 Persona 时派 `pilot-*`；派发 `invoke_subagent` 须按负荷显式传 `Model`（`flash_lite`/`flash`/`pro`/`inherit`），写文件严格隔离所有权（详见 `pilot-multi-agent-dispatch` skill）。
 
 ## 3. 安全护栏、上下文与交付红线
 
-- **尊重确定性拦截**：`PreToolUse` / `Stop` Hook 负责凭据、护栏配置自保护、外传与高危命令拦截以及测试失败重试/熔断；被拦截时严禁绕过或变形重试，直接向用户说明原因。
+- **尊重确定性拦截**：`PreToolUse` / `Stop` Hook 负责凭据、护栏配置自保护、外传与高危命令拦截、Plan 未获批拦截 `exit_plan_mode`、Hunk 级反削弱断言核验以及测试失败重试/熔断；被拦截时严禁绕过或变形重试，直接向用户说明原因。
 - **反削弱断言与诚实验收**：严禁通过删改/放宽断言、掩盖退出码或削弱沙箱修通报错；交付验收严格区分 `Passed` / `Failed` / `Untested`（完整清单按需读取 `release-check` skill）。
 - **长会话交接与经验沉淀**：跨长阶段或逼近压缩前，优先按 `session-handoff` skill 生成结构化 5 要素交接卡替代多轮 `/compact`；熔断恢复或复盘需固化项目经验时，按需读取 `outer-loop-learn` skill（须经用户确认后落盘）。
 - **控制面板入口**：用户查看/调整路由、门禁、审计日志或离线隐私自检时，调用 MCP 工具 `open_control_panel`（或按需读 `privacy-audit` skill）。

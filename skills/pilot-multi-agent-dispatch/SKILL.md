@@ -5,7 +5,7 @@ description: 多 Agent 并行拆解、模型分级路由与文件所有权隔离
 
 # 多 Agent 并行拆解与文件所有权隔离 SOP
 
-> **缓存与规模前置原则**：小改动坚持留在当前单主模型会话吃满 Prompt Cache，禁止为了形式拆子 Agent；等待态 worker 不消耗 token，但活跃并发会放大配额开销。当开启「省额保缓存模式」时，优先由主会话按需加载 Skills 执行。
+> **缓存与 1× 内置优先原则**：小改动坚持留在当前单主模型吃满 Prompt Cache；由于自定义/插件子 Agent 可能触发 4× 配额倍率，默认**优先使用官方内置 1× `research`（只读调研/盲审）与 `self`（轻执行）**，仅在明确需要专职 Persona 时派发 `pilot-*`。开启「省额保缓存模式」时优先由主会话按需加载 Skills。
 
 ## 0. 并行编排三档选型与模型分级矩阵
 
@@ -13,12 +13,12 @@ description: 多 Agent 并行拆解、模型分级路由与文件所有权隔离
 - **`run_workflow`**：适合 **多文件扇出、分阶段流水线** 或需要脚本聚合/过滤结果的批量并发任务。
 - **`/swarm`**：适合 **超大型子系统多线协同**、带看板（Overview）的长周期并行或 Best-of-N 方案对比。
 
-| 难度等级 | `Model` 参数 | 适用子任务特征 | 推荐目标 |
+| 难度等级 | `Model` 参数 | 适用子任务特征 | 推荐目标（1× 内置优先 / 专职可选） |
 | :--- | :--- | :--- | :--- |
-| **L1 极简吞吐** | `flash_lite` | 目录清点、配置/TODO 扫描、日志过滤、简单批量核对 | `pilot-scout` |
-| **L2 标准研发** | `flash` | 跨目录调用链检索、常规模块实现与单测、常规报错定位 | `pilot-explorer` / `pilot-implementer` / `pilot-debugger` |
-| **L3 深度推理** | `pro` | 跨模块架构切分、核心算法/状态机、疑难故障与 Diff 审计 | `pilot-architect` / `pilot-reviewer` / 升级后的实现与排查 |
-| **L4 顶层统筹** | `inherit` | 需与主会话旗舰模型同级推理深度的顶层决策或系统级攻坚 | `self` |
+| **L1 极简吞吐** | `flash_lite` | 目录清点、配置/TODO 扫描、日志过滤、简单批量核对 | 内置 `research` / `self`（可选 `pilot-scout`） |
+| **L2 标准研发** | `flash` | 调用链检索、常规模块实现与单测、常规报错定位 | 内置 `research` / `self`（可选 `pilot-explorer`/`implementer`/`debugger`） |
+| **L3 深度推理** | `pro` | 跨模块架构切分、核心状态机、计划冷审与盲审 Diff | 内置 `research`（可选 `pilot-architect`/`pilot-reviewer`） |
+| **L4 顶层统筹** | `inherit` | 需与主会话旗舰模型同级推理深度的顶层决策或系统级攻坚 | 内置 `self` |
 
 ## 1. 标准三段式流水线与经验配比
 

@@ -413,6 +413,9 @@ class TestMcpStdioServer(unittest.TestCase):
         self.assertNotIn("dangerousCommandGuard", tpl)
         self.assertIn("deliveryTestCmd", tpl)
         self.assertIn("sensitivePathAllowlist", tpl)
+        self.assertTrue(tpl["preferBuiltinSubagents"])
+        self.assertFalse(tpl["prePlanReview"])
+        self.assertFalse(tpl["postPlanBlindReview"])
 
     def test_weekly_audit_module_mcp_and_cli(self) -> None:
         """验证离线会话日志体检模块、MCP app-only 工具、CLI 参数与面板卡片端到端可用。"""
@@ -555,6 +558,9 @@ class TestMcpStdioServer(unittest.TestCase):
             panel_html = (PLUGIN_ROOT / "mcp" / "panel" / "panel.html").read_text(encoding="utf-8")
             self.assertIn("weekly-audit-card", panel_html)
             self.assertIn("btn-run-weekly-audit", panel_html)
+            self.assertIn("cfg-preferBuiltinSubagents", panel_html)
+            self.assertIn("cfg-prePlanReview", panel_html)
+            self.assertIn("cfg-postPlanBlindReview", panel_html)
 
 
 if __name__ == "__main__":

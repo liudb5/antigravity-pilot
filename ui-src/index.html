@@ -159,6 +159,17 @@
             </span>
           </label>
 
+          <label class="toggle-row" for="cfg-preferBuiltinSubagents">
+            <div class="toggle-copy">
+              <span class="toggle-title">内置 1× 子 Agent 优先</span>
+              <span class="toggle-sub">调研/盲审用内置 research、轻执行用 self，规避自定义 4× 倍率</span>
+            </div>
+            <span class="toggle-switch">
+              <input id="cfg-preferBuiltinSubagents" type="checkbox" />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+
           <label class="toggle-row" for="cfg-nextPromptPredictions">
             <div class="toggle-copy">
               <span class="toggle-title">下一条消息预测</span>
@@ -193,10 +204,32 @@
           <label class="toggle-row" for="cfg-deliveryTestGate">
             <div class="toggle-copy">
               <span class="toggle-title">交付测试门禁</span>
-              <span class="toggle-sub">修改源码后必须跑通真实测试验证才允许结束</span>
+              <span class="toggle-sub">修改源码后必须跑通真实测试验证才允许结束（支持跨 /compact）</span>
             </div>
             <span class="toggle-switch">
               <input id="cfg-deliveryTestGate" type="checkbox" />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="cfg-prePlanReview">
+            <div class="toggle-copy">
+              <span class="toggle-title">写前计划冷审</span>
+              <span class="toggle-sub">提交计划审批前用 1× 内置 research 独立核查跨文件引用方</span>
+            </div>
+            <span class="toggle-switch">
+              <input id="cfg-prePlanReview" type="checkbox" />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="cfg-postPlanBlindReview">
+            <div class="toggle-copy">
+              <span class="toggle-title">完工独立盲审</span>
+              <span class="toggle-sub">批准计划落地后用 1× 内置 research 逐条核销计划条款 vs Diff</span>
+            </div>
+            <span class="toggle-switch">
+              <input id="cfg-postPlanBlindReview" type="checkbox" />
               <span class="toggle-track"></span>
             </span>
           </label>
@@ -420,6 +453,8 @@
           <button class="phrase-chip" data-copy="跳过审批" type="button">跳过审批</button>
           <button class="phrase-chip" data-copy="同意，按计划执行" type="button">同意，按计划执行</button>
           <button class="phrase-chip" data-copy="解除熔断" type="button">解除熔断</button>
+          <button class="phrase-chip" data-copy="跳过计划审查" type="button">跳过计划审查</button>
+          <button class="phrase-chip" data-copy="允许删改断言" type="button">允许删改断言</button>
         </div>
         <div class="phrase-subhead">会话开关（本会话内生效）</div>
         <div class="phrase-grid">

@@ -40,6 +40,14 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastInjectedPolicyKey": "",
     "lastInjectedLockKey": "",
     "lastModelName": "",
+    # v1.3.0 确定性反削弱断言、无进展刹车、独立盲审与跨 compact 门禁延续状态
+    "testWeakeningEvents": [],
+    "testWeakeningPrompted": False,
+    "totalActionCount": 0,
+    "lastStopActionCount": -1,
+    "postPlanReviewDone": False,
+    "postPlanReviewPrompted": False,
+    "compactCarryoverDirty": False,
     # 会话级累计状态（不随新一轮用户消息重置，供交接卡与跨轮复盘使用）
     "sessionEditedFiles": [],
     "sessionLastTestCmd": "",
@@ -156,6 +164,10 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
                 data["editFailCycles"] = 0
                 data["planLockActive"] = False
                 data["planApproved"] = True
+                data["testWeakeningEvents"] = []
+                data["testWeakeningPrompted"] = False
+                data["postPlanReviewPrompted"] = False
+                data["lastStopActionCount"] = -1
                 data["updatedAt"] = time.time()
                 atomic_write_json(path, data)
                 count += 1

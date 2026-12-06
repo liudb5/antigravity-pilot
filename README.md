@@ -25,8 +25,12 @@
    - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/`、`~/.docker/`、`~/.netrc`、`~/_netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials` 等敏感路径，支持 `file:///` URI 与 `%XX` 编码绕过还原；`env` / `printenv` / `print(os.environ)` 等整体输出环境变量的命令强制确认。
    - **护栏自保护与工作区防降级**：写文件工具修改 `hooks.json`、`mcp_config.json`、`.agents/agy-pilot.json` 时强制确认；工作区 `.agents/agy-pilot.json` 仅可覆写安全协作项，禁止静默关闭全局护栏或放行家目录凭据。
    - **外传命令与高危命令门禁**：对向非本机目标上传数据的 `curl`/`wget`/`scp`/`rsync`/`nc` 以及 `rm -rf /`、`git push --force`、`git reset --hard` 等命令强制弹窗确认或拦截。
-   - **只读 / 熔断 / Plan 写锁与省额确定性门禁**：锁生效时拦截写文件与非只读终端命令（`sed -i`、重定向写入、命令替换等）；开启「省额保缓存模式」时，`PreToolUse` 对自动派发 `invoke_subagent` / `run_workflow` 执行确定性 `ask` 确认门禁；工作区外写入边界确认同时引导将常用跨仓目录加入 **Antigravity Multi-folder Project**。熔断锁须用户回复「解除熔断」/「同意，按计划执行」或在面板解锁，普通“继续”不会解锁。
-   - **Stop 失败自动重试与交付门禁**：测试失败时拉回继续修复，兼容宿主 `continuation_active` 防止无限循环，可选开启“改源码后必须跑通测试才允许交付”（纯构建命令不计入测试通过）。
+   - **只读 / 熔断 / Plan 写锁与 `exit_plan_mode` 硬拦截**：完整覆盖 `edit_file`、`write_file` 与新版 **`apply_edits`** 批量编辑；Plan 锁未获批时同步硬拦截 `exit_plan_mode` 防止只读 Plan Mode 偷跑；开启「省额保缓存模式」时对 `invoke_subagent` / `run_workflow` 执行确定性 `ask` 确认；默认开启「内置 1× 子 Agent 优先」（调研/盲审用内置 `research`、轻执行用 `self`，规避自定义子 Agent 4× 倍率）；工作区外写入边界确认引导将常用跨仓目录加入 **Multi-folder Project**。
+   - **宿主深度对账、Hunk 级反削弱断言与 `Stop` 四重安全刹车（v1.3.0 新增）**：
+     - **Subagent / Swarm Worker 分层隔离**：隐私/外传/高危安全底线仍保护子 Agent，但路由徽章、Plan 锁与 `Stop` 自动重试对子 Agent 自动放行；自动过滤宿主空闲心跳唤醒；
+     - **`PostToolUse` 日志尾读对账**：宿主省略 `error` 字段时，高速尾读 `transcript.jsonl`（尾 256KB）反查真实退出码，杜绝测试失败漏判；
+     - **Hunk 级确定性反削弱断言审计**：编辑测试文件时遮蔽注释/字符串并比对修改前后 Hunk，捕获净增 `skip`/`ignore`（含 `skip: false → true`）或净减少断言，在 `Stop` 阶段拉回质询（口令「允许删改断言」可单轮豁免）；
+     - **`Stop` 四重安全刹车 + 跨 `/compact` 延续 + 独立盲审核验**：内置 **无进展刹车（拉回后 0 新动作即放行）**、**429 / `RESOURCE_EXHAUSTED` 限流自动放行**、**原生 `/goal` & `/swarm` 活跃退让**；支持跨 `/compact` 延续未验证交付测试门禁；可选开启「写前计划冷审（`prePlanReview`）」与「完工独立盲审（`postPlanBlindReview`，`Stop` 核验真实调起内置 1× `research`）」。
 
 4. **原生右侧控制面板（Side Pane）与离线会话体检**
    - 自动识别宿主 MCP `_meta["antigravity.google/root_conversation_id"]` 置顶并高亮「当前对话」，支持单会话独立解锁、按动作筛选脱敏审计日志、调整路由/护栏/敏感路径黑白名单及执行可视化零外联隐私自检。
@@ -102,8 +106,8 @@ bash ./scripts/package.sh
 获取 `dist/agy-pilot-v<版本号>.zip`（版本号以 `plugin.json` 为唯一来源）与 `dist/SHA256SUMS.txt` 后，解压到 `~/.gemini/config/plugins/agy-pilot/`（宿主亦兼容 `~/.agents/skills` 自动发现全局 Skill，同名时优先 `~/.gemini`），或直接使用 `agy` CLI 校验并安装（`agy plugin validate` 已支持本地目录、`.zip` 及 GitHub 仓库 URL）：
 
 ```bash
-agy plugin validate --strict ./dist/agy-pilot-v1.2.0.zip
-agy plugin install ./dist/agy-pilot-v1.2.0.zip
+agy plugin validate --strict ./dist/agy-pilot-v1.3.0.zip
+agy plugin install ./dist/agy-pilot-v1.3.0.zip
 ```
 
 ---

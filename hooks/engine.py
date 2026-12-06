@@ -48,6 +48,14 @@ from hooks.state import (  # noqa: E402
     save_session,
     update_session,
 )
+from hooks.test_audit import detect_test_assertion_weakening  # noqa: E402
+from hooks.transcript_tail import (  # noqa: E402
+    detect_subagent_or_swarm_worker,
+    inspect_stop_brakes,
+    is_host_idle_notice,
+    resolve_tool_outcome_from_transcript,
+    resolve_transcript_path,
+)
 
 # 会话级累计触达文件上限（防止超长会话状态文件无限增长）
 SESSION_EDITED_FILES_CAP = 200
@@ -114,7 +122,13 @@ def _policy_messages(
     account_tier = str(config.get("accountTier", "free"))
     pred_on = _effective_predictions(config, session)
     quota_on = _effective_quota_saver(config, session)
-    policy_key = f"{routing_mode}|{badge_mode}|{account_tier}|pred={int(pred_on)}|quota={int(quota_on)}"
+    prefer_builtin = bool(config.get("preferBuiltinSubagents", True))
+    pre_plan_rev = bool(config.get("prePlanReview", False))
+    post_plan_rev = bool(config.get("postPlanBlindReview", False))
+    policy_key = (
+        f"{routing_mode}|{badge_mode}|{account_tier}|pred={int(pred_on)}|quota={int(quota_on)}"
+        f"|builtin={int(prefer_builtin)}|preplan={int(pre_plan_rev)}|postrev={int(post_plan_rev)}"
+    )
     last_tokens = set(str((session or {}).get("lastInjectedPolicyKey") or "").split("|"))
 
     msgs: list[str] = []
@@ -143,12 +157,35 @@ def _policy_messages(
 
     if quota_on:
         msgs.append(
-            "[AGY Pilot 省额保缓存] 已开启：优先在当前单主模型会话内按需加载 Skills（如 release-check）完成任务以吃满 Prompt Cache；避免自动派发 pilot-* 插件子 Agent 或高频双模型切换（规避子 Agent 4× 扣额与缓存清空），仅在用户显式要求或大规模独立并行任务时启用多 Agent / /swarm。"
+            "[AGY Pilot 省额保缓存] 已开启：优先在当前单主模型会话内按需加载 Skills（如 release-check）完成任务以吃满 Prompt Cache；避免自动派发子 Agent（规避冷启动与高倍率扣额），仅在用户显式要求或大规模独立并行任务时启用多 Agent / /swarm。"
         )
     elif "quota=1" in last_tokens:
         msgs.append(
-            "[AGY Pilot 省额保缓存] 已关闭：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。"
+            "[AGY Pilot 省额保缓存] 已关闭：恢复按任务规模自动路由与按需派发子 Agent（仍优先保护长上下文 Prompt Cache）。"
         )
+
+    if not prefer_builtin:
+        msgs.append(
+            "[AGY Pilot 子 Agent 路由] 已关闭「内置 1× 子 Agent 优先」，可按需直接派发自定义 pilot-* 专家角色。"
+        )
+    elif "builtin=0" in last_tokens:
+        msgs.append(
+            "[AGY Pilot 子 Agent 路由] 已恢复「内置 1× 子 Agent 优先」：只读调查/盲审优先使用内置 research，轻执行优先使用内置 self（1× 原价，规避自定义子 Agent 4× 倍率）。"
+        )
+
+    if pre_plan_rev:
+        msgs.append(
+            "[AGY Pilot 写前计划冷审] 已开启：提交实施计划等待用户审批前，最多先派 1 轮内置只读 1× research 核查跨文件引用方与遗漏点（用户说“跳过计划审查”可豁免）。"
+        )
+    elif "preplan=1" in last_tokens:
+        msgs.append("[AGY Pilot 写前计划冷审] 已关闭。")
+
+    if post_plan_rev:
+        msgs.append(
+            "[AGY Pilot 完工独立盲审] 已开启：按已批准计划完成源码改动并跑通测试后，请派 1 轮内置只读 1× research 对照批准计划条款与实际 Git Diff 逐条核销防跑偏。"
+        )
+    elif "postrev=1" in last_tokens:
+        msgs.append("[AGY Pilot 完工独立盲审] 已关闭。")
 
     return policy_key, msgs
 
@@ -228,7 +265,9 @@ def _build_pre_invocation_notice(
 def _handle_session_start(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
-    """初始化会话文件、清理过期会话，并按配置注入零 Token 绿盾启动条。"""
+    """初始化会话文件、清理过期会话，并按配置注入零 Token 绿盾启动条（子 Agent/Swarm Worker 自动跳过）。"""
+    if detect_subagent_or_swarm_worker(payload):
+        return {}
     cleanup_old_sessions(data_dir=data_dir)
     conv_id = payload.get("conversationId")
     session = load_session(conv_id, data_dir=data_dir)
@@ -256,12 +295,17 @@ def _handle_session_start(
 def _handle_pre_invocation(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
-    """检测新一轮用户输入、注入零 Token 实时提示并在必要时注入最小系统约束。"""
-    conv_id = payload.get("conversationId")
+    """检测新一轮用户输入、注入零 Token 实时提示并在必要时注入最小系统约束（子 Agent 与宿主空闲通知跳过）。"""
+    if detect_subagent_or_swarm_worker(payload):
+        return {}
     user_input = str(payload.get("lastUserInput") or "")
+    if is_host_idle_notice(user_input):
+        return {}
+    conv_id = payload.get("conversationId")
     initial_steps = payload.get("initialNumSteps")
     invocation_num = payload.get("invocationNum")
     model_name = str(payload.get("modelName") or "").strip()
+    transcript_path = resolve_transcript_path(payload)
     input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
 
@@ -305,9 +349,23 @@ def _handle_pre_invocation(
                 session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
             if "quotaSaverMode" in directives:
                 session["sessionQuotaSaverOverride"] = directives["quotaSaverMode"]
+            # 若上一轮修改了源码尚未验证且期间触发了 /compact，跨压缩延续交付测试门禁状态
+            is_compact_turn = bool(
+                re.search(r"(?:^|\s)/compact\b", user_input.lower())
+                or inspect_stop_brakes(transcript_path).get("compactDetected")
+            )
+            if is_compact_turn and (
+                session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
+            ):
+                session["compactCarryoverDirty"] = True
             session["editedSourceFiles"] = []
             session["dirtySinceLastTest"] = False
             session["lastTestPassed"] = None
+            session["testWeakeningEvents"] = []
+            session["testWeakeningPrompted"] = False
+            session["lastStopActionCount"] = -1
+            session["postPlanReviewDone"] = False
+            session["postPlanReviewPrompted"] = False
             # 熔断锁仅在用户显式解锁（解除熔断 / 批准方案 / 跳过审批）时解除，普通“继续”不会自动解锁
             explicit_unlock = bool(
                 directives.get("unlockBreaker")
@@ -392,9 +450,10 @@ def _handle_pre_invocation(
                     "告知用户确认方案后可回复「解除熔断」或「同意，按计划执行」，或在控制面板解锁。"
                 )
             elif plan_active:
-                messages.append(
-                    "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
-                )
+                plan_msg = "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
+                if config.get("prePlanReview") and not overrides.get("skipPlanReview"):
+                    plan_msg += "（已开启写前计划冷审：提交方案前可先派 1 轮内置只读 1× research 查跨文件引用方遗漏。）"
+                messages.append(plan_msg)
 
         policy_key, policy_msgs = _policy_messages(config, session)
         if policy_key != session.get("lastInjectedPolicyKey"):
@@ -420,6 +479,7 @@ def _handle_pre_tool_use(
     tool_call = payload.get("toolCall") or {}
     tool_name = normalize_tool_name(tool_call.get("name"))
     args = tool_call.get("args") or {}
+    is_subagent = detect_subagent_or_swarm_worker(payload)
     session = load_session(conv_id, data_dir=data_dir)
     overrides = session.get("turnOverrides") or {}
 
@@ -471,16 +531,19 @@ def _handle_pre_tool_use(
                 append_audit("PreToolUse", danger_mode, reason, conv_id, tool_name, data_dir)
                 return {"decision": danger_mode, "reason": reason}
 
-        # 只读覆写 / 熔断锁 / Plan 锁生效时，终端仅放行只读排查与测试验证命令，封堵经由 shell 写文件绕过
+        # 只读覆写 / 熔断锁 / Plan 锁生效时（仅主会话），终端仅放行只读排查与测试验证命令
         plan_locked = bool(
-            config.get("planApprovalGuard", True)
+            not is_subagent
+            and config.get("planApprovalGuard", True)
             and session.get("planLockActive")
             and not session.get("planApproved")
             and not overrides.get("skipApproval")
         )
         if (
-            overrides.get("readOnlyOnly") or session.get("circuitBreakerTripped") or plan_locked
-        ) and not is_lock_safe_command(cmd, config):
+            not is_subagent
+            and (overrides.get("readOnlyOnly") or session.get("circuitBreakerTripped") or plan_locked)
+            and not is_lock_safe_command(cmd, config)
+        ):
             if overrides.get("readOnlyOnly"):
                 reason = "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，终端仅允许只读排查或测试命令。"
                 decision = "deny"
@@ -496,14 +559,29 @@ def _handle_pre_tool_use(
             append_audit("PreToolUse", decision, reason, conv_id, tool_name, data_dir)
             return {"decision": decision, "reason": reason}
 
-    # 3. 写文件工具的只读覆写 / 熔断锁 / Plan 审批锁 / 工作区边界守卫
+    # 2.5 硬拦截 exit_plan_mode 防只读 Plan Mode 偷跑（仅主会话）
+    if tool_name == "exit_plan_mode" and not is_subagent:
+        if (
+            config.get("planApprovalGuard", True)
+            and session.get("planLockActive")
+            and not session.get("planApproved")
+            and not overrides.get("skipApproval")
+        ):
+            reason = (
+                "[AGY Pilot Plan 守卫] 计划尚未获得用户明确批准，已禁止调用 exit_plan_mode 跳过审批。"
+                "请先在对话正文中输出完整计划并等待用户回复批准。"
+            )
+            append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
+            return {"decision": "deny", "reason": reason}
+
+    # 3. 写文件工具的只读覆写 / 熔断锁 / Plan 审批锁（主会话）与自保护 / 工作区边界守卫（全会话）
     if tool_name in FILE_WRITE_TOOLS:
-        if overrides.get("readOnlyOnly"):
+        if not is_subagent and overrides.get("readOnlyOnly"):
             reason = "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，已拦截文件写入。"
             append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
             return {"decision": "deny", "reason": reason}
 
-        if session.get("circuitBreakerTripped"):
+        if not is_subagent and session.get("circuitBreakerTripped"):
             reason = (
                 "[AGY Pilot 熔断锁] 连续失败次数已达上限，当前禁止继续盲改代码。"
                 "请先只读排查根因并向用户汇报方案。"
@@ -512,7 +590,8 @@ def _handle_pre_tool_use(
             return {"decision": "deny", "reason": reason}
 
         if (
-            config.get("planApprovalGuard", True)
+            not is_subagent
+            and config.get("planApprovalGuard", True)
             and session.get("planLockActive")
             and not session.get("planApproved")
             and not overrides.get("skipApproval")
@@ -552,8 +631,8 @@ def _handle_pre_tool_use(
                 append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
                 return {"decision": "ask", "reason": reason}
 
-    # 3.5 省额保缓存模式下对自动派发子 Agent / 工作流执行确定性确认门禁
-    if tool_name in SUBAGENT_DISPATCH_TOOLS and _effective_quota_saver(config, session):
+    # 3.5 省额保缓存模式下对自动派发子 Agent / 工作流执行确定性确认门禁（仅主会话）
+    if not is_subagent and tool_name in SUBAGENT_DISPATCH_TOOLS and _effective_quota_saver(config, session):
         reason = (
             "[AGY Pilot 省额保缓存] 当前已开启省额保缓存模式，派发子 Agent/工作流将触发独立冷启动与更高配额消耗，请确认是否继续。"
         )
@@ -572,18 +651,45 @@ def _handle_pre_tool_use(
 def _handle_post_tool_use(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
-    """纯本地加锁更新会话源码修改、测试状态与失败熔断计数。"""
+    """纯本地加锁更新会话源码修改、测试状态、反削弱断言审计与失败熔断计数（子 Agent 自动跳过）。"""
+    if detect_subagent_or_swarm_worker(payload):
+        return {}
     conv_id = payload.get("conversationId")
     tool_call = payload.get("toolCall") or {}
     tool_name = normalize_tool_name(tool_call.get("name"))
     args = tool_call.get("args") or {}
     error = str(payload.get("error") or "").strip()
+    transcript_path = resolve_transcript_path(payload)
+    raw_step_idx = payload.get("stepIdx") if "stepIdx" in payload else payload.get("step_idx")
+    step_idx = raw_step_idx if isinstance(raw_step_idx, int) else None
+    # 当宿主省略 PostToolUse 的 error 字段时，高速尾读 transcript.jsonl 对账真实退出码
+    if tool_name == "run_command" and not error and transcript_path:
+        inferred_err = resolve_tool_outcome_from_transcript(transcript_path, step_idx)
+        if inferred_err:
+            error = inferred_err
+
+    weakening_audit: dict[str, Any] | None = None
+    if tool_name in FILE_WRITE_TOOLS and not error:
+        weakening_audit = detect_test_assertion_weakening(tool_name, args)
+
     breaker_triggered = False
+    weakening_recorded = False
     threshold = int(config.get("circuitBreakerThreshold") or 3)
 
     def _mutate(session: dict[str, Any]) -> bool:
-        nonlocal breaker_triggered
+        nonlocal breaker_triggered, weakening_recorded
         changed = False
+        overrides = session.get("turnOverrides") or {}
+
+        if tool_name in FILE_WRITE_TOOLS or tool_name == "run_command" or tool_name == "invoke_subagent":
+            session["totalActionCount"] = int(session.get("totalActionCount") or 0) + 1
+            changed = True
+
+        if tool_name == "invoke_subagent" and not error:
+            sub_type = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
+            if sub_type in ("research", "pilot-reviewer"):
+                session["postPlanReviewDone"] = True
+                changed = True
 
         if tool_name in FILE_WRITE_TOOLS and not error:
             edited = list(session.get("editedSourceFiles") or [])
@@ -601,6 +707,14 @@ def _handle_post_tool_use(
                     changed = True
             session["editedSourceFiles"] = edited
             session["sessionEditedFiles"] = sess_edited[-SESSION_EDITED_FILES_CAP:]
+
+            if weakening_audit and not overrides.get("allowTestWeakening"):
+                existing = list(session.get("testWeakeningEvents") or [])
+                existing.append(weakening_audit)
+                session["testWeakeningEvents"] = existing[-10:]
+                session["testWeakeningPrompted"] = False
+                weakening_recorded = True
+                changed = True
 
         elif tool_name == "run_command":
             cmd = extract_command_line(args)
@@ -625,6 +739,7 @@ def _handle_post_tool_use(
                         session["lastTestPassed"] = True
                         session["lastTestCmd"] = cmd[:160]
                         session["dirtySinceLastTest"] = False
+                        session["compactCarryoverDirty"] = False
                         session["editFailCycles"] = 0
                         session["sessionLastTestPassed"] = True
                         session["sessionLastTestCmd"] = cmd[:160]
@@ -645,6 +760,16 @@ def _handle_post_tool_use(
         return changed
 
     update_session(conv_id, _mutate, data_dir=data_dir)
+    if weakening_recorded and weakening_audit:
+        files_str = ", ".join(weakening_audit.get("files") or [])
+        append_audit(
+            "PostToolUse",
+            "ask",
+            f"[AGY Pilot 反削弱断言审计] 检测到测试文件 ({files_str}) 净增 skip={weakening_audit['addedSkip']} / 净减断言={weakening_audit['droppedAssert']}",
+            conv_id,
+            tool_name,
+            data_dir,
+        )
     if breaker_triggered:
         append_audit(
             "PostToolUse",
@@ -660,7 +785,9 @@ def _handle_post_tool_use(
 def _handle_stop(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
-    """在 Agent 准备结束当前回合时，判定是否拦截并拉回修复或执行交付门禁。"""
+    """在 Agent 准备结束当前回合时，执行安全刹车、反削弱核验、自动重试、交付门禁与独立盲审核验。"""
+    if detect_subagent_or_swarm_worker(payload):
+        return {}
     termination_reason = str(payload.get("terminationReason") or "")
     if termination_reason in STOP_ALLOW_REASONS:
         return {}
@@ -669,6 +796,16 @@ def _handle_stop(
         return {}
 
     conv_id = payload.get("conversationId")
+    transcript_path = resolve_transcript_path(payload)
+    brakes = inspect_stop_brakes(transcript_path)
+    # 刹车 1：命中 429 / RESOURCE_EXHAUSTED 限流时立刻放行，绝不火上浇油重试
+    if brakes.get("rateLimited"):
+        append_audit("Stop", "allow", "[AGY Pilot 限流刹车] 检测到 429 / RESOURCE_EXHAUSTED，停止自动拉回", conv_id, "", data_dir)
+        return {}
+    # 刹车 2：原生 /goal 或 /swarm 自治循环活跃时让位，不与宿主抢控制权
+    if brakes.get("nativeGoalActive") or brakes.get("nativeSwarmActive"):
+        return {}
+
     continuation_active = bool(
         payload.get("continuation_active") or payload.get("continuationActive")
     )
@@ -688,6 +825,7 @@ def _handle_stop(
         if session.get("circuitBreakerTripped"):
             if not session.get("breakerPrompted"):
                 session["breakerPrompted"] = True
+                session["lastStopActionCount"] = int(session.get("totalActionCount") or 0)
                 decision_payload = {
                     "decision": "continue",
                     "reason": (
@@ -698,8 +836,40 @@ def _handle_stop(
                 return True
             return False
 
-        # 仅在当前回合确实修改了源码时才触发测试重试或交付门禁
-        if not session.get("editedSourceFiles"):
+        # 刹车 3（无进展刹车）：上一次 Stop 拉回后未产生任何新编辑或命令动作，说明模型可能在向用户提问，直接放行
+        total_actions = int(session.get("totalActionCount") or 0)
+        last_stop_actions = int(session.get("lastStopActionCount") if session.get("lastStopActionCount") is not None else -1)
+        if last_stop_actions >= 0 and total_actions <= last_stop_actions:
+            return False
+
+        # 2. Hunk 级反削弱断言审计：检测到未豁免的 skip 净增或断言净减 -> 拉回质询一次
+        weak_events = list(session.get("testWeakeningEvents") or [])
+        if weak_events and not overrides.get("allowTestWeakening") and not session.get("testWeakeningPrompted"):
+            session["testWeakeningPrompted"] = True
+            session["lastStopActionCount"] = total_actions
+            files_set: list[str] = []
+            total_skip = 0
+            total_drop = 0
+            for item in weak_events:
+                total_skip += int(item.get("addedSkip") or 0)
+                total_drop += int(item.get("droppedAssert") or 0)
+                for fn in item.get("files") or []:
+                    if fn not in files_set:
+                        files_set.append(fn)
+            reason = (
+                f"[AGY Pilot 反削弱断言核验] 检测到对测试文件（{', '.join(files_set[:5])}）的修改存在"
+                f"净增跳过标记 {total_skip} 处、净减少断言 {total_drop} 处。"
+                "请核查并恢复被削弱的测试断言，或向用户明确说明删除/跳过的正当理由后再结束。"
+            )
+            decision_payload = {"decision": "continue", "reason": reason}
+            audit_reason = reason
+            return True
+
+        has_source_edits = bool(session.get("editedSourceFiles"))
+        carryover_dirty = bool(session.get("compactCarryoverDirty"))
+
+        # 仅在当前回合确实修改了源码（或存在跨 /compact 延续的未验证源码修改）时触发测试门禁
+        if not has_source_edits and not carryover_dirty:
             return False
 
         effective_max = int(
@@ -714,9 +884,10 @@ def _handle_stop(
         if continuation_active and effective_max <= 0:
             return False
 
-        # 2. 最近一次测试失败 -> 拉回自动修复
+        # 3. 最近一次测试失败 -> 拉回自动修复
         if session.get("lastTestPassed") is False:
             session["retryCount"] = current_retries + 1
+            session["lastStopActionCount"] = total_actions
             reason = (
                 f"[AGY Pilot 自动重试 {session['retryCount']}/{effective_max}] "
                 "最近一次测试/校验尚未通过，请继续定位报错根因并修复后再结束。"
@@ -725,14 +896,34 @@ def _handle_stop(
             audit_reason = reason
             return True
 
-        # 3. 开启交付测试门禁且改完源码后尚未跑过验证 -> 拉回补跑验证
-        if config.get("deliveryTestGate") and session.get("dirtySinceLastTest"):
+        # 4. 开启交付测试门禁且改完源码（含跨 /compact 延续）后尚未跑通验证 -> 拉回补跑验证
+        if config.get("deliveryTestGate") and (session.get("dirtySinceLastTest") or carryover_dirty):
             session["retryCount"] = current_retries + 1
+            session["lastStopActionCount"] = total_actions
             custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
             cmd_hint = f"（建议执行 `{custom_cmd}`）" if custom_cmd else ""
             reason = (
                 f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
                 f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{cmd_hint}，请补跑验证后再交付。"
+            )
+            decision_payload = {"decision": "continue", "reason": reason}
+            audit_reason = reason
+            return True
+
+        # 5. 开启完工独立盲审且本轮在已批准计划下修改了源码、但尚未调起内置 1× research -> 最多补拉 1 次
+        if (
+            config.get("postPlanBlindReview")
+            and session.get("planApproved")
+            and has_source_edits
+            and not session.get("postPlanReviewDone")
+            and not session.get("postPlanReviewPrompted")
+            and not overrides.get("skipPlanReview")
+        ):
+            session["postPlanReviewPrompted"] = True
+            session["lastStopActionCount"] = total_actions
+            reason = (
+                "[AGY Pilot 完工独立盲审] 已开启批准计划完工独立盲审：请先派发 1 轮内置只读 1× `research` 子 Agent，"
+                "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（含跨文件引用方核查），再向用户汇报最终结果。"
             )
             decision_payload = {"decision": "continue", "reason": reason}
             audit_reason = reason

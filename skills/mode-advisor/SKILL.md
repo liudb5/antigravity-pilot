@@ -25,7 +25,7 @@ description: Antigravity 全模式决策矩阵与选型指南。当用户不确�
 ## 2. 模型选型、Orchestrator 与缓存平衡准则
 
 1. **按需选档，慎全程挂 `xhigh`**：免费版默认 `Gemini 4 Hydrogen`；Pro/Ultra/Enterprise 日常开发优先用 **`Orchestrator`（`Neon High` 规划 + `Hydrogen` 执行）** 或 `Neon Low/Medium`（实测 `Neon Low` 有时比 `Hydrogen Medium` 更省额），把 `xhigh` 留给架构攻坚与疑难故障；避免同一会话中途频切模型/档位击穿 Prompt Cache。
-2. **省额保缓存与确定性门禁**：重度迭代锁死主力模型吃满缓存，临时只读追问用 `/btw`（终端报错选区按 `Cmd+E` 直问）；开启「省额保缓存模式」后，`PreToolUse` 会对自动派发子 Agent/工作流弹窗确认。
+2. **省额保缓存与 6 维 ROI 轻执行门控**：重度迭代锁死主力模型吃满缓存，临时追问用 `/btw`（终端选区按 `Cmd+E`）；开启「省额保缓存模式」时 `PreToolUse` 对子 Agent 弹窗确认。独立高思考会话若需「强规划 · 轻执行」委派内置 1× `self (flash/flash_lite)`（避开自定义子 Agent 4× 倍率），须通过 6 维门控：自动跳过原生 Orchestrator / 微调小改 / 紧耦合排错；多文件大任务可直派；单文件仅在 XHigh ≥60k 或常规 ≥100k、同价窗口 ≥120k 时隔离委派，并附 `OWNS`/`DONE_WHEN` 与 2 次失败熔断。
 3. **高效组合与回退**：复杂需求优先 `/plan /grill-me <需求>` 组合对齐再动码；改偏用 `Esc` 打断并 `/rewind`（App `Revert`）回退，探索性方案先 `/fork` 试错再 `/resume`；跨目录任务用 Multi-folder Project；本地工具链留在 **This Computer / Remote Control**，离线长跑与合盖定时任务切 **Remote Agents**。
 4. **长会话与定期体检**：`v2.37+` 轻量续接可拖拽历史对话 `@mention`；CLI 配合 `agy usage --json` 与 `AGY_CLI_AUTO_COMPACT_OVERRIDE=80%`；每周运行 `pilot_cli.py --weekly-audit`（或面板「立即体检」）复盘缓存率与报错热点。
 
@@ -47,5 +47,5 @@ description: Antigravity 全模式决策矩阵与选型指南。当用户不确�
 
 ## 5. 本地 Hook 自然语言覆写口令速查
 
-- **单轮有效**：`跳过测试` / `skip tests`、`最多重试 N 次` / `这次不用重试`、`只看别改` / `read only`、`跳过审批` / `直接改` / `skip approval`、`同意，按计划执行`、`解除熔断` / `unlock breaker`
+- **单轮有效**：`跳过测试` / `skip tests`、`最多重试 N 次` / `这次不用重试`、`只看别改` / `read only`、`跳过审批` / `直接改`、`同意，按计划执行`、`解除熔断`、`跳过计划审查`、`允许删改断言`
 - **本会话生效**：`开启下一条预测` / `关闭下一条预测`（`enable/disable predictions`）、`开启省额模式` / `关闭省额模式`（`enable/disable quota saver`）

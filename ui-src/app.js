@@ -362,10 +362,16 @@ function renderDashboard(data, { showActionToast = true } = {}) {
   if (predEl) predEl.checked = Boolean(cfg.nextPromptPredictions);
   const quotaEl = document.getElementById('cfg-quotaSaverMode');
   if (quotaEl) quotaEl.checked = Boolean(cfg.quotaSaverMode);
+  const builtinEl = document.getElementById('cfg-preferBuiltinSubagents');
+  if (builtinEl) builtinEl.checked = cfg.preferBuiltinSubagents !== false;
   const planEl = document.getElementById('cfg-planApprovalGuard');
   if (planEl) planEl.checked = Boolean(cfg.planApprovalGuard);
   const gateEl = document.getElementById('cfg-deliveryTestGate');
   if (gateEl) gateEl.checked = Boolean(cfg.deliveryTestGate);
+  const prePlanEl = document.getElementById('cfg-prePlanReview');
+  if (prePlanEl) prePlanEl.checked = Boolean(cfg.prePlanReview);
+  const postPlanEl = document.getElementById('cfg-postPlanBlindReview');
+  if (postPlanEl) postPlanEl.checked = Boolean(cfg.postPlanBlindReview);
 
   const retriesEl = document.getElementById('cfg-maxRetries');
   if (retriesEl) retriesEl.value = String(cfg.maxRetries ?? 3);
@@ -656,6 +662,33 @@ function bindEvents() {
   document.getElementById('cfg-deliveryTestGate')?.addEventListener('change', async (e) => {
     const enabled = Boolean(e.target.checked);
     const ok = await updateConfig({ deliveryTestGate: enabled });
+    if (!ok) e.target.checked = !enabled;
+  });
+
+  document.getElementById('cfg-preferBuiltinSubagents')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await updateConfig(
+      { preferBuiltinSubagents: enabled },
+      enabled ? '已开启内置 1× 子 Agent 优先' : '已允许直接派发自定义 pilot-* 专家'
+    );
+    if (!ok) e.target.checked = !enabled;
+  });
+
+  document.getElementById('cfg-prePlanReview')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await updateConfig(
+      { prePlanReview: enabled },
+      enabled ? '已开启写前计划冷审（1× research）' : '已关闭写前计划冷审'
+    );
+    if (!ok) e.target.checked = !enabled;
+  });
+
+  document.getElementById('cfg-postPlanBlindReview')?.addEventListener('change', async (e) => {
+    const enabled = Boolean(e.target.checked);
+    const ok = await updateConfig(
+      { postPlanBlindReview: enabled },
+      enabled ? '已开启完工独立盲审（Plan-vs-Diff）' : '已关闭完工独立盲审'
+    );
     if (!ok) e.target.checked = !enabled;
   });
 
