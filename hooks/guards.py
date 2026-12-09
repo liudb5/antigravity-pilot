@@ -741,12 +741,13 @@ def has_masked_exit_code(cmd: str) -> bool:
 
 
 def is_readonly_shell_command(cmd: str) -> bool:
-    """判断终端命令是否全部由只读排查命令组成（不含写入重定向或写入型参数）。"""
-    if not cmd or _has_unquoted_redirect(cmd):
+    """判断终端命令是否全部由只读排查命令组成（允许 2>&1 与 >/dev/null 无害重定向，排除写入型参数）。"""
+    if not cmd or "`" in cmd or "$(" in cmd or "<(" in cmd or ">(" in cmd:
         return False
-    if "`" in cmd or "$(" in cmd:
+    stripped = _HARMLESS_REDIRECT_RE.sub(" ", cmd)
+    if _has_unquoted_redirect(stripped):
         return False
-    segments = _split_shell_segments(cmd)
+    segments = _split_shell_segments(stripped)
     if not segments:
         return False
     for seg in segments:
@@ -779,8 +780,10 @@ def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
     return False
 
 
-# 锁内放行时允许剥离的无害重定向（2>&1、>/dev/null）
-_HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d+|\d*>\s*/dev/null")
+# 锁内放行时允许剥离的无害重定向（2>&1、>/dev/null、&>/dev/null，严格限定边界防 >/dev/null.evil 绕过）
+_HARMLESS_REDIRECT_RE = re.compile(
+    r"(?<!>)(?:&>\s*/dev/null|\d*>&\d+|\d*>\s*/dev/null)(?=$|\s|[;|&)])"
+)
 
 
 def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
@@ -1029,7 +1032,11 @@ def estimate_turn_mode(
     text = str(user_text or "").strip()
     lower = text.lower()
 
-    if session.get("circuitBreakerTripped") or re.search(
+    breaker_tripped = bool(
+        session.get("circuitBreakerTripped")
+        and config.get("circuitBreakerMode", "force_ask") != "off"
+    )
+    if breaker_tripped or re.search(
         r"(死锁|竞态|内存泄漏|死循环|崩溃根因|deadlock|race\s+condition|memory\s+leak|\boom\b)",
         lower,
     ):

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from hooks.config import atomic_write_json, file_lock, resolve_data_dir
+from hooks.config import atomic_write_json, file_lock, load_config, resolve_data_dir
 
 MAX_AUDIT_LINES = 100
 SESSION_TTL_SECONDS = 7 * 24 * 3600
@@ -31,6 +31,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "planApproved": False,
     "circuitBreakerTripped": False,
     "breakerPrompted": False,
+    "breakerAskTriggered": False,
+    "pendingBreakerUnlockCallIds": [],
     "turnOverrides": {},
     "lastTurnInputHash": "",
     "lastTurnInitialSteps": None,
@@ -160,6 +162,8 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
                     continue
                 data["circuitBreakerTripped"] = False
                 data["breakerPrompted"] = False
+                data["breakerAskTriggered"] = False
+                data["pendingBreakerUnlockCallIds"] = []
                 data["consecutiveCmdFailures"] = 0
                 data["editFailCycles"] = 0
                 data["planLockActive"] = False
@@ -168,6 +172,42 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
                 data["testWeakeningPrompted"] = False
                 data["postPlanReviewPrompted"] = False
                 data["lastStopActionCount"] = -1
+                data["updatedAt"] = time.time()
+                atomic_write_json(path, data)
+                count += 1
+            except (OSError, ValueError):
+                continue
+    return count
+
+
+def clear_circuit_breaker_locks(data_dir: str | Path | None = None) -> int:
+    """清除全部活跃会话的熔断锁状态（保留 Plan 锁），用于将 circuitBreakerMode 切换为 off 时同步生效。"""
+    resolved_dir = resolve_data_dir(data_dir)
+    sessions_dir = resolved_dir / "sessions"
+    if not sessions_dir.is_dir():
+        return 0
+
+    count = 0
+    for path in sessions_dir.glob("*.json"):
+        if not path.is_file():
+            continue
+        with file_lock(_session_lock_path(resolved_dir, path.stem)):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if not (
+                    data.get("circuitBreakerTripped")
+                    or data.get("breakerAskTriggered")
+                    or data.get("pendingBreakerUnlockCallIds")
+                ):
+                    continue
+                data["circuitBreakerTripped"] = False
+                data["breakerPrompted"] = False
+                data["breakerAskTriggered"] = False
+                data["pendingBreakerUnlockCallIds"] = []
+                data["consecutiveCmdFailures"] = 0
+                data["editFailCycles"] = 0
                 data["updatedAt"] = time.time()
                 atomic_write_json(path, data)
                 count += 1
@@ -352,8 +392,11 @@ def compute_stats(data_dir: str | Path | None = None) -> dict[str, int]:
             stats["retryCount"] += 1
         elif action == "circuit_breaker":
             stats["breakerCount"] += 1
+    breaker_enabled = load_config(data_dir=data_dir).get("circuitBreakerMode", "force_ask") != "off"
     for sess in sessions:
-        if sess.get("circuitBreakerTripped") or sess.get("planLockActive"):
+        breaker_locked = bool(breaker_enabled and sess.get("circuitBreakerTripped"))
+        plan_locked = bool(sess.get("planLockActive") and not sess.get("planApproved"))
+        if breaker_locked or plan_locked:
             stats["lockedSessions"] += 1
     return stats
 
@@ -426,14 +469,14 @@ def build_session_handoff_markdown(
     edited_raw = session.get("sessionEditedFiles") or session.get("editedSourceFiles") or []
     edited_files = [str(p) for p in edited_raw if isinstance(p, str) and _is_safe_handoff_path(p)]
     shown_files = edited_files[:30]
-    locked = bool(
-        session.get("circuitBreakerTripped")
-        or (session.get("planLockActive") and not session.get("planApproved"))
-    )
+    breaker_enabled = load_config(data_dir=resolved_dir).get("circuitBreakerMode", "force_ask") != "off"
+    breaker_locked = bool(breaker_enabled and session.get("circuitBreakerTripped"))
+    plan_locked = bool(session.get("planLockActive") and not session.get("planApproved"))
+    locked = bool(breaker_locked or plan_locked)
     lock_desc = "正常"
-    if session.get("circuitBreakerTripped"):
-        lock_desc = "熔断锁定（仅允许只读排查）"
-    elif session.get("planLockActive") and not session.get("planApproved"):
+    if breaker_locked:
+        lock_desc = "熔断锁定（待弹窗确认或手动解锁）"
+    elif plan_locked:
         lock_desc = "Plan 待审批锁"
 
     # 优先读取会话级累计测试状态，兼容旧版本仅有单轮字段的会话文件

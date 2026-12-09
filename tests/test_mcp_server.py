@@ -54,6 +54,7 @@ class TestMcpStdioServer(unittest.TestCase):
                                 "deliveryTestGate": True,
                                 "nextPromptPredictions": True,
                                 "quotaSaverMode": True,
+                                "circuitBreakerMode": "deny",
                             }
                         },
                     },
@@ -99,18 +100,23 @@ class TestMcpStdioServer(unittest.TestCase):
             self.assertIn("AGY Pilot", html_content)
             self.assertIn("cfg-nextPromptPredictions", html_content)
             self.assertIn("cfg-quotaSaverMode", html_content)
+            self.assertIn("cfg-circuitBreakerMode", html_content)
+            self.assertIn("breaker_unlocked", html_content)
 
             open_summary = json.loads(by_id[5]["result"]["content"][0]["text"])
             self.assertIn("quotaSaverMode", open_summary)
             self.assertFalse(open_summary["quotaSaverMode"])
+            self.assertEqual(open_summary["circuitBreakerMode"], "force_ask")
 
             open_res = by_id[5]["result"]["structuredContent"]
             self.assertEqual(open_res["config"]["maxRetries"], 3)
+            self.assertEqual(open_res["config"]["circuitBreakerMode"], "force_ask")
             self.assertFalse(open_res["config"]["nextPromptPredictions"])
             self.assertFalse(open_res["config"]["quotaSaverMode"])
 
             upd_res = by_id[6]["result"]["structuredContent"]
             self.assertEqual(upd_res["config"]["maxRetries"], 7)
+            self.assertEqual(upd_res["config"]["circuitBreakerMode"], "deny")
             self.assertTrue(upd_res["config"]["deliveryTestGate"])
             self.assertTrue(upd_res["config"]["nextPromptPredictions"])
             self.assertTrue(upd_res["config"]["quotaSaverMode"])
@@ -413,6 +419,7 @@ class TestMcpStdioServer(unittest.TestCase):
         self.assertNotIn("dangerousCommandGuard", tpl)
         self.assertIn("deliveryTestCmd", tpl)
         self.assertIn("sensitivePathAllowlist", tpl)
+        self.assertEqual(tpl["circuitBreakerMode"], "force_ask")
         self.assertTrue(tpl["preferBuiltinSubagents"])
         self.assertFalse(tpl["prePlanReview"])
         self.assertFalse(tpl["postPlanBlindReview"])
@@ -561,6 +568,66 @@ class TestMcpStdioServer(unittest.TestCase):
             self.assertIn("cfg-preferBuiltinSubagents", panel_html)
             self.assertIn("cfg-prePlanReview", panel_html)
             self.assertIn("cfg-postPlanBlindReview", panel_html)
+
+    def test_circuit_breaker_mode_off_clears_breaker_locks_preserves_plan_lock(self) -> None:
+        """MCP 面板与 CLI 将 circuitBreakerMode 切换为 off 时应同步清理熔断锁并保留 Plan 锁。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s1 = load_session("conv-brk-only", data_dir=tmpdir)
+            s1["circuitBreakerTripped"] = True
+            s1["breakerAskTriggered"] = True
+            save_session(s1, data_dir=tmpdir)
+
+            s2 = load_session("conv-plan-and-brk", data_dir=tmpdir)
+            s2["circuitBreakerTripped"] = True
+            s2["planLockActive"] = True
+            s2["planApproved"] = False
+            save_session(s2, data_dir=tmpdir)
+
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "pilot_update_config",
+                    "arguments": {"patch": {"circuitBreakerMode": "off"}},
+                },
+            }
+            proc = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "mcp" / "server.py"), "--data-dir", tmpdir],
+                input=json.dumps(req) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            sc = json.loads(proc.stdout.strip())["result"]["structuredContent"]
+            self.assertEqual(sc["config"]["circuitBreakerMode"], "off")
+            # 仅剩 conv-plan-and-brk 的 Plan 锁计入 lockedSessions
+            self.assertEqual(sc["stats"]["lockedSessions"], 1)
+            self.assertFalse(load_session("conv-brk-only", data_dir=tmpdir)["circuitBreakerTripped"])
+            s2_after = load_session("conv-plan-and-brk", data_dir=tmpdir)
+            self.assertFalse(s2_after["circuitBreakerTripped"])
+            self.assertTrue(s2_after["planLockActive"])
+
+            # 再验证 CLI --set circuitBreakerMode=off 同步清理熔断锁
+            s1_again = load_session("conv-brk-only", data_dir=tmpdir)
+            s1_again["circuitBreakerTripped"] = True
+            save_session(s1_again, data_dir=tmpdir)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(PLUGIN_ROOT / "scripts" / "pilot_cli.py"),
+                    "--data-dir",
+                    tmpdir,
+                    "--set",
+                    "circuitBreakerMode=off",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            self.assertFalse(load_session("conv-brk-only", data_dir=tmpdir)["circuitBreakerTripped"])
 
 
 if __name__ == "__main__":

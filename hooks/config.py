@@ -56,6 +56,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "deliveryTestCmd": "",
     "planApprovalGuard": True,
     "circuitBreakerThreshold": 3,
+    "circuitBreakerMode": "force_ask",
     "privacyGuardMode": "deny",
     "outboundNetworkGuard": "force_ask",
     "dangerousCommandGuard": "force_ask",
@@ -202,7 +203,12 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(raw.get("postPlanBlindReview"), bool):
         cfg["postPlanBlindReview"] = raw["postPlanBlindReview"]
 
-    for guard_key in ("privacyGuardMode", "outboundNetworkGuard", "dangerousCommandGuard"):
+    for guard_key in (
+        "circuitBreakerMode",
+        "privacyGuardMode",
+        "outboundNetworkGuard",
+        "dangerousCommandGuard",
+    ):
         if raw.get(guard_key) in VALID_GUARD_MODES:
             cfg[guard_key] = raw[guard_key]
 
@@ -221,6 +227,7 @@ _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "accountTier": VALID_ACCOUNT_TIERS,
     "routingBadgeMode": VALID_BADGE_MODES,
     "hookNoticeMode": VALID_HOOK_NOTICE_MODES,
+    "circuitBreakerMode": VALID_GUARD_MODES,
     "privacyGuardMode": VALID_GUARD_MODES,
     "outboundNetworkGuard": VALID_GUARD_MODES,
     "dangerousCommandGuard": VALID_GUARD_MODES,
@@ -332,6 +339,7 @@ WORKSPACE_SAFE_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "deliveryTestCmd",
         "planApprovalGuard",
         "circuitBreakerThreshold",
+        "circuitBreakerMode",
     }
 )
 
@@ -405,6 +413,10 @@ def load_config(
                     continue
                 if key == "routingMode" and merged.get("routingMode") == "plan_first" and val != "plan_first":
                     continue
+                if key == "circuitBreakerMode":
+                    _rank = {"off": 0, "force_ask": 1, "deny": 2}
+                    if _rank.get(str(val), -1) < _rank.get(str(merged.get("circuitBreakerMode")), 1):
+                        continue
                 if key == "deliveryTestCmd" and isinstance(val, str) and val.strip():
                     from hooks.guards import check_dangerous_command, check_outbound_network  # noqa: PLC0415
 

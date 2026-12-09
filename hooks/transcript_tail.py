@@ -177,7 +177,8 @@ def resolve_tool_outcome_from_transcript(
         if exit_m:
             return f"Command exited with code {exit_m.group(1)}"
         if status == "ERROR":
-            return "tool execution failed (transcript status=ERROR)"
+            snippet = " ".join(content.split()).strip()
+            return snippet[:200] if snippet else "tool execution failed (transcript status=ERROR)"
     return None
 
 

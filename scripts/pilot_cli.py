@@ -24,6 +24,7 @@ from hooks.privacy_scanner import run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
     build_session_handoff_markdown,
     clear_audit,
+    clear_circuit_breaker_locks,
     clear_session_predictions_override,
     clear_session_quota_saver_override,
     compute_stats,
@@ -100,6 +101,7 @@ def main() -> int:
             "deliveryTestCmd": "npm test",
             "planApprovalGuard": True,
             "circuitBreakerThreshold": 3,
+            "circuitBreakerMode": "force_ask",
             "sensitivePathAllowlist": [".env.example"],
         }
         sys.stdout.write(json.dumps(team_template, ensure_ascii=False, indent=2) + "\n")
@@ -128,6 +130,8 @@ def main() -> int:
             clear_session_predictions_override(data_dir=data_dir)
         if "quotaSaverMode" in cleaned:
             clear_session_quota_saver_override(data_dir=data_dir)
+        if cleaned.get("circuitBreakerMode") == "off":
+            clear_circuit_breaker_locks(data_dir=data_dir)
         sys.stdout.write(json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
         return 0
 

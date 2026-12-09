@@ -24,6 +24,7 @@ from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa
 from hooks.state import (  # noqa: E402
     build_session_handoff_markdown,
     clear_audit,
+    clear_circuit_breaker_locks,
     clear_session_predictions_override,
     clear_session_quota_saver_override,
     compute_stats,
@@ -65,6 +66,7 @@ class PilotMcpServer:
         if self._cached_privacy is None or refresh_privacy:
             self._cached_privacy = run_privacy_audit(self.plugin_root)
         privacy = self._cached_privacy
+        breaker_enabled = config.get("circuitBreakerMode", "force_ask") != "off"
         return {
             "config": config,
             "stats": stats,
@@ -78,7 +80,7 @@ class PilotMcpServer:
                     "lastTestPassed": s.get("lastTestPassed"),
                     "planLockActive": bool(s.get("planLockActive")),
                     "planApproved": bool(s.get("planApproved")),
-                    "circuitBreakerTripped": bool(s.get("circuitBreakerTripped")),
+                    "circuitBreakerTripped": bool(breaker_enabled and s.get("circuitBreakerTripped")),
                 }
                 for s in sessions
             ],
@@ -214,6 +216,7 @@ class PilotMcpServer:
                 "prePlanReview": dashboard["config"]["prePlanReview"],
                 "postPlanBlindReview": dashboard["config"]["postPlanBlindReview"],
                 "maxRetries": dashboard["config"]["maxRetries"],
+                "circuitBreakerMode": dashboard["config"]["circuitBreakerMode"],
                 "privacyPassed": dashboard["privacy"]["passed"],
             }
             return {
@@ -246,6 +249,8 @@ class PilotMcpServer:
                 clear_session_predictions_override(data_dir=self.data_dir)
             if "quotaSaverMode" in cleaned:
                 clear_session_quota_saver_override(data_dir=self.data_dir)
+            if cleaned.get("circuitBreakerMode") == "off":
+                clear_circuit_breaker_locks(data_dir=self.data_dir)
             dashboard = self.build_dashboard(refresh_privacy=False)
             return {
                 "content": [

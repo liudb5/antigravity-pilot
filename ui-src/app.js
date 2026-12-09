@@ -14,12 +14,19 @@ const ROUTING_MODE_DESC = {
   guard_only: '保留原生对话节奏，仅运行隐私、外传、高危命令与熔断等确定性护栏。',
 };
 
+const BREAKER_MODE_DESC = {
+  force_ask: '连续失败达阈值后，下次写操作强制弹窗确认，点击允许即当场解锁继续当前回合。',
+  deny: '连续失败达阈值后严格锁定写操作，需回复「解除熔断」或在控制面板解锁。',
+  off: '关闭连续失败熔断保护，不再对写操作施加失败计数门禁。',
+};
+
 const ACTION_META = {
   deny: { label: '硬拦截', cls: 'pill-danger', group: 'block' },
   force_ask: { label: '强制确认', cls: 'pill-warn', group: 'block' },
   ask: { label: '边界确认', cls: 'pill-warn', group: 'block' },
   continue: { label: '自动重试', cls: 'pill-ok', group: 'retry' },
-  circuit_breaker: { label: '熔断锁定', cls: 'pill-danger', group: 'breaker' },
+  circuit_breaker: { label: '熔断触发', cls: 'pill-danger', group: 'breaker' },
+  breaker_unlocked: { label: '弹窗解锁', cls: 'pill-ok', group: 'breaker' },
 };
 
 let currentDashboard = null;
@@ -354,6 +361,12 @@ function renderDashboard(data, { showActionToast = true } = {}) {
   syncSegmentValue('cfg-accountTier', cfg.accountTier || 'free');
   syncSegmentValue('cfg-routingBadgeMode', cfg.routingBadgeMode || 'all');
   syncSegmentValue('cfg-hookNoticeMode', cfg.hookNoticeMode || 'all');
+  const breakerMode = cfg.circuitBreakerMode || 'force_ask';
+  syncSegmentValue('cfg-circuitBreakerMode', breakerMode);
+  const breakerDescEl = document.getElementById('desc-circuitBreakerMode');
+  if (breakerDescEl) {
+    breakerDescEl.textContent = BREAKER_MODE_DESC[breakerMode] || BREAKER_MODE_DESC.force_ask;
+  }
   syncSegmentValue('cfg-privacyGuardMode', cfg.privacyGuardMode || 'deny');
   syncSegmentValue('cfg-outboundNetworkGuard', cfg.outboundNetworkGuard || 'force_ask');
   syncSegmentValue('cfg-dangerousCommandGuard', cfg.dangerousCommandGuard || 'force_ask');
@@ -613,6 +626,9 @@ function bindEvents() {
       if (key === 'routingMode') {
         const descEl = document.getElementById('desc-routingMode');
         if (descEl) descEl.textContent = ROUTING_MODE_DESC[nextVal] || '';
+      } else if (key === 'circuitBreakerMode') {
+        const descEl = document.getElementById('desc-circuitBreakerMode');
+        if (descEl) descEl.textContent = BREAKER_MODE_DESC[nextVal] || '';
       }
       updateConfig({ [key]: nextVal });
     });

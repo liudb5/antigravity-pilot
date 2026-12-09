@@ -17,7 +17,7 @@
    - **🧭 L1 澄清（等价 `/grill-me`）**：需求模糊或关键约束缺失 → 集中选择题对齐。
    - **🗺️ L2 规划（等价 `/plan`）**：≥ 3 文件或高风险改动 → 先出计划等待批准。
    - **🧩 L3 多 Agent 编排**：自动按 `L1(flash_lite)` / `L2(flash)` / `L3(pro)` / `L4(inherit)` 调度内置 6 大 `pilot-*` 专家子 Agent，严格隔离文件所有权；多文件扇出与分阶段流水线采用 `run_workflow`，超大型并行任务提示切 `/swarm`；只读插问优先引导 `/btw` 保护主缓存。
-   - **🛡️ L4 攻坚与熔断（等价 `/boost` 引导）**：疑难故障或连续失败达到阈值 → 立即锁写切只读诊断。
+   - **🛡️ L4 攻坚与熔断（等价 `/boost` 引导）**：疑难故障或连续失败达到阈值 → 先只读定位根因，默认在下次写操作时通过原生弹窗确认（允许即当场解锁继续当前回合，无需等对话结束再发「解除熔断」；亦可在面板切换为严格硬锁写或关闭）。
    - **执行前实时亮牌 + 最终确认**：需要调用工具时，首轮同步通过 `update_focus` 展示带模式徽章的实时状态条（L2/L3 多步骤配合 `update_steps` 实时步骤清单），避免等到执行结束才知道所选轨道；最终回复首行输出最终确认徽章。
    - **零 Token 实时 Hook 状态条与缓存预警**：通过 Antigravity 原生 `metadata.user_markdown`（`systemMessage: ""`）注入预判模式徽章、单轮口头覆写、锁状态，以及基于 Hook 原生 `modelName` 的 **L0 误挂 `xhigh` 提示与会话中途切模型断缓存预警**，**模型不可见、0 Token 消耗、不破坏 Prompt 缓存**；同时三把写锁的系统提示做了状态指纹去重，避免同回合内重复注入膨胀历史。
 
@@ -25,7 +25,7 @@
    - **隐私防泄密守卫**：默认拦截读取/修改 `.env`（自动放行 `.env.example` 等模板）、`~/.ssh/`、`*.pem`、`*.key`、`*credentials*`、`*secret*`、`~/.aws/`、`~/.kube/`、`~/.docker/`、`~/.netrc`、`~/_netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials` 等敏感路径，支持 `file:///` URI 与 `%XX` 编码绕过还原；`env` / `printenv` / `print(os.environ)` 等整体输出环境变量的命令强制确认。
    - **护栏自保护与工作区防降级**：写文件工具修改 `hooks.json`、`mcp_config.json`、`.agents/agy-pilot.json` 时强制确认；工作区 `.agents/agy-pilot.json` 仅可覆写安全协作项，禁止静默关闭全局护栏或放行家目录凭据。
    - **外传命令与高危命令门禁**：对向非本机目标上传数据的 `curl`/`wget`/`scp`/`rsync`/`nc` 以及 `rm -rf /`、`git push --force`、`git reset --hard` 等命令强制弹窗确认或拦截。
-   - **只读 / 熔断 / Plan 写锁与 `exit_plan_mode` 硬拦截**：完整覆盖 `edit_file`、`write_file` 与新版 **`apply_edits`** 批量编辑；Plan 锁未获批时同步硬拦截 `exit_plan_mode` 防止只读 Plan Mode 偷跑；开启「省额保缓存模式」时对 `invoke_subagent` / `run_workflow` 执行确定性 `ask` 确认；默认开启「内置 1× 子 Agent 优先」（调研/盲审用内置 `research`、轻执行用 `self`，规避自定义子 Agent 4× 倍率）；工作区外写入边界确认引导将常用跨仓目录加入 **Multi-folder Project**。
+   - **只读 / 熔断弹窗确认 / Plan 写锁与 `exit_plan_mode` 硬拦截**：完整覆盖 `edit_file`、`write_file` 与新版 **`apply_edits`** 批量编辑；熔断默认采用 `force_ask` 原生弹窗确认（忽略缓存，允许即在 `PostToolUse` 当场解除熔断继续当前回合，拒绝则保持锁定，且纯只读排查命令如 `rg`/`grep` 无匹配退出码 1 不误累加失败；可选切换为 `deny` 硬锁写或 `off` 关闭）；Plan 锁未获批时同步硬拦截 `exit_plan_mode` 防止只读 Plan Mode 偷跑；开启「省额保缓存模式」时对 `invoke_subagent` / `run_workflow` 执行确定性 `ask` 确认；默认开启「内置 1× 子 Agent 优先」（调研/盲审用内置 `research`、轻执行用 `self`，规避自定义子 Agent 4× 倍率）；工作区外写入边界确认引导将常用跨仓目录加入 **Multi-folder Project**。
    - **宿主深度对账、Hunk 级反削弱断言与 `Stop` 四重安全刹车（v1.3.0 新增）**：
      - **Subagent / Swarm Worker 分层隔离**：隐私/外传/高危安全底线仍保护子 Agent，但路由徽章、Plan 锁与 `Stop` 自动重试对子 Agent 自动放行；自动过滤宿主空闲心跳唤醒；
      - **`PostToolUse` 日志尾读对账**：宿主省略 `error` 字段时，高速尾读 `transcript.jsonl`（尾 256KB）反查真实退出码，杜绝测试失败漏判；

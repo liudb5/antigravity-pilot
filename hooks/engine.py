@@ -59,6 +59,14 @@ from hooks.transcript_tail import (  # noqa: E402
 
 # 会话级累计触达文件上限（防止超长会话状态文件无限增长）
 SESSION_EDITED_FILES_CAP = 200
+# 熔断待确认放行工具调用 ID 保留上限（兼容并行工具调用）
+PENDING_BREAKER_CALL_IDS_CAP = 16
+
+_USER_REJECT_ERROR_RE = re.compile(
+    r"\b(?:user\s+)?(?:denied|rejected|declined|cancell?ed|aborted|not\s+allowed|permission\s+denied)\b"
+    r"|用户拒绝|已拒绝|已取消|拒绝执行",
+    re.IGNORECASE,
+)
 
 STOP_ALLOW_REASONS: frozenset[str] = frozenset(
     {
@@ -70,6 +78,49 @@ STOP_ALLOW_REASONS: frozenset[str] = frozenset(
         "INJECTED_RESPONSE",
     }
 )
+
+
+def _breaker_mode(config: dict[str, Any]) -> str:
+    """获取当前生效的熔断保护方式（force_ask 弹窗确认 / deny 硬锁写 / off 关闭）。"""
+    mode = str(config.get("circuitBreakerMode") or "force_ask")
+    return mode if mode in ("force_ask", "deny", "off") else "force_ask"
+
+
+def _clear_breaker_state(session: dict[str, Any]) -> None:
+    """统一重置熔断锁状态与失败计数。"""
+    session["circuitBreakerTripped"] = False
+    session["breakerPrompted"] = False
+    session["breakerAskTriggered"] = False
+    session["consecutiveCmdFailures"] = 0
+    session["editFailCycles"] = 0
+    session["pendingBreakerUnlockCallIds"] = []
+
+
+def _is_user_rejection_error(error: str | None) -> bool:
+    """识别工具因用户在弹窗中拒绝/取消而产生的错误，防止拒绝操作被误判为放行解锁。"""
+    text = str(error or "").strip()
+    return bool(text and _USER_REJECT_ERROR_RE.search(text))
+
+
+def _record_breaker_ask(conv_id: str | None, tool_call_id: str, data_dir: Path) -> None:
+    """记录已弹出熔断确认框的状态与待放行工具调用 ID，供 PostToolUse 解锁与 Stop 防二次打扰使用。"""
+
+    def _mutate(session: dict[str, Any]) -> bool:
+        changed = False
+        if not session.get("breakerAskTriggered"):
+            session["breakerAskTriggered"] = True
+            changed = True
+        if tool_call_id:
+            pending = [
+                str(cid) for cid in (session.get("pendingBreakerUnlockCallIds") or []) if str(cid)
+            ]
+            if tool_call_id not in pending:
+                pending.append(tool_call_id)
+                session["pendingBreakerUnlockCallIds"] = pending[-PENDING_BREAKER_CALL_IDS_CAP:]
+                changed = True
+        return changed
+
+    update_session(conv_id, _mutate, data_dir=data_dir)
 
 
 def _hash_input(text: str) -> str:
@@ -231,11 +282,15 @@ def _build_pre_invocation_notice(
         tags.append("💰 已关闭省额保缓存")
         has_special_event = True
 
+    breaker_mode = _breaker_mode(config)
     if directives.get("breakerUnlocked"):
         tags.append("🔓 已解除熔断锁")
         has_special_event = True
-    if session.get("circuitBreakerTripped"):
-        tags.append("🛡️ 熔断锁激活（回复「解除熔断」或在面板解锁）")
+    if session.get("circuitBreakerTripped") and breaker_mode != "off":
+        if breaker_mode == "force_ask":
+            tags.append("🛡️ 熔断待确认（下次写操作将弹窗确认解锁，也可回复「解除熔断」）")
+        else:
+            tags.append("🛡️ 熔断锁激活（回复「解除熔断」或在面板解锁）")
         has_special_event = True
     elif session.get("planLockActive") and not session.get("planApproved"):
         tags.append("🗺️ Plan 锁等待批准")
@@ -366,23 +421,25 @@ def _handle_pre_invocation(
             session["lastStopActionCount"] = -1
             session["postPlanReviewDone"] = False
             session["postPlanReviewPrompted"] = False
-            # 熔断锁仅在用户显式解锁（解除熔断 / 批准方案 / 跳过审批）时解除，普通“继续”不会自动解锁
+            # 熔断锁仅在用户显式解锁（解除熔断 / 批准方案 / 跳过审批）或模式关闭时于新回合解除，普通“继续”不会自动解锁
+            breaker_mode = _breaker_mode(config)
             explicit_unlock = bool(
                 directives.get("unlockBreaker")
                 or directives.get("isApproval")
                 or directives.get("skipApproval")
             )
             if session.get("circuitBreakerTripped"):
-                if explicit_unlock:
-                    session["circuitBreakerTripped"] = False
-                    session["breakerPrompted"] = False
-                    session["consecutiveCmdFailures"] = 0
-                    session["editFailCycles"] = 0
+                if breaker_mode == "off":
+                    _clear_breaker_state(session)
+                elif explicit_unlock:
+                    _clear_breaker_state(session)
                     directives["breakerUnlocked"] = True
+                else:
+                    # 仍处于熔断状态的新回合：重置本回合级弹窗/Stop 提示标记，避免上一轮拒绝残留跳过本轮引导
+                    session["breakerAskTriggered"] = False
+                    session["breakerPrompted"] = False
             else:
-                session["breakerPrompted"] = False
-                session["consecutiveCmdFailures"] = 0
-                session["editFailCycles"] = 0
+                _clear_breaker_state(session)
 
             if directives.get("isApproval") or directives.get("skipApproval"):
                 session["planApproved"] = True
@@ -435,20 +492,31 @@ def _handle_pre_invocation(
         messages: list[str] = []
         overrides = session.get("turnOverrides") or {}
         ro_active = bool(overrides.get("readOnlyOnly"))
-        breaker_active = bool(session.get("circuitBreakerTripped"))
+        breaker_mode = _breaker_mode(config)
+        breaker_active = bool(session.get("circuitBreakerTripped") and breaker_mode != "off")
         plan_active = bool(session.get("planLockActive") and not session.get("planApproved"))
         # 锁状态指纹去重：同一回合内锁状态未变时不再重复注入 systemMessage，遵循官方防上下文膨胀建议
-        lock_key = f"{session.get('lastTurnInputHash', '')}|ro={int(ro_active)}|brk={int(breaker_active)}|plan={int(plan_active)}"
+        lock_key = (
+            f"{session.get('lastTurnInputHash', '')}|ro={int(ro_active)}"
+            f"|brk={int(breaker_active)}:{breaker_mode}|plan={int(plan_active)}"
+        )
         if lock_key != session.get("lastInjectedLockKey"):
             session["lastInjectedLockKey"] = lock_key
             session_dirty = True
             if ro_active:
                 messages.append("[AGY Pilot] 本轮已启用只读覆写：严禁修改任何文件，仅输出分析结论。")
             if breaker_active:
-                messages.append(
-                    "[AGY Pilot 熔断中] 写操作（含终端写入命令）已锁定，请切只读视角排查根因并向用户汇报方案；"
-                    "告知用户确认方案后可回复「解除熔断」或「同意，按计划执行」，或在控制面板解锁。"
-                )
+                if breaker_mode == "force_ask":
+                    messages.append(
+                        "[AGY Pilot 熔断确认] 连续失败已达阈值：请先简短只读核查真实根因（切忌盲猜乱改），"
+                        "明确修复方案后请直接发起修改/写入工具调用——本地 Hook 会自动弹出确认框由用户当场决定是否解除熔断并继续"
+                        "（切勿为此提前结束对话等待二次会话）；仅当用户在弹窗中明确拒绝或需多方案选型时，才停写并汇报诊断报告。"
+                    )
+                else:
+                    messages.append(
+                        "[AGY Pilot 熔断中] 写操作（含终端写入命令）已锁定，请切只读视角排查根因并向用户汇报方案；"
+                        "告知用户确认方案后可回复「解除熔断」或「同意，按计划执行」，或在控制面板解锁。"
+                    )
             elif plan_active:
                 plan_msg = "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
                 if config.get("prePlanReview") and not overrides.get("skipPlanReview"):
@@ -478,10 +546,20 @@ def _handle_pre_tool_use(
     conv_id = payload.get("conversationId")
     tool_call = payload.get("toolCall") or {}
     tool_name = normalize_tool_name(tool_call.get("name"))
+    tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
     is_subagent = detect_subagent_or_swarm_worker(payload)
     session = load_session(conv_id, data_dir=data_dir)
     overrides = session.get("turnOverrides") or {}
+    breaker_mode = _breaker_mode(config)
+    breaker_active = bool(
+        not is_subagent and breaker_mode != "off" and session.get("circuitBreakerTripped")
+    )
+    threshold = int(config.get("circuitBreakerThreshold") or 3)
+    fail_count = max(
+        int(session.get("consecutiveCmdFailures") or 0),
+        int(session.get("editFailCycles") or 0),
+    )
 
     # 1. 隐私敏感路径防泄密守卫
     privacy_mode = config.get("privacyGuardMode", "deny")
@@ -541,18 +619,32 @@ def _handle_pre_tool_use(
         )
         if (
             not is_subagent
-            and (overrides.get("readOnlyOnly") or session.get("circuitBreakerTripped") or plan_locked)
+            and (overrides.get("readOnlyOnly") or breaker_active or plan_locked)
             and not is_lock_safe_command(cmd, config)
         ):
             if overrides.get("readOnlyOnly"):
                 reason = "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，终端仅允许只读排查或测试命令。"
                 decision = "deny"
-            elif session.get("circuitBreakerTripped"):
-                reason = (
-                    "[AGY Pilot 熔断锁] 当前仅允许只读排查或测试复现命令，"
-                    "请先向用户汇报根因与方案（用户可回复“解除熔断”后继续）。"
-                )
-                decision = "deny"
+            elif breaker_active:
+                if breaker_mode == "force_ask":
+                    extras: list[str] = []
+                    if plan_locked:
+                        extras.append("当前 Plan 计划亦尚未获批")
+                    if args.get("BypassSandbox") is True or args.get("bypassSandbox") is True:
+                        extras.append("该命令请求出沙箱执行")
+                    extra_hint = f"（注意：{'；'.join(extras)}）" if extras else ""
+                    reason = (
+                        f"[AGY Pilot 熔断确认] 连续失败已达阈值 ({fail_count}/{threshold})，该终端命令可能产生写入或副作用。"
+                        f"点击「允许」将立即解除熔断并继续执行；点击「拒绝」则保持锁定。{extra_hint}"
+                    )
+                    decision = "force_ask"
+                    _record_breaker_ask(conv_id, tool_call_id, data_dir)
+                else:
+                    reason = (
+                        "[AGY Pilot 熔断锁] 当前仅允许只读排查或测试复现命令，"
+                        "请先向用户汇报根因与方案（用户可回复“解除熔断”后继续）。"
+                    )
+                    decision = "deny"
             else:
                 reason = "[AGY Pilot Plan 守卫] 计划尚未获批，该终端命令可能修改文件，请确认是否执行。"
                 decision = "ask"
@@ -574,18 +666,11 @@ def _handle_pre_tool_use(
             append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
             return {"decision": "deny", "reason": reason}
 
-    # 3. 写文件工具的只读覆写 / 熔断锁 / Plan 审批锁（主会话）与自保护 / 工作区边界守卫（全会话）
+    # 3. 写文件工具的只读覆写 / Plan 审批锁 / 熔断守卫（主会话）与自保护 / 工作区边界守卫（全会话）
     if tool_name in FILE_WRITE_TOOLS:
+        paths = extract_file_paths(args)
         if not is_subagent and overrides.get("readOnlyOnly"):
             reason = "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，已拦截文件写入。"
-            append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
-            return {"decision": "deny", "reason": reason}
-
-        if not is_subagent and session.get("circuitBreakerTripped"):
-            reason = (
-                "[AGY Pilot 熔断锁] 连续失败次数已达上限，当前禁止继续盲改代码。"
-                "请先只读排查根因并向用户汇报方案。"
-            )
             append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
             return {"decision": "deny", "reason": reason}
 
@@ -596,8 +681,7 @@ def _handle_pre_tool_use(
             and not session.get("planApproved")
             and not overrides.get("skipApproval")
         ):
-            # 仅在修改非纯文档的源码时强拦截
-            paths = extract_file_paths(args)
+            # 仅在修改非纯文档的源码时强拦截（优先级高于熔断弹窗，防止弹窗放行绕过 Plan 锁）
             if any(is_source_file(p) for p in paths):
                 reason = (
                     "[AGY Pilot Plan 守卫] 计划尚未获得用户批准，已拦截修改源码。"
@@ -606,24 +690,47 @@ def _handle_pre_tool_use(
                 append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
                 return {"decision": "deny", "reason": reason}
 
-        for path_str in extract_file_paths(args):
-            if is_protected_guard_config_path(path_str):
-                reason = "[AGY Pilot 自保护守卫] 目标文件属于护栏或 MCP 配置文件，请确认是否允许修改。"
-                append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
-                return {"decision": "ask", "reason": reason}
-
         workspace_paths = payload.get("workspacePaths")
         cwd_val = payload.get("cwd")
         if not isinstance(workspace_paths, list):
             workspace_paths = [cwd_val] if isinstance(cwd_val, str) and cwd_val else []
         artifact_dir = payload.get("artifactDirectoryPath")
-        for path_str in extract_file_paths(args):
-            if is_outside_workspace(
-                path_str,
-                workspace_paths,
-                artifact_dir if isinstance(artifact_dir, str) else None,
-                cwd=cwd_val if isinstance(cwd_val, str) else None,
-            ):
+        artifact_str = artifact_dir if isinstance(artifact_dir, str) else None
+        cwd_str = cwd_val if isinstance(cwd_val, str) else None
+
+        if breaker_active:
+            if breaker_mode == "force_ask":
+                extras = []
+                if any(is_protected_guard_config_path(p) for p in paths):
+                    extras.append("目标含护栏或 MCP 配置文件")
+                if any(
+                    is_outside_workspace(p, workspace_paths, artifact_str, cwd=cwd_str)
+                    for p in paths
+                ):
+                    extras.append("目标文件位于当前工作区之外")
+                extra_hint = f"（注意：{'；'.join(extras)}）" if extras else ""
+                reason = (
+                    f"[AGY Pilot 熔断确认] 连续失败已达阈值 ({fail_count}/{threshold})，写文件操作已触发熔断保护。"
+                    f"点击「允许」将立即解除熔断并继续执行；点击「拒绝」则保持锁定。{extra_hint}"
+                )
+                _record_breaker_ask(conv_id, tool_call_id, data_dir)
+                append_audit("PreToolUse", "force_ask", reason, conv_id, tool_name, data_dir)
+                return {"decision": "force_ask", "reason": reason}
+            reason = (
+                "[AGY Pilot 熔断锁] 连续失败次数已达上限，当前禁止继续盲改代码。"
+                "请先只读排查根因并向用户汇报方案。"
+            )
+            append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
+            return {"decision": "deny", "reason": reason}
+
+        for path_str in paths:
+            if is_protected_guard_config_path(path_str):
+                reason = "[AGY Pilot 自保护守卫] 目标文件属于护栏或 MCP 配置文件，请确认是否允许修改。"
+                append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
+                return {"decision": "ask", "reason": reason}
+
+        for path_str in paths:
+            if is_outside_workspace(path_str, workspace_paths, artifact_str, cwd=cwd_str):
                 reason = (
                     "[AGY Pilot 边界守卫] 目标文件位于当前工作区之外，请确认是否允许写入"
                     "（常用跨仓目录建议加入 Antigravity Multi-folder Project）。"
@@ -657,6 +764,7 @@ def _handle_post_tool_use(
     conv_id = payload.get("conversationId")
     tool_call = payload.get("toolCall") or {}
     tool_name = normalize_tool_name(tool_call.get("name"))
+    tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
     error = str(payload.get("error") or "").strip()
     transcript_path = resolve_transcript_path(payload)
@@ -672,14 +780,57 @@ def _handle_post_tool_use(
     if tool_name in FILE_WRITE_TOOLS and not error:
         weakening_audit = detect_test_assertion_weakening(tool_name, args)
 
+    breaker_mode = _breaker_mode(config)
     breaker_triggered = False
+    breaker_unlocked = False
     weakening_recorded = False
     threshold = int(config.get("circuitBreakerThreshold") or 3)
+    cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
+    is_write_action = (tool_name in FILE_WRITE_TOOLS) or (
+        tool_name == "run_command" and not is_lock_safe_command(cmd_text, config)
+    )
 
     def _mutate(session: dict[str, Any]) -> bool:
-        nonlocal breaker_triggered, weakening_recorded
+        nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
         changed = False
         overrides = session.get("turnOverrides") or {}
+        rejected_breaker_ask = False
+        effective_write_error = error
+
+        # 若处于熔断状态且本次工具通过弹窗确认放行，则当场解除熔断锁并清零历史失败计数
+        if session.get("circuitBreakerTripped"):
+            if breaker_mode == "off":
+                _clear_breaker_state(session)
+                changed = True
+            else:
+                pending_ids = [
+                    str(cid)
+                    for cid in (session.get("pendingBreakerUnlockCallIds") or [])
+                    if str(cid)
+                ]
+                matched_pending = bool(tool_call_id and tool_call_id in pending_ids)
+                if matched_pending or (breaker_mode == "force_ask" and is_write_action):
+                    if not effective_write_error and tool_name in FILE_WRITE_TOOLS and transcript_path:
+                        inferred_write_err = resolve_tool_outcome_from_transcript(
+                            transcript_path, step_idx
+                        )
+                        if inferred_write_err:
+                            effective_write_error = inferred_write_err
+                    if _is_user_rejection_error(effective_write_error):
+                        # 防御某些宿主在用户拒绝弹窗时仍触发 PostToolUse：绝不误解锁
+                        rejected_breaker_ask = True
+                        if matched_pending:
+                            session["pendingBreakerUnlockCallIds"] = [
+                                cid for cid in pending_ids if cid != tool_call_id
+                            ]
+                            changed = True
+                    else:
+                        _clear_breaker_state(session)
+                        breaker_unlocked = True
+                        changed = True
+
+        if rejected_breaker_ask:
+            return changed
 
         if tool_name in FILE_WRITE_TOOLS or tool_name == "run_command" or tool_name == "invoke_subagent":
             session["totalActionCount"] = int(session.get("totalActionCount") or 0) + 1
@@ -691,7 +842,7 @@ def _handle_post_tool_use(
                 session["postPlanReviewDone"] = True
                 changed = True
 
-        if tool_name in FILE_WRITE_TOOLS and not error:
+        if tool_name in FILE_WRITE_TOOLS and not effective_write_error:
             edited = list(session.get("editedSourceFiles") or [])
             sess_edited = list(session.get("sessionEditedFiles") or [])
             for p in extract_file_paths(args):
@@ -717,11 +868,15 @@ def _handle_post_tool_use(
                 changed = True
 
         elif tool_name == "run_command":
-            cmd = extract_command_line(args)
+            cmd = cmd_text
             is_test = is_test_or_verify_command(cmd, config)
+            is_readonly = is_readonly_shell_command(cmd)
 
             if error:
-                session["consecutiveCmdFailures"] = int(session.get("consecutiveCmdFailures") or 0) + 1
+                # 纯只读排查命令（如 rg/grep 无匹配退出码 1）不计入失败熔断累加
+                if not is_readonly:
+                    session["consecutiveCmdFailures"] = int(session.get("consecutiveCmdFailures") or 0) + 1
+                    changed = True
                 if is_test:
                     session["lastTestPassed"] = False
                     session["lastTestCmd"] = cmd[:160]
@@ -729,7 +884,7 @@ def _handle_post_tool_use(
                     session["sessionLastTestCmd"] = cmd[:160]
                     if session.get("dirtySinceLastTest"):
                         session["editFailCycles"] = int(session.get("editFailCycles") or 0) + 1
-                changed = True
+                    changed = True
             else:
                 if is_test:
                     if has_masked_exit_code(cmd):
@@ -745,21 +900,37 @@ def _handle_post_tool_use(
                         session["sessionLastTestCmd"] = cmd[:160]
                         session["sessionDirtySinceLastTest"] = False
                     changed = True
-                elif not is_readonly_shell_command(cmd):
+                elif not is_readonly:
                     session["consecutiveCmdFailures"] = 0
                     changed = True
 
             if (
-                session["consecutiveCmdFailures"] >= threshold
-                or session["editFailCycles"] >= threshold
-            ) and not session.get("circuitBreakerTripped"):
+                breaker_mode != "off"
+                and (
+                    session["consecutiveCmdFailures"] >= threshold
+                    or session["editFailCycles"] >= threshold
+                )
+                and not session.get("circuitBreakerTripped")
+            ):
                 session["circuitBreakerTripped"] = True
+                session["breakerAskTriggered"] = False
+                session["breakerPrompted"] = False
+                session["pendingBreakerUnlockCallIds"] = []
                 breaker_triggered = True
                 changed = True
 
         return changed
 
     update_session(conv_id, _mutate, data_dir=data_dir)
+    if breaker_unlocked:
+        append_audit(
+            "PostToolUse",
+            "breaker_unlocked",
+            "用户通过弹窗确认放行，已自动解除熔断锁",
+            conv_id,
+            tool_name,
+            data_dir,
+        )
     if weakening_recorded and weakening_audit:
         files_str = ", ".join(weakening_audit.get("files") or [])
         append_audit(
@@ -771,10 +942,15 @@ def _handle_post_tool_use(
             data_dir,
         )
     if breaker_triggered:
+        trigger_msg = (
+            f"连续失败达到阈值 ({threshold})，已触发熔断（下次写操作将弹窗确认解锁）"
+            if breaker_mode == "force_ask"
+            else f"连续失败达到阈值 ({threshold})，已触发只读熔断锁"
+        )
         append_audit(
             "PostToolUse",
             "circuit_breaker",
-            f"连续失败达到阈值 ({threshold})，已触发只读熔断锁",
+            trigger_msg,
             conv_id,
             tool_name,
             data_dir,
@@ -821,17 +997,28 @@ def _handle_stop(
         if overrides.get("skipTests") or overrides.get("readOnlyOnly"):
             return False
 
-        # 1. 若触发熔断：首次拉回要求输出只读根因诊断，已提示过则直接放行停止（避免与写锁死循环）
-        if session.get("circuitBreakerTripped"):
+        # 1. 若触发熔断：弹窗确认模式下若已弹过框（用户拒绝）则直接放行汇报；否则首次拉回提示确认/诊断
+        breaker_mode = _breaker_mode(config)
+        if session.get("circuitBreakerTripped") and breaker_mode != "off":
+            if breaker_mode == "force_ask" and session.get("breakerAskTriggered"):
+                return False
             if not session.get("breakerPrompted"):
                 session["breakerPrompted"] = True
                 session["lastStopActionCount"] = int(session.get("totalActionCount") or 0)
-                decision_payload = {
-                    "decision": "continue",
-                    "reason": (
+                if breaker_mode == "force_ask":
+                    stop_reason = (
+                        "[AGY Pilot 熔断确认] 连续失败次数已触及阈值。"
+                        "请先只读定位真实根因：若已有明确修复方案，可直接发起修改调用触发原生弹窗由用户当场确认解除熔断"
+                        "（无需结束对话等待二次会话）；若无法定位或需用户选型，请清晰汇报诊断与方案后再结束。"
+                    )
+                else:
+                    stop_reason = (
                         "[AGY Pilot 卡死熔断] 连续失败次数已触及阈值，写操作已被锁定。"
                         "请切换只读视角梳理根因与失败点，向用户清晰汇报问题原因和可选方案。"
-                    ),
+                    )
+                decision_payload = {
+                    "decision": "continue",
+                    "reason": stop_reason,
                 }
                 return True
             return False

@@ -253,8 +253,20 @@
               <input id="cfg-circuitBreakerThreshold" class="stepper-input" type="number" min="1" max="20" value="3" />
               <button class="stepper-btn" type="button" data-step-target="cfg-circuitBreakerThreshold" data-step="1" aria-label="增加熔断阈值">+</button>
             </div>
-            <span class="stepper-hint">连续失败锁写</span>
+            <span class="stepper-hint">连续失败触发</span>
           </div>
+        </div>
+
+        <div class="control-block">
+          <div class="control-label-row">
+            <span class="control-label">熔断保护方式</span>
+          </div>
+          <div class="seg-group" id="cfg-circuitBreakerMode" data-config-key="circuitBreakerMode" role="radiogroup" aria-label="熔断保护方式">
+            <button class="seg-btn active" type="button" data-value="force_ask">弹窗确认</button>
+            <button class="seg-btn" type="button" data-value="deny">硬锁写</button>
+            <button class="seg-btn" type="button" data-value="off">关闭</button>
+          </div>
+          <p class="control-desc" id="desc-circuitBreakerMode">连续失败达阈值后，下次写操作强制弹窗确认，点击允许即当场解锁继续当前回合。</p>
         </div>
 
         <div class="control-block">
@@ -431,9 +443,9 @@
           <article class="track-card track-l4">
             <div class="track-head">
               <span class="track-badge">L4 熔断诊断</span>
-              <code class="track-cmd">只读 / /boost</code>
+              <code class="track-cmd">弹窗确认 / /boost</code>
             </div>
-            <p class="track-desc">死锁、竞态或连续失败触及阈值，立即锁写切只读定位根因。</p>
+            <p class="track-desc">死锁、竞态或连续失败触及阈值，先只读定位，写操作强制弹窗确认（允许即当场解锁）。</p>
           </article>
         </div>
       </section>
