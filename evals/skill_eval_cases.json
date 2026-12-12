@@ -54,7 +54,7 @@
       "expectedTrigger": true,
       "prompt": "我们需要并行跑一套架构设计、模块实现和独立 Diff 审查流水线，怎么编排 pilot-* 角色？",
       "rationale": "需要标准三段式多角色流水线与 2-4:1 验收配比规范。",
-      "retireCheckQuestion": "关闭该 Skill 后，模型能否遵循 2-4:1 验收配比和 5 要素自包含简报？"
+      "retireCheckQuestion": "关闭该 Skill 后，模型能否遵循 2-4:1 验收配比和 7 项内容自包含简报？"
     },
     {
       "id": "dispatch-neg-1",
@@ -166,7 +166,7 @@
       "expectedTrigger": true,
       "prompt": "这个对话太长快满上下文了，帮我生成一份结构化交接卡，我开新会话接着做 P2。",
       "rationale": "明确需要生成结构化交接卡跨会话续接。",
-      "retireCheckQuestion": "关闭 session-handoff 后，模型能否自发调用离线交接骨架并严守 5 要素与零凭据红线？"
+      "retireCheckQuestion": "关闭 session-handoff 后，模型能否自发调用离线交接骨架并严守 7 项内容与零凭据红线？"
     },
     {
       "id": "handoff-pos-2",

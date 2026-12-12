@@ -1,6 +1,6 @@
 ---
 name: privacy-audit
-description: 零外联与敏感凭据防泄露本地自检手册。当用户要求验证插件本身是否绝对零外联、排查敏感文件泄露风险或检查工作区隐私护栏配置时使用。不适用：常规业务代码漏洞扫描、第三方依赖安全审计或与 AGY Pilot 隐私护栏无关的开发任务不要加载。
+description: 零外联与敏感凭据防泄露本地自检手册。当用户要求验证插件本身的离线检查结果、排查敏感文件泄露风险或检查工作区隐私护栏配置时使用。不适用：常规业务代码漏洞扫描、第三方依赖安全审计或与 AGY Pilot 隐私护栏无关的开发任务不要加载。
 ---
 
 # 零外联与敏感凭据防泄露自检手册
@@ -13,7 +13,7 @@ description: 零外联与敏感凭据防泄露本地自检手册。当用户要�
   python3 "${PLUGIN_ROOT}/scripts/pilot_cli.py" --privacy-audit
   ```
 - 检查项包括：
-  1. AST 遍历 `hooks/`、`mcp/`、`scripts/` 下全部 `.py` 文件，确认无 `socket`、`urllib`、`http`、`ssl`、`requests`、`httpx`、`aiohttp` 等任何网络库导入。
+  1. AST 遍历 `core/`、`hooks/`、`mcp/`、`scripts/` 下全部 `.py` 文件，确认无 `socket`、`urllib`、`http`、`ssl`、`requests`、`httpx`、`aiohttp` 等任何网络库导入。
   2. 正则检查 `mcp/panel/panel.html`，确认无任何外链脚本、样式、字体、`fetch`、`XMLHttpRequest` 或 `WebSocket`。
   3. 确认面板运行在无 HTTP 端口的 MCP App stdio 模式下，CSP 为最严默认 `default-src 'none'`。
 
