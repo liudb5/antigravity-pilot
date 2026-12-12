@@ -292,7 +292,8 @@ def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
                 return True
         return False
 
-    if pat.startswith("/") and "*" not in pat and "?" not in pat:
+    # 工作区会将白名单展开为绝对路径，Windows 盘符路径也必须按完整路径匹配。
+    if re.match(r"^(?:[A-Za-z]:)?/", pat) and "*" not in pat and "?" not in pat:
         expanded_pat = _expand_norm(pat)
         if expanded_pat.endswith("/"):
             return (path_norm + "/").lower().startswith(expanded_pat.lower())

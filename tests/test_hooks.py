@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hooks.config import load_config, resolve_data_dir, save_config
 from hooks.engine import process_hook_event
-from hooks.guards import parse_turn_directives
+from hooks.guards import is_sensitive_path, parse_turn_directives
 from hooks.state import (
     append_audit,
     build_session_handoff_markdown,
@@ -1074,6 +1074,20 @@ class TestHooksEngine(unittest.TestCase):
         self.assertIs(load_session(conv2, data_dir=self.data_dir)["sessionQuotaSaverOverride"], True)
         self.assertEqual(clear_session_quota_saver_override(data_dir=self.data_dir), 1)
         self.assertIsNone(load_session(conv2, data_dir=self.data_dir)["sessionQuotaSaverOverride"])
+
+    def test_windows_workspace_allowlist_matches_only_the_exact_path(self) -> None:
+        cfg = {
+            "sensitivePathPatterns": ["*.key"],
+            "sensitivePathAllowlist": ["D:/project/tests/mock.key"],
+        }
+        for path in (r"D:\project\tests\mock.key", "d:/project/tests/mock.key",
+                     "file:///D:/project/tests/mock.key"):
+            with self.subTest(path=path):
+                self.assertFalse(is_sensitive_path(path, cfg))
+        for path in (r"C:\project\tests\mock.key", "D:/other/tests/mock.key",
+                     "D:/project/tests/other.key", "tests/mock.key"):
+            with self.subTest(path=path):
+                self.assertTrue(is_sensitive_path(path, cfg))
 
     def test_workspace_config_cannot_downgrade_security_guards(self) -> None:
         """工作区 .agents/agy-pilot.json 不可关闭安全护栏、降级 Plan 锁或注入危险命令/通配白名单。"""
