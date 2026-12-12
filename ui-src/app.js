@@ -99,7 +99,7 @@ function switchTab(targetTab) {
 function renderTagList(containerId, items, configKey) {
   const container = document.getElementById(containerId);
   if (!container) return;
-  container.innerHTML = '';
+  container.replaceChildren();
   if (!items || items.length === 0) {
     const empty = document.createElement('span');
     empty.className = 'control-desc';
@@ -130,7 +130,7 @@ function renderTagList(containerId, items, configKey) {
 function renderSessions(sessions, activeConvId = null) {
   const container = document.getElementById('sessions-list');
   if (!container) return;
-  container.innerHTML = '';
+  container.replaceChildren();
   if (!sessions || sessions.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
@@ -255,7 +255,7 @@ function renderSessions(sessions, activeConvId = null) {
 function renderAuditLogs(logs) {
   const container = document.getElementById('audit-list');
   if (!container) return;
-  container.innerHTML = '';
+  container.replaceChildren();
 
   const filtered = (logs || []).filter((log) => {
     if (currentAuditFilter === 'all') return true;
@@ -391,20 +391,18 @@ function renderDashboard(data, { showActionToast = true } = {}) {
   syncSegmentValue('cfg-outboundNetworkGuard', cfg.outboundNetworkGuard || 'force_ask');
   syncSegmentValue('cfg-dangerousCommandGuard', cfg.dangerousCommandGuard || 'force_ask');
 
-  const predEl = document.getElementById('cfg-nextPromptPredictions');
-  if (predEl) predEl.checked = Boolean(cfg.nextPromptPredictions);
-  const quotaEl = document.getElementById('cfg-quotaSaverMode');
-  if (quotaEl) quotaEl.checked = Boolean(cfg.quotaSaverMode);
-  const builtinEl = document.getElementById('cfg-preferBuiltinSubagents');
-  if (builtinEl) builtinEl.checked = cfg.preferBuiltinSubagents !== false;
-  const planEl = document.getElementById('cfg-planApprovalGuard');
-  if (planEl) planEl.checked = Boolean(cfg.planApprovalGuard);
-  const gateEl = document.getElementById('cfg-deliveryTestGate');
-  if (gateEl) gateEl.checked = Boolean(cfg.deliveryTestGate);
-  const prePlanEl = document.getElementById('cfg-prePlanReview');
-  if (prePlanEl) prePlanEl.checked = Boolean(cfg.prePlanReview);
-  const postPlanEl = document.getElementById('cfg-postPlanBlindReview');
-  if (postPlanEl) postPlanEl.checked = Boolean(cfg.postPlanBlindReview);
+  for (const [key, defaultTrue] of [
+    ['nextPromptPredictions', false],
+    ['quotaSaverMode', false],
+    ['preferBuiltinSubagents', true],
+    ['planApprovalGuard', false],
+    ['deliveryTestGate', false],
+    ['prePlanReview', false],
+    ['postPlanBlindReview', false],
+  ]) {
+    const el = document.getElementById(`cfg-${key}`);
+    if (el) el.checked = defaultTrue ? cfg[key] !== false : Boolean(cfg[key]);
+  }
 
   const retriesEl = document.getElementById('cfg-maxRetries');
   if (retriesEl) retriesEl.value = String(cfg.maxRetries ?? 3);
@@ -705,91 +703,67 @@ function bindEvents() {
   }
 
   // 核心布尔开关
-  document.getElementById('cfg-planApprovalGuard')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig({ planApprovalGuard: enabled });
-    if (!ok) e.target.checked = !enabled;
-  });
+  const toggleBindings = [
+    { key: 'planApprovalGuard' },
+    { key: 'deliveryTestGate' },
+    {
+      key: 'preferBuiltinSubagents',
+      toast: ['已允许直接派发自定义 pilot-* 专家', '已开启内置 1× 子 Agent 优先'],
+    },
+    {
+      key: 'prePlanReview',
+      toast: ['已关闭写前计划冷审', '已开启写前计划冷审（1× research）'],
+    },
+    {
+      key: 'postPlanBlindReview',
+      toast: ['已关闭完工独立盲审', '已开启完工独立盲审（Plan-vs-Diff）'],
+    },
+    {
+      key: 'nextPromptPredictions',
+      toast: ['已关闭下一条消息预测', '已开启下一条消息预测'],
+      hint: [
+        '[AGY Pilot 下一条消息预测] 用户已在控制面板关闭此功能：请停止在回复末尾附加下一条消息建议。',
+        '[AGY Pilot 下一条消息预测] 用户已在控制面板开启此功能：请在每次正式回复末尾附加 2–3 条编号（1/2/3）的下一条消息建议。',
+      ],
+    },
+    {
+      key: 'quotaSaverMode',
+      toast: ['已关闭省额保缓存模式', '已开启省额保缓存模式'],
+      hint: [
+        '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。',
+        '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发插件子 Agent。',
+      ],
+    },
+  ];
+  for (const { key, toast, hint } of toggleBindings) {
+    document.getElementById(`cfg-${key}`)?.addEventListener('change', async (e) => {
+      const enabled = Boolean(e.target.checked);
+      const ok = toast
+        ? await updateConfig({ [key]: enabled }, toast[Number(enabled)])
+        : await updateConfig({ [key]: enabled });
+      if (!ok) {
+        e.target.checked = !enabled;
+        return;
+      }
+      if (hint) await syncContextHint(hint[Number(enabled)]);
+    });
+  }
 
-  document.getElementById('cfg-deliveryTestGate')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig({ deliveryTestGate: enabled });
-    if (!ok) e.target.checked = !enabled;
-  });
-
-  document.getElementById('cfg-preferBuiltinSubagents')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig(
-      { preferBuiltinSubagents: enabled },
-      enabled ? '已开启内置 1× 子 Agent 优先' : '已允许直接派发自定义 pilot-* 专家'
-    );
-    if (!ok) e.target.checked = !enabled;
-  });
-
-  document.getElementById('cfg-prePlanReview')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig(
-      { prePlanReview: enabled },
-      enabled ? '已开启写前计划冷审（1× research）' : '已关闭写前计划冷审'
-    );
-    if (!ok) e.target.checked = !enabled;
-  });
-
-  document.getElementById('cfg-postPlanBlindReview')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig(
-      { postPlanBlindReview: enabled },
-      enabled ? '已开启完工独立盲审（Plan-vs-Diff）' : '已关闭完工独立盲审'
-    );
-    if (!ok) e.target.checked = !enabled;
-  });
-
-  document.getElementById('cfg-nextPromptPredictions')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig(
-      { nextPromptPredictions: enabled },
-      enabled ? '已开启下一条消息预测' : '已关闭下一条消息预测'
-    );
-    if (!ok) {
-      e.target.checked = !enabled;
-      return;
-    }
-    await syncContextHint(
-      enabled
-        ? '[AGY Pilot 下一条消息预测] 用户已在控制面板开启此功能：请在每次正式回复末尾附加 2–3 条编号（1/2/3）的下一条消息建议。'
-        : '[AGY Pilot 下一条消息预测] 用户已在控制面板关闭此功能：请停止在回复末尾附加下一条消息建议。'
-    );
-  });
-
-  document.getElementById('cfg-quotaSaverMode')?.addEventListener('change', async (e) => {
-    const enabled = Boolean(e.target.checked);
-    const ok = await updateConfig(
-      { quotaSaverMode: enabled },
-      enabled ? '已开启省额保缓存模式' : '已关闭省额保缓存模式'
-    );
-    if (!ok) {
-      e.target.checked = !enabled;
-      return;
-    }
-    await syncContextHint(
-      enabled
-        ? '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发插件子 Agent。'
-        : '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。'
-    );
-  });
+  const bindInputSubmit = (inputId, btnId, onSubmit) => {
+    document.getElementById(btnId)?.addEventListener('click', onSubmit);
+    document.getElementById(inputId)?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        onSubmit();
+      }
+    });
+  };
 
   // 自定义交付测试命令
-  const saveTestCmd = () => {
+  bindInputSubmit('cfg-deliveryTestCmd', 'btn-save-test-cmd', () => {
     const val = (document.getElementById('cfg-deliveryTestCmd')?.value || '').trim();
     if (val.includes('[已隐藏]')) return showToast('请移除敏感参数后重新保存', true);
     updateConfig({ deliveryTestCmd: val }, val ? '交付验证命令已保存' : '已恢复自动识别测试命令');
-  };
-  document.getElementById('btn-save-test-cmd')?.addEventListener('click', saveTestCmd);
-  document.getElementById('cfg-deliveryTestCmd')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      saveTestCmd();
-    }
   });
 
   // 敏感路径白名单 / 黑名单
@@ -807,25 +781,12 @@ function bindEvents() {
     input.value = '';
   };
 
-  document.getElementById('btn-add-allow')?.addEventListener('click', () =>
+  bindInputSubmit('input-allow-pattern', 'btn-add-allow', () =>
     addPattern('input-allow-pattern', 'sensitivePathAllowlist')
   );
-  document.getElementById('input-allow-pattern')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      addPattern('input-allow-pattern', 'sensitivePathAllowlist');
-    }
-  });
-
-  document.getElementById('btn-add-deny')?.addEventListener('click', () =>
+  bindInputSubmit('input-deny-pattern', 'btn-add-deny', () =>
     addPattern('input-deny-pattern', 'sensitivePathPatterns')
   );
-  document.getElementById('input-deny-pattern')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      addPattern('input-deny-pattern', 'sensitivePathPatterns');
-    }
-  });
 
   document.getElementById('btn-reset-deny')?.addEventListener('click', () => {
     callServer('pilot_reset_session', { action: 'reset_sensitive_patterns' });

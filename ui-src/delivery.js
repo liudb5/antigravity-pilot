@@ -148,7 +148,7 @@ export function bindDelivery(app, showToast, switchTab, refresh, updateConfig) {
     const days = get('cfg-auditRetentionDays').valueAsNumber;
     if (!Number.isInteger(days) || days < 1 || days > 90) return showToast('请输入 1 至 90 的整数', true);
     const save = () => updateConfig({auditRetentionDays: days});
-    if (days < current.config.auditRetentionDays) {
+    if (days < (current?.config?.auditRetentionDays ?? 7)) {
       confirmAction('缩短审计保留期？', '下次记录事件时将移除超过 ' + days + ' 天的历史记录。', '确认调整', save);
     } else save();
   });
