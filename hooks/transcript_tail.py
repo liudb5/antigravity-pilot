@@ -6,7 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 # 限制单次读取体积，确保毫秒级返回、绝不加载超大完整日志
 HEAD_READ_BYTES = 64 * 1024
@@ -46,41 +46,28 @@ def resolve_transcript_path(payload: dict[str, Any] | None) -> Path | None:
         return None
 
 
-def _parse_jsonl_chunk(raw_text: str, *, drop_first_partial: bool = False) -> list[dict[str, Any]]:
-    """容错解析 JSONL 文本片段，跳过被字节截断的首/尾残行。"""
+def _iter_jsonl_dicts(
+    raw_text: str, *, drop_first_partial: bool = False, reverse: bool = False
+) -> Iterator[dict[str, Any]]:
+    """容错惰性解析 JSONL 文本片段，跳过被字节截断的首/尾残行。"""
     lines = raw_text.splitlines()
     if drop_first_partial and lines:
         lines = lines[1:]
-    records: list[dict[str, Any]] = []
-    for line in lines:
+    for line in (reversed(lines) if reverse else lines):
         stripped = line.strip()
         if not stripped or not stripped.startswith("{"):
             continue
         try:
             obj = json.loads(stripped)
             if isinstance(obj, dict):
-                records.append(obj)
+                yield obj
         except ValueError:
             continue
-    return records
 
 
-def read_transcript_head(path: Path | None, max_bytes: int = HEAD_READ_BYTES) -> list[dict[str, Any]]:
-    """只读读取 transcript.jsonl 开头片段。"""
+def _read_tail_chunk(path: Path | None, max_bytes: int) -> tuple[str, bool] | None:
     if not path or not path.is_file():
-        return []
-    try:
-        with path.open("rb") as fp:
-            chunk = fp.read(max_bytes)
-        return _parse_jsonl_chunk(chunk.decode("utf-8", errors="replace"), drop_first_partial=False)
-    except OSError:
-        return []
-
-
-def read_transcript_tail(path: Path | None, max_bytes: int = TAIL_READ_BYTES) -> list[dict[str, Any]]:
-    """只读读取 transcript.jsonl 尾部片段，大文件从末尾定位避免全量读盘。"""
-    if not path or not path.is_file():
-        return []
+        return None
     try:
         size = path.stat().st_size
         drop_first = size > max_bytes
@@ -88,9 +75,56 @@ def read_transcript_tail(path: Path | None, max_bytes: int = TAIL_READ_BYTES) ->
             if drop_first:
                 fp.seek(max(0, size - max_bytes))
             chunk = fp.read(max_bytes)
-        return _parse_jsonl_chunk(chunk.decode("utf-8", errors="replace"), drop_first_partial=drop_first)
+        return chunk.decode("utf-8", errors="replace"), drop_first
+    except OSError:
+        return None
+
+
+def _iter_tail_records(path: Path | None, max_bytes: int = TAIL_READ_BYTES) -> Iterator[dict[str, Any]]:
+    """从 transcript.jsonl 尾部倒序惰性产出合法记录，匹配后可立刻停止解析。"""
+    loaded = _read_tail_chunk(path, max_bytes)
+    if loaded is None:
+        return
+    raw_text, drop_first = loaded
+    yield from _iter_jsonl_dicts(raw_text, drop_first_partial=drop_first, reverse=True)
+
+
+def read_transcript_head(
+    path: Path | None, max_bytes: int = HEAD_READ_BYTES, max_records: int | None = None
+) -> list[dict[str, Any]]:
+    """只读读取 transcript.jsonl 开头片段（指定 max_records 时解析满即停）。"""
+    if not path or not path.is_file():
+        return []
+    try:
+        with path.open("rb") as fp:
+            chunk = fp.read(max_bytes)
+        records: list[dict[str, Any]] = []
+        for obj in _iter_jsonl_dicts(chunk.decode("utf-8", errors="replace")):
+            records.append(obj)
+            if max_records is not None and len(records) >= max_records:
+                break
+        return records
     except OSError:
         return []
+
+
+def read_transcript_tail(
+    path: Path | None, max_bytes: int = TAIL_READ_BYTES, max_records: int | None = None
+) -> list[dict[str, Any]]:
+    """只读读取 transcript.jsonl 尾部片段，大文件从末尾定位避免全量读盘。"""
+    loaded = _read_tail_chunk(path, max_bytes)
+    if loaded is None:
+        return []
+    raw_text, drop_first = loaded
+    if max_records is not None:
+        records: list[dict[str, Any]] = []
+        for obj in _iter_jsonl_dicts(raw_text, drop_first_partial=drop_first, reverse=True):
+            records.append(obj)
+            if len(records) >= max_records:
+                break
+        records.reverse()
+        return records
+    return list(_iter_jsonl_dicts(raw_text, drop_first_partial=drop_first))
 
 
 def detect_subagent_or_swarm_worker(
@@ -119,13 +153,13 @@ def detect_subagent_or_swarm_worker(
     if not tpath:
         return False
 
-    head = read_transcript_head(tpath)
+    head = read_transcript_head(tpath, max_records=20)
     if not head:
         return False
 
     has_explicit_user = False
     has_planner_or_tool = False
-    for rec in head[:20]:
+    for rec in head:
         rec_type = str(rec.get("type") or "").upper()
         source = str(rec.get("source") or "").upper()
         content = str(rec.get("content") or "")
@@ -146,7 +180,7 @@ def detect_subagent_or_swarm_worker(
 
 def lookup_result(path: Path, step: int | None, call_id: str) -> tuple[str, int | None]:
     """Match a call ID or an exact step. Never borrow a neighbouring tool's error."""
-    for rec in reversed(read_transcript_tail(path)):
+    for rec in _iter_tail_records(path):
         if str(rec.get("type", "")).upper() in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
             continue
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
@@ -184,7 +218,7 @@ def inspect_stop_brakes(transcript_path: Path | None) -> dict[str, bool]:
     }
     if not transcript_path:
         return result
-    tail = read_transcript_tail(transcript_path)
+    tail = read_transcript_tail(transcript_path, max_records=40)
     if not tail:
         return result
 

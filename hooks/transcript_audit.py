@@ -77,7 +77,6 @@ def analyze_transcript(
 ) -> dict[str, Any] | None:
     """解析单条会话的 transcript.jsonl，返回窗口期内的核心统计指标。"""
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         mtime = path.stat().st_mtime
     except OSError:
         return None
@@ -106,88 +105,92 @@ def analyze_transcript(
     last_cmd_prefix = ""
     last_ts = mtime
 
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
 
-        rec_type = str(rec.get("type") or "")
-        if rec_type == "USER_INPUT":
-            is_subagent_session = False
+                rec_type = str(rec.get("type") or "")
+                if rec_type == "USER_INPUT":
+                    is_subagent_session = False
 
-        rec_ts = _parse_iso_ts(rec.get("created_at"))
-        if rec_ts is not None and rec_ts < cutoff_ts:
-            if not first_prompt and rec_type == "USER_INPUT":
-                first_prompt = _redact_snippet(str(rec.get("content") or ""))
-            continue
+                rec_ts = _parse_iso_ts(rec.get("created_at"))
+                if rec_ts is not None and rec_ts < cutoff_ts:
+                    if not first_prompt and rec_type == "USER_INPUT":
+                        first_prompt = _redact_snippet(str(rec.get("content") or ""))
+                    continue
 
-        if rec_ts is not None and rec_ts > last_ts:
-            last_ts = rec_ts
+                if rec_ts is not None and rec_ts > last_ts:
+                    last_ts = rec_ts
 
-        content = str(rec.get("content") or "")
+                content = str(rec.get("content") or "")
 
-        if rec_type == "USER_INPUT":
-            user_turns += 1
-            snippet = _redact_snippet(content)
-            if not first_prompt:
-                first_prompt = snippet
-            elif _CORRECTION_RE.search(snippet):
-                correction_signals += 1
+                if rec_type == "USER_INPUT":
+                    user_turns += 1
+                    snippet = _redact_snippet(content)
+                    if not first_prompt:
+                        first_prompt = snippet
+                    elif _CORRECTION_RE.search(snippet):
+                        correction_signals += 1
 
-        elif rec_type == "PLANNER_RESPONSE":
-            planner_calls += 1
-            model = str(rec.get("model") or "unknown")
-            inp = int(rec.get("input_tokens") or 0)
-            cache = int(rec.get("cache_read_tokens") or 0)
-            out = int(rec.get("output_tokens") or 0)
+                elif rec_type == "PLANNER_RESPONSE":
+                    planner_calls += 1
+                    model = str(rec.get("model") or "unknown")
+                    inp = int(rec.get("input_tokens") or 0)
+                    cache = int(rec.get("cache_read_tokens") or 0)
+                    out = int(rec.get("output_tokens") or 0)
 
-            total_input += inp
-            total_cache_read += cache
-            total_output += out
+                    total_input += inp
+                    total_cache_read += cache
+                    total_output += out
 
-            step_idx = rec.get("step_index")
-            if (
-                first_baseline_tokens is None
-                and (inp + cache) > 0
-                and isinstance(step_idx, int)
-                and step_idx <= 3
-                and not is_subagent_session
-            ):
-                first_baseline_tokens = inp + cache
+                    step_idx = rec.get("step_index")
+                    if (
+                        first_baseline_tokens is None
+                        and (inp + cache) > 0
+                        and isinstance(step_idx, int)
+                        and step_idx <= 3
+                        and not is_subagent_session
+                    ):
+                        first_baseline_tokens = inp + cache
 
-            models_counter[model] += 1
-            mt = model_tokens[model]
-            mt["calls"] += 1
-            mt["input"] += inp
-            mt["cache"] += cache
-            mt["output"] += out
+                    models_counter[model] += 1
+                    mt = model_tokens[model]
+                    mt["calls"] += 1
+                    mt["input"] += inp
+                    mt["cache"] += cache
+                    mt["output"] += out
 
-            if prev_model is not None and model != prev_model:
-                model_switches += 1
-            prev_model = model
+                    if prev_model is not None and model != prev_model:
+                        model_switches += 1
+                    prev_model = model
 
-            tool_calls = rec.get("tool_calls")
-            if isinstance(tool_calls, list):
-                for tc in tool_calls:
-                    if not isinstance(tc, dict):
-                        continue
-                    tname = str(tc.get("name") or "unknown")
-                    tool_counter[tname] += 1
-                    if tname == "run_command":
-                        prefix = _extract_cmd_prefix(tc.get("args"))
-                        if prefix:
-                            last_cmd_prefix = prefix
-        else:
-            if _CMD_EXIT_FAIL_RE.search(content):
-                cmd_failures += 1
-                failed_cmds[last_cmd_prefix or "(unknown_cmd)"] += 1
-            if rec.get("truncated_fields") or _TRUNCATED_BYTES_RE.search(content):
-                truncated_steps += 1
+                    tool_calls = rec.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for tc in tool_calls:
+                            if not isinstance(tc, dict):
+                                continue
+                            tname = str(tc.get("name") or "unknown")
+                            tool_counter[tname] += 1
+                            if tname == "run_command":
+                                prefix = _extract_cmd_prefix(tc.get("args"))
+                                if prefix:
+                                    last_cmd_prefix = prefix
+                else:
+                    if _CMD_EXIT_FAIL_RE.search(content):
+                        cmd_failures += 1
+                        failed_cmds[last_cmd_prefix or "(unknown_cmd)"] += 1
+                    if rec.get("truncated_fields") or _TRUNCATED_BYTES_RE.search(content):
+                        truncated_steps += 1
+    except OSError:
+        return None
 
     if planner_calls == 0:
         return None

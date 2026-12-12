@@ -178,13 +178,15 @@ def main() -> int:
             sys.stdout.write(render_audit_markdown(report))
         return 0
 
-    # 默认展示 --status 完整信息
+    # 默认展示 --status 完整信息（复用单次加载的配置与会话列表，避免重复读盘）
+    config = load_config(data_dir=data_dir)
+    sessions = list_recent_sessions(data_dir=data_dir, limit=50)
     status = {
         "pluginRoot": str(_PLUGIN_ROOT),
         "dataDir": str(data_dir),
-        "config": public_config(load_config(data_dir=data_dir)),
-        "stats": compute_stats(data_dir=data_dir),
-        "recentSessions": list_recent_sessions(data_dir=data_dir, limit=5),
+        "config": public_config(config),
+        "stats": compute_stats(data_dir=data_dir, sessions=sessions, config=config),
+        "recentSessions": sessions[:5],
     }
     sys.stdout.write(json.dumps(status, ensure_ascii=False, indent=2) + "\n")
     return 0

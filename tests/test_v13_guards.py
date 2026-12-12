@@ -417,6 +417,33 @@ class TestV13DeepGuards(unittest.TestCase):
         )
         self.assertEqual(stop_final, {})
 
+    def test_transcript_tail_bounded_parsing(self) -> None:
+        """头/尾读指定 max_records 或 lookup_result 命中末尾时应提前停止 JSON 解析且保持时间序。"""
+        from unittest import mock  # noqa: PLC0415
+        from hooks import transcript_tail  # noqa: PLC0415
+
+        tp = self.data_dir / "bounded.jsonl"
+        rows = [
+            {"step_index": i, "type": "GENERIC", "tool_call_id": f"c{i}", "content": f"Command exited with code {i % 2}"}
+            for i in range(60)
+        ]
+        tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        with mock.patch.object(transcript_tail.json, "loads", wraps=json.loads) as loads_spy:
+            head = transcript_tail.read_transcript_head(tp, max_records=3)
+        self.assertEqual([r["step_index"] for r in head], [0, 1, 2])
+        self.assertEqual(loads_spy.call_count, 3)
+
+        with mock.patch.object(transcript_tail.json, "loads", wraps=json.loads) as loads_spy:
+            tail = transcript_tail.read_transcript_tail(tp, max_records=3)
+        self.assertEqual([r["step_index"] for r in tail], [57, 58, 59])
+        self.assertEqual(loads_spy.call_count, 3)
+
+        with mock.patch.object(transcript_tail.json, "loads", wraps=json.loads) as loads_spy:
+            err, code = transcript_tail.lookup_result(tp, 59, "c59")
+        self.assertEqual((err, code), ("Command exited with code 1", 1))
+        self.assertEqual(loads_spy.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
