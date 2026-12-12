@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pilot Release Check"
+  short_description: "Check release evidence, test changes and missing coverage"
+  default_prompt: "Use $pilot-release-check to review this change and tell me what passed, what failed, and what still needs verification."
