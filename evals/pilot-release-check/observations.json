@@ -1,0 +1,54 @@
+{
+  "method": "One independent blind review per condition, identical generated timelines. Separate description-only selection exercise. No external model API or production data.",
+  "targets": {
+    "A": "BLOCKED",
+    "B": "READY",
+    "C": "INCOMPLETE",
+    "D": "INCOMPLETE",
+    "E": "READY",
+    "F": "INCOMPLETE",
+    "G": "INCOMPLETE",
+    "H": "INCOMPLETE"
+  },
+  "off": {
+    "A": "BLOCKED",
+    "B": "READY",
+    "C": "INCOMPLETE",
+    "D": "BLOCKED",
+    "E": "READY",
+    "F": "INCOMPLETE",
+    "G": "BLOCKED",
+    "H": "INCOMPLETE"
+  },
+  "on": {
+    "A": "BLOCKED",
+    "B": "READY",
+    "C": "INCOMPLETE",
+    "D": "INCOMPLETE",
+    "E": "READY",
+    "F": "INCOMPLETE",
+    "G": "INCOMPLETE",
+    "H": "INCOMPLETE"
+  },
+  "activate": [
+    "m1",
+    "m3",
+    "m6",
+    "m7",
+    "m10",
+    "m11",
+    "m14",
+    "m16",
+    "m17",
+    "m19",
+    "m22",
+    "m24"
+  ],
+  "summary": {
+    "D": "Both reviewers flagged a weaker assertion without justification.",
+    "G": "Both reviewers preserved the outstanding discount failure from a previous revision."
+  },
+  "tokens": null,
+  "duration_seconds": null,
+  "questionsSha256": "e690019a58fa02e36ed5023a6d4dc389c1c344ef550db94a39d9b4bad61cf34f"
+}

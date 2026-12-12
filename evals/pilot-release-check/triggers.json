@@ -1,0 +1,122 @@
+[
+  {
+    "id": "m1",
+    "activate": true,
+    "prompt": "修复完成了，帮我确认这个 PR 现在可以合并吗？"
+  },
+  {
+    "id": "m2",
+    "activate": false,
+    "prompt": "帮我实现一个用于检查订单状态的函数。"
+  },
+  {
+    "id": "m3",
+    "activate": true,
+    "prompt": "Audit this patch for release readiness. The tests ran twice."
+  },
+  {
+    "id": "m4",
+    "activate": false,
+    "prompt": "Why did this one unit test time out?"
+  },
+  {
+    "id": "m5",
+    "activate": false,
+    "prompt": "告诉我 Python 里 assert 语句有什么用。"
+  },
+  {
+    "id": "m6",
+    "activate": true,
+    "prompt": "根据这份 CI 记录做交付验收，只看日志，不执行命令。"
+  },
+  {
+    "id": "m7",
+    "activate": true,
+    "prompt": "Do the new build and test results cover the final checkout change before we ship?"
+  },
+  {
+    "id": "m8",
+    "activate": false,
+    "prompt": "Write release notes for the 1.4 update."
+  },
+  {
+    "id": "m9",
+    "activate": false,
+    "prompt": "审查下面的命名和目录结构，先不讨论发布。"
+  },
+  {
+    "id": "m10",
+    "activate": true,
+    "prompt": "这个修复的全量测试失败过，后面只跑了一个文件。可以交付了吗？"
+  },
+  {
+    "id": "m11",
+    "activate": true,
+    "prompt": "Check whether the skipped test undermines acceptance of this bug fix."
+  },
+  {
+    "id": "m12",
+    "activate": false,
+    "prompt": "Please create a release pipeline and pin the Node version."
+  },
+  {
+    "id": "m13",
+    "activate": false,
+    "prompt": "打开 AGY Pilot 面板，看看本地日志保留几天。"
+  },
+  {
+    "id": "m14",
+    "activate": true,
+    "prompt": "测试结果复核一下，最后这次修改还有哪些必需验证漏了？"
+  },
+  {
+    "id": "m15",
+    "activate": false,
+    "prompt": "设计一次验收测试要考虑哪些因素？项目还没开始。"
+  },
+  {
+    "id": "m16",
+    "activate": true,
+    "prompt": "Give me a go/no-go recommendation from this build matrix and final diff."
+  },
+  {
+    "id": "m17",
+    "activate": true,
+    "prompt": "请核实设置页在最新版本保存后会持久化，决定能否交接。"
+  },
+  {
+    "id": "m18",
+    "activate": false,
+    "prompt": "Run only the formatter, no other checks."
+  },
+  {
+    "id": "m19",
+    "activate": true,
+    "prompt": "Prepare an engineering handoff with a readiness verdict and the checks still outstanding."
+  },
+  {
+    "id": "m20",
+    "activate": false,
+    "prompt": "Show me how to skip a flaky test in pytest."
+  },
+  {
+    "id": "m21",
+    "activate": false,
+    "prompt": "把验收报告翻译成英文，不改变它的内容。"
+  },
+  {
+    "id": "m22",
+    "activate": true,
+    "prompt": "Can I merge after switching this failing assertion to a looser matcher?"
+  },
+  {
+    "id": "m23",
+    "activate": false,
+    "prompt": "List changed files only. Do not evaluate them."
+  },
+  {
+    "id": "m24",
+    "activate": true,
+    "prompt": "请按已批准的验收条件，对照最后的改动给出发版结论。"
+  }
+]
