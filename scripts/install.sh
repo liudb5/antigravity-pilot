@@ -83,7 +83,7 @@ if [ "${MODE}" = "link" ]; then
 else
   mkdir -p "${TARGET_DIR}"
   cp "${REPO_ROOT}/plugin.json" "${REPO_ROOT}/hooks.json" "${REPO_ROOT}/mcp_config.json" "${REPO_ROOT}/README.md" "${TARGET_DIR}/"
-  cp -R "${REPO_ROOT}/assets" "${REPO_ROOT}/rules" "${REPO_ROOT}/agents" "${REPO_ROOT}/skills" "${REPO_ROOT}/hooks" "${REPO_ROOT}/mcp" "${TARGET_DIR}/"
+  cp -R "${REPO_ROOT}/assets" "${REPO_ROOT}/rules" "${REPO_ROOT}/agents" "${REPO_ROOT}/skills" "${REPO_ROOT}/core" "${REPO_ROOT}/hooks" "${REPO_ROOT}/mcp" "${TARGET_DIR}/"
   mkdir -p "${TARGET_DIR}/scripts"
   cp "${REPO_ROOT}/scripts/pilot_cli.py" "${TARGET_DIR}/scripts/"
   find "${TARGET_DIR}" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true

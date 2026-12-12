@@ -37,7 +37,7 @@ if status["checked"] and not status["fresh"]:
 PY
 
 cp "${REPO_ROOT}/plugin.json" "${REPO_ROOT}/hooks.json" "${REPO_ROOT}/mcp_config.json" "${REPO_ROOT}/README.md" "${STAGE_DIR}/"
-cp -R "${REPO_ROOT}/assets" "${REPO_ROOT}/rules" "${REPO_ROOT}/agents" "${REPO_ROOT}/skills" "${REPO_ROOT}/hooks" "${REPO_ROOT}/mcp" "${STAGE_DIR}/"
+cp -R "${REPO_ROOT}/assets" "${REPO_ROOT}/rules" "${REPO_ROOT}/agents" "${REPO_ROOT}/skills" "${REPO_ROOT}/core" "${REPO_ROOT}/hooks" "${REPO_ROOT}/mcp" "${STAGE_DIR}/"
 mkdir -p "${STAGE_DIR}/scripts"
 cp "${REPO_ROOT}/scripts/pilot_cli.py" "${REPO_ROOT}/scripts/install.sh" "${REPO_ROOT}/scripts/install.ps1" "${STAGE_DIR}/scripts/"
 

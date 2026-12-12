@@ -35,7 +35,7 @@ FORBIDDEN_NETWORK_MODULES: frozenset[str] = frozenset(
 )
 
 # 仅扫描插件运行时与工具代码（排除前端构建依赖 node_modules）
-PYTHON_SCAN_DIRS = ("hooks", "mcp", "scripts")
+PYTHON_SCAN_DIRS = ("core", "hooks", "mcp", "scripts")
 
 HTML_EXTERNAL_CHECKS: list[tuple[str, re.Pattern[str]]] = [
     ("external_script_src", re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']https?://""", re.IGNORECASE)),

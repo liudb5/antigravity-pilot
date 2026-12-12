@@ -35,7 +35,7 @@ foreach ($file in @("plugin.json", "hooks.json", "mcp_config.json", "README.md")
   Copy-Item (Join-Path $RepoRoot $file) -Destination $TargetDir -Force
 }
 
-foreach ($dir in @("assets", "rules", "agents", "skills", "hooks", "mcp")) {
+foreach ($dir in @("assets", "rules", "agents", "skills", "core", "hooks", "mcp")) {
   Copy-Item (Join-Path $RepoRoot $dir) -Destination $TargetDir -Recurse -Force
 }
 
