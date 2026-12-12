@@ -129,14 +129,19 @@ def _match_safe_clause(lower: str, pattern: re.Pattern[str]) -> bool:
     return False
 
 
-def _match_plan_approval(lower: str) -> bool:
-    """仅匹配明确批准计划的独立短确认或显式执行短语，杜绝“通过策略模式重构”误解锁。"""
+def _match_plan_approval(lower: str) -> str | None:
+    """匹配批准计划的表达，杜绝“通过策略模式重构”误解锁。
+
+    返回 "explicit"（如“同意，按计划执行”）、"short"（仅“ok/确认/lgtm”等单词）或 None。
+    """
+    short = False
     for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
         stripped = clause.strip()
         if not stripped:
             continue
         if _APPROVAL_STANDALONE_RE.match(stripped):
-            return True
+            short = True
+            continue
         match = _APPROVAL_EXPLICIT_RE.search(stripped)
         if not match:
             continue
@@ -150,8 +155,8 @@ def _match_plan_approval(lower: str) -> bool:
             continue
         if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
             continue
-        return True
-    return False
+        return "explicit"
+    return "short" if short else None
 
 
 # Strip quoted examples before splitting on punctuation within a quotation.
@@ -174,6 +179,7 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
     """解析用户当轮文本中的口头覆写指令与审批/只读信号。"""
     text = str(user_text or "").strip()
     lower = _QUOTED_EXAMPLE_RE.sub(" ", text.lower())
+    approval = _match_plan_approval(lower)
     directives: dict[str, Any] = {
         "planRequested": _match_safe_clause(lower, _PLAN_REQUEST_RE),
         "noAgents": _match_safe_clause(lower, _NO_AGENTS_RE),
@@ -183,12 +189,14 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
         "readOnlyOnly": _match_safe_clause(lower, _READONLY_RE),
         "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE),
         "unlockBreaker": _match_safe_clause(lower, _UNLOCK_BREAKER_RE),
-        "isApproval": _match_plan_approval(lower),
+        "isApproval": approval is not None,
+        # 仅单词确认：只有存在待批准的 Plan 时才算批准（由 engine 结合会话状态判定）
+        "shortApproval": approval == "short",
         "isReadOnlyPrompt": False,
     }
 
     if directives["readOnlyOnly"] or directives["planRequested"]:
-        directives["isApproval"] = directives["skipApproval"] = False
+        directives["isApproval"] = directives["skipApproval"] = directives["shortApproval"] = False
 
     if re.search(r"(?:这次)?(?:不用|不要|关闭)重试|\bno\s+retry\b", lower):
         directives["maxRetries"] = 0

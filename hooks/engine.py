@@ -403,6 +403,11 @@ def _handle_pre_invocation(
 
         if is_new_turn:
             directives = parse_turn_directives(user_input)
+            # 单词确认（ok/确认/lgtm）只在确有待批准的 Plan 时生效，避免回答无关问题时误批准并解除熔断
+            if directives.get("shortApproval") and not (
+                session.get("planLockActive") and not session.get("planApproved")
+            ):
+                directives["isApproval"] = False
             session["lastTurnInputHash"] = input_hash
             if isinstance(initial_steps, int):
                 session["lastTurnInitialSteps"] = initial_steps

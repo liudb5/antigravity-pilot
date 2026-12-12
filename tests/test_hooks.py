@@ -1536,6 +1536,34 @@ class TestHooksEngine(unittest.TestCase):
         )
         self.assertTrue(load_session(conv, data_dir=self.data_dir)["circuitBreakerTripped"])
 
+        # 单词确认（ok/确认/lgtm）在没有待批准 Plan 时只是普通回答，不得解除熔断
+        for short_text in ("ok", "确认", "LGTM"):
+            conv = f"c-short-{short_text}"
+            sess = load_session(conv, data_dir=self.data_dir)
+            sess["circuitBreakerTripped"] = True
+            save_session(sess, data_dir=self.data_dir)
+            process_hook_event(
+                {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": short_text},
+                data_dir=self.data_dir,
+            )
+            after = load_session(conv, data_dir=self.data_dir)
+            self.assertTrue(after["circuitBreakerTripped"], f"“{short_text}”不应解除熔断锁")
+            self.assertFalse(after["turnOverrides"]["isApproval"])
+
+        # 存在待批准 Plan 时，单词确认仍视为批准计划
+        conv = "c-short-plan"
+        sess = load_session(conv, data_dir=self.data_dir)
+        sess["planLockActive"] = True
+        sess["planApproved"] = False
+        save_session(sess, data_dir=self.data_dir)
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "ok"},
+            data_dir=self.data_dir,
+        )
+        approved = load_session(conv, data_dir=self.data_dir)
+        self.assertTrue(approved["planApproved"])
+        self.assertFalse(approved["planLockActive"])
+
     def test_handoff_survives_new_turn(self) -> None:
         """上一轮改过源码并测试后，新一轮用户请求交接卡时仍应保留会话级触达文件与测试状态。"""
         conv = "c-handoff-turn"
