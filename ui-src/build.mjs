@@ -25,6 +25,15 @@ hasher.update(`version:${pluginVersion}\n`, 'utf-8');
 const srcHash = hasher.digest('hex');
 
 // 1. 打包前端 JS（内联 @modelcontextprotocol/ext-apps SDK，无外部网络请求）
+// zod 的多语言错误文案（locales/index.js，约 265 KB）面板用不到，替换为空模块；默认 en 文案由 zod 单独导入不受影响
+const stripZodLocales = {
+  name: 'strip-zod-locales',
+  setup(build) {
+    build.onResolve({ filter: /locales\/index\.js$/ }, (args) =>
+      /[\\/]zod[\\/]/.test(args.importer) ? { path: 'zod-locales', namespace: 'empty' } : undefined);
+    build.onLoad({ filter: /.*/, namespace: 'empty' }, () => ({ contents: 'export {}', loader: 'js' }));
+  },
+};
 const jsResult = await esbuild.build({
   entryPoints: [resolve(__dirname, 'app.js')],
   bundle: true,
@@ -34,6 +43,7 @@ const jsResult = await esbuild.build({
   format: 'iife',
   write: false,
   target: ['es2022'],
+  plugins: [stripZodLocales],
   define: { __AGY_PILOT_VERSION__: JSON.stringify(pluginVersion) },
 });
 const bundledJs = jsResult.outputFiles[0].text;
