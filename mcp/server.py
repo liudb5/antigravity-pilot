@@ -46,6 +46,19 @@ SERVER_INFO = {"name": "agy-pilot", "version": read_plugin_version(_PLUGIN_ROOT)
 PANEL_RESOURCE_URI = "ui://agy-pilot/panel.html"
 PANEL_MIME_TYPE = "text/html;profile=mcp-app"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+_RESET_ACTIONS = ("unlock_sessions", "clear_session", "clear_audit", "reset_sensitive_patterns")
+_PANEL_SUMMARY_KEYS = (
+    "routingMode", "accountTier", "nextPromptPredictions", "quotaSaverMode", "preferBuiltinSubagents",
+    "prePlanReview", "postPlanBlindReview", "maxRetries", "circuitBreakerMode",
+)
+
+
+def _result(text: str, structured: dict[str, Any]) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": text}], "structuredContent": structured}
+
+
+def _error(text: str) -> dict[str, Any]:
+    return {"isError": True, "content": [{"type": "text", "text": text}]}
 
 
 class PilotMcpServer:
@@ -109,116 +122,49 @@ class PilotMcpServer:
         return panel_path.read_text(encoding="utf-8")
 
     def _tool_definitions(self) -> list[dict[str, Any]]:
+        def tool(name: str, title: str, description: str, properties: dict[str, Any] | None = None,
+                 visibility: tuple[str, ...] = ("app",), required: list[str] | None = None,
+                 strict: bool = True, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+            schema: dict[str, Any] = {"type": "object", "properties": properties or {}}
+            if required:
+                schema["required"] = required
+            if strict:
+                schema["additionalProperties"] = False
+            return {"name": name, "title": title, "description": description, "inputSchema": schema,
+                    "_meta": meta or {"ui": {"visibility": list(visibility)}}}
+
+        conversation = {"conversationId": {"type": "string"}}
         return [
-            {
-                "name": "open_control_panel",
-                "title": "AGY Pilot 控制面板",
-                "description": "打开 AGY Pilot 本地面板，查看交付验收、路由、锁和隐私审计。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-                "_meta": {
-                    "ui": {"resourceUri": PANEL_RESOURCE_URI},
-                    "com.google.antigravity/ui": {
-                        "entrypoints": [
-                            {"type": "aux_pane", "title": "AGY Pilot"},
-                            {"type": "global", "title": "AGY Pilot"},
-                        ]
-                    },
-                },
-            },
-            {
-                "name": "pilot_get_dashboard",
-                "title": "读取控制面板数据",
-                "description": "读取 AGY Pilot 本地配置、统计数据、会话锁状态与脱敏审计日志。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-                "_meta": {"ui": {"visibility": ["app"]}},
-            },
-            {
-                "name": "pilot_update_config",
-                "title": "更新 AGY Pilot 配置",
-                "description": "原子更新 AGY Pilot 本地护栏与路由配置。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "patch": {
-                            "type": "object",
-                            "description": "需要更新的配置键值对",
-                        }
-                    },
-                    "required": ["patch"],
-                },
-                "_meta": {"ui": {"visibility": ["app"]}},
-            },
-            {
-                "name": "pilot_reset_session",
-                "title": "重置会话锁或默认规则",
-                "description": "解除本地会话熔断锁/Plan 锁、清空脱敏审计日志或恢复默认敏感路径规则。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["unlock_sessions", "clear_session", "clear_audit", "reset_sensitive_patterns"],
-                        },
-                        "conversationId": {"type": "string"},
-                    },
-                    "required": ["action"],
-                },
-                "_meta": {"ui": {"visibility": ["app"]}},
-            },
-            {
-                "name": "pilot_check_privacy",
-                "title": "离线零外联隐私自检",
-                "description": "执行 100% 离线零外联静态安全审计（AST 检查全部 Python 模块无网络库导入，检查面板无外部资源或请求）。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-                "_meta": {"ui": {"visibility": ["app", "model"]}},
-            },
-            {
-                "name": "pilot_export_verification",
-                "title": "导出交付验收报告",
-                "description": "读取指定会话的脱敏检查结果和测试变更。",
-                "inputSchema": {"type": "object", "properties": {"conversationId": {"type": "string"}},
-                                "additionalProperties": False},
-                "_meta": {"ui": {"visibility": ["app"]}},
-            },
-            {
-                "name": "pilot_export_handoff",
-                "title": "导出会话结构化交接卡",
-                "description": "基于本地脱敏会话状态导出 Markdown 交接卡骨架，便于新会话无损续接（仅控制面板可见，不占模型上下文）。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "conversationId": {"type": "string"},
-                    },
-                    "additionalProperties": False,
-                },
-                "_meta": {"ui": {"visibility": ["app"]}},
-            },
-            {
-                "name": "pilot_weekly_audit",
-                "title": "离线会话日志周度体检",
-                "description": "纯本地扫描近 N 天 Antigravity 会话日志与 AGY Pilot 审计日志，统计缓存命中率、首轮基线、xhigh 占比与热点异常（仅控制面板可见，不占模型上下文）。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "days": {"type": "integer", "minimum": 1, "maximum": 90},
-                        "top": {"type": "integer", "minimum": 1, "maximum": 20},
-                    },
-                    "additionalProperties": False,
-                },
-                "_meta": {"ui": {"visibility": ["app"]}},
-            },
+            tool("open_control_panel", "AGY Pilot 控制面板",
+                 "打开 AGY Pilot 本地面板，查看交付验收、路由、锁和隐私审计。",
+                 meta={
+                     "ui": {"resourceUri": PANEL_RESOURCE_URI},
+                     "com.google.antigravity/ui": {"entrypoints": [
+                         {"type": "aux_pane", "title": "AGY Pilot"},
+                         {"type": "global", "title": "AGY Pilot"},
+                     ]},
+                 }),
+            tool("pilot_get_dashboard", "读取控制面板数据",
+                 "读取 AGY Pilot 本地配置、统计数据、会话锁状态与脱敏审计日志。"),
+            tool("pilot_update_config", "更新 AGY Pilot 配置", "原子更新 AGY Pilot 本地护栏与路由配置。",
+                 {"patch": {"type": "object", "description": "需要更新的配置键值对"}},
+                 required=["patch"], strict=False),
+            tool("pilot_reset_session", "重置会话锁或默认规则",
+                 "解除本地会话熔断锁/Plan 锁、清空脱敏审计日志或恢复默认敏感路径规则。",
+                 {"action": {"type": "string", "enum": list(_RESET_ACTIONS)}, **conversation},
+                 required=["action"], strict=False),
+            tool("pilot_check_privacy", "离线零外联隐私自检",
+                 "执行 100% 离线零外联静态安全审计（AST 检查全部 Python 模块无网络库导入，检查面板无外部资源或请求）。",
+                 visibility=("app", "model")),
+            tool("pilot_export_verification", "导出交付验收报告", "读取指定会话的脱敏检查结果和测试变更。",
+                 conversation),
+            tool("pilot_export_handoff", "导出会话结构化交接卡",
+                 "基于本地脱敏会话状态导出 Markdown 交接卡骨架，便于新会话无损续接（仅控制面板可见，不占模型上下文）。",
+                 conversation),
+            tool("pilot_weekly_audit", "离线会话日志周度体检",
+                 "纯本地扫描近 N 天 Antigravity 会话日志与 AGY Pilot 审计日志，统计缓存命中率、首轮基线、xhigh 占比与热点异常（仅控制面板可见，不占模型上下文）。",
+                 {"days": {"type": "integer", "minimum": 1, "maximum": 90},
+                  "top": {"type": "integer", "minimum": 1, "maximum": 20}}),
         ]
 
     def _call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
@@ -226,44 +172,17 @@ class PilotMcpServer:
 
         if name == "open_control_panel":
             dashboard = self.build_dashboard(refresh_privacy=True)
-            summary = {
-                "status": "ready",
-                "routingMode": dashboard["config"]["routingMode"],
-                "accountTier": dashboard["config"]["accountTier"],
-                "nextPromptPredictions": dashboard["config"]["nextPromptPredictions"],
-                "quotaSaverMode": dashboard["config"]["quotaSaverMode"],
-                "preferBuiltinSubagents": dashboard["config"]["preferBuiltinSubagents"],
-                "prePlanReview": dashboard["config"]["prePlanReview"],
-                "postPlanBlindReview": dashboard["config"]["postPlanBlindReview"],
-                "maxRetries": dashboard["config"]["maxRetries"],
-                "circuitBreakerMode": dashboard["config"]["circuitBreakerMode"],
-                "privacyPassed": dashboard["privacy"]["passed"],
-            }
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(summary, ensure_ascii=False),
-                    }
-                ],
-                "structuredContent": dashboard,
-            }
+            summary = {"status": "ready", **{key: dashboard["config"][key] for key in _PANEL_SUMMARY_KEYS},
+                       "privacyPassed": dashboard["privacy"]["passed"]}
+            return _result(json.dumps(summary, ensure_ascii=False), dashboard)
 
         if name == "pilot_get_dashboard":
-            dashboard = self.build_dashboard(refresh_privacy=False)
-            return {
-                "content": [{"type": "text", "text": "dashboard_loaded"}],
-                "structuredContent": dashboard,
-            }
+            return _result("dashboard_loaded", self.build_dashboard(refresh_privacy=False))
 
         if name == "pilot_update_config":
-            patch = args["patch"] if "patch" in args else args
-            cleaned, errors = validate_config_patch(patch)
+            cleaned, errors = validate_config_patch(args["patch"] if "patch" in args else args)
             if errors:
-                return {
-                    "isError": True,
-                    "content": [{"type": "text", "text": "配置校验失败: " + "; ".join(errors)}],
-                }
+                return _error("配置校验失败: " + "; ".join(errors))
             save_config(cleaned, data_dir=self.data_dir)
             if "nextPromptPredictions" in cleaned:
                 clear_session_predictions_override(data_dir=self.data_dir)
@@ -271,111 +190,57 @@ class PilotMcpServer:
                 clear_session_quota_saver_override(data_dir=self.data_dir)
             if cleaned.get("circuitBreakerMode") == "off":
                 clear_circuit_breaker_locks(data_dir=self.data_dir)
-            dashboard = self.build_dashboard(refresh_privacy=False)
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(
-                            {"updatedKeys": sorted(cleaned.keys())}, ensure_ascii=False
-                        ),
-                    }
-                ],
-                "structuredContent": dashboard,
-            }
+            return _result(json.dumps({"updatedKeys": sorted(cleaned.keys())}, ensure_ascii=False),
+                           self.build_dashboard(refresh_privacy=False))
 
         if name == "pilot_reset_session":
             action = str(args.get("action") or "")
+            conv_id = args.get("conversationId")
             if action == "unlock_sessions":
-                conv_id = args.get("conversationId")
-                unlocked = reset_session_locks(conv_id=conv_id, data_dir=self.data_dir)
-                dashboard = self.build_dashboard(refresh_privacy=False)
-                dashboard["actionResult"] = f"已解锁 {unlocked} 个本地会话锁"
-                return {
-                    "content": [{"type": "text", "text": dashboard["actionResult"]}],
-                    "structuredContent": dashboard,
-                }
-            if action == "clear_session":
-                conv_id = args.get("conversationId")
+                message = f"已解锁 {reset_session_locks(conv_id=conv_id, data_dir=self.data_dir)} 个本地会话锁"
+            elif action == "clear_session":
                 if not isinstance(conv_id, str) or not conv_id or conv_id != sanitize_conv_id(conv_id):
-                    return {"isError": True, "content": [{"type": "text", "text": "请指定有效会话"}]}
+                    return _error("请指定有效会话")
                 removed = clear_session_history(conv_id, data_dir=self.data_dir)
-                dashboard = self.build_dashboard()
-                dashboard["actionResult"] = "已清理该会话的本地记录" if removed else "会话已不存在"
-                return {"content": [{"type": "text", "text": dashboard["actionResult"]}],
-                        "structuredContent": dashboard}
-            if action == "clear_audit":
+                message = "已清理该会话的本地记录" if removed else "会话已不存在"
+            elif action == "clear_audit":
                 clear_audit(data_dir=self.data_dir)
-                dashboard = self.build_dashboard(refresh_privacy=False)
-                dashboard["actionResult"] = "已清空本地脱敏审计日志"
-                return {
-                    "content": [{"type": "text", "text": dashboard["actionResult"]}],
-                    "structuredContent": dashboard,
-                }
-            if action == "reset_sensitive_patterns":
+                message = "已清空本地脱敏审计日志"
+            elif action == "reset_sensitive_patterns":
                 reset_sensitive_patterns(data_dir=self.data_dir)
-                dashboard = self.build_dashboard(refresh_privacy=False)
-                dashboard["actionResult"] = "已恢复默认敏感路径规则"
-                return {
-                    "content": [{"type": "text", "text": dashboard["actionResult"]}],
-                    "structuredContent": dashboard,
-                }
-            return {
-                "isError": True,
-                "content": [{"type": "text", "text": f"不支持的操作: {action}"}],
-            }
+                message = "已恢复默认敏感路径规则"
+            else:
+                return _error(f"不支持的操作: {action}")
+            dashboard = self.build_dashboard(refresh_privacy=False)
+            dashboard["actionResult"] = message
+            return _result(message, dashboard)
 
         if name == "pilot_check_privacy":
-            report = run_privacy_audit(self.plugin_root)
-            self._cached_privacy = report
-            return {
-                "content": [
-                    {"type": "text", "text": json.dumps(report, ensure_ascii=False)}
-                ],
-                "structuredContent": report,
-            }
+            self._cached_privacy = run_privacy_audit(self.plugin_root)
+            return _result(json.dumps(self._cached_privacy, ensure_ascii=False), self._cached_privacy)
 
         if name == "pilot_export_verification":
             review = build_verification_report(args.get("conversationId") or self._active_conv_id, self.data_dir)
-            return {"content": [{"type": "text", "text": review["markdown"]}], "structuredContent": review}
+            return _result(review["markdown"], review)
 
         if name == "pilot_export_handoff":
             raw_conv = args.get("conversationId")
-            conv_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else self._active_conv_id
+            conv_id = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else self._active_conv_id
             handoff = build_session_handoff_markdown(conv_id=conv_id, data_dir=self.data_dir)
-            return {
-                "content": [{"type": "text", "text": handoff["markdown"]}],
-                "structuredContent": handoff,
-            }
+            return _result(handoff["markdown"], handoff)
 
         if name == "pilot_weekly_audit":
-            raw_days = args.get("days", 7)
-            raw_top = args.get("top", 5)
             try:
-                days = max(1, min(90, int(raw_days)))
-                top_n = max(1, min(20, int(raw_top)))
+                days = max(1, min(90, int(args.get("days", 7))))
+                top_n = max(1, min(20, int(args.get("top", 5))))
             except (TypeError, ValueError):
-                return {
-                    "isError": True,
-                    "content": [{"type": "text", "text": "days 与 top 必须是合法整数"}],
-                }
-            report = collect_transcript_audit(
-                days=days,
-                top_n=top_n,
-                data_dir=self.data_dir,
-                exclude_conv_id=self._active_conv_id,
-            )
+                return _error("days 与 top 必须是合法整数")
+            report = collect_transcript_audit(days=days, top_n=top_n, data_dir=self.data_dir,
+                                              exclude_conv_id=self._active_conv_id)
             markdown = render_audit_markdown(report)
-            payload = {"report": report, "markdown": markdown}
-            return {
-                "content": [{"type": "text", "text": markdown}],
-                "structuredContent": payload,
-            }
+            return _result(markdown, {"report": report, "markdown": markdown})
 
-        return {
-            "isError": True,
-            "content": [{"type": "text", "text": f"未知工具: {name}"}],
-        }
+        return _error(f"未知工具: {name}")
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """处理单条 JSON-RPC 2.0 消息；通知类消息返回 None。"""

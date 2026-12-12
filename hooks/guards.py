@@ -15,58 +15,25 @@ from core.redaction import CODE_AND_DOC_EXTENSIONS
 
 FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file", "view_file"})
 FILE_SEARCH_TOOLS: frozenset[str] = frozenset({"grep_search", "find_by_name"})
-FILE_WRITE_TOOLS: frozenset[str] = frozenset(
-    {
-        "edit_file",
-        "write_file",
-        "apply_edits",
-        "replace_file_content",
-        "multi_replace_file_content",
-    }
-)
+FILE_WRITE_TOOLS: frozenset[str] = frozenset({
+    "edit_file", "write_file", "apply_edits", "replace_file_content", "multi_replace_file_content"
+})
 SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
 
 # 明确放行的示例环境变量文件（不包含真实密钥）
-SAFE_ENV_BASENAMES: frozenset[str] = frozenset(
-    {
-        ".env.example",
-        ".env.sample",
-        ".env.template",
-        ".env.dist",
-        ".env.schema",
-        "env.example",
-    }
-)
+SAFE_ENV_BASENAMES: frozenset[str] = frozenset({
+    ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema", "env.example"
+})
 
 # 文档或纯说明文件扩展名（不触发源码交付测试门禁）
-NON_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".md",
-        ".mdx",
-        ".txt",
-        ".rst",
-        ".adoc",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".svg",
-        ".gif",
-        ".webp",
-    }
-)
+NON_SOURCE_EXTENSIONS: frozenset[str] = frozenset({
+    ".md", ".mdx", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp"
+})
 
-NON_SOURCE_BASENAMES: frozenset[str] = frozenset(
-    {
-        "readme",
-        "readme.md",
-        "license",
-        "license.md",
-        "changelog",
-        "changelog.md",
-        ".gitignore",
-        ".gitattributes",
-    }
-)
+NON_SOURCE_BASENAMES: frozenset[str] = frozenset({
+    "readme", "readme.md", "license", "license.md", "changelog", "changelog.md", ".gitignore",
+    ".gitattributes"
+})
 
 # 常见测试、类型检查与质量验证命令特征（锚定到子命令起始位置；纯构建命令会写产物且不证明行为正确，不计入测试通过）
 TEST_COMMAND_PATTERNS: list[re.Pattern[str]] = [
@@ -735,21 +702,21 @@ def has_masked_exit_code(cmd: str) -> bool:
     return bool(re.search(r"(?:\|\|\s*(?:true|:)|;\s*true)\s*(?:$|;|&|\n)", cmd))
 
 
-def is_readonly_shell_command(cmd: str) -> bool:
-    """判断终端命令是否全部由只读排查命令组成（允许 2>&1 与 >/dev/null 无害重定向，排除写入型参数）。"""
-    if not cmd or "`" in cmd or "$(" in cmd or "<(" in cmd or ">(" in cmd:
-        return False
+def _write_free_segments(cmd: str) -> list[str]:
+    """剥离无害重定向后切分子命令（已去掉前置环境变量）；含命令替换或真实写重定向时返回空列表。"""
+    # 命令替换可在只读命令内嵌套任意写操作，直接拒绝
+    if not cmd or not cmd.strip() or any(tok in cmd for tok in ("`", "$(", "<(", ">(")):
+        return []
     stripped = _HARMLESS_REDIRECT_RE.sub(" ", cmd)
     if _has_unquoted_redirect(stripped):
-        return False
-    segments = _split_shell_segments(stripped)
-    if not segments:
-        return False
-    for seg in segments:
-        clean = _strip_env_prefix(seg)
-        if not clean or not _is_readonly_segment(clean):
-            return False
-    return True
+        return []
+    return [_strip_env_prefix(seg) for seg in _split_shell_segments(stripped)]
+
+
+def is_readonly_shell_command(cmd: str) -> bool:
+    """判断终端命令是否全部由只读排查命令组成（允许 2>&1 与 >/dev/null 无害重定向，排除写入型参数）。"""
+    segments = _write_free_segments(cmd)
+    return bool(segments) and all(seg and _is_readonly_segment(seg) for seg in segments)
 
 
 def matches_custom_test_cmd(command: str, config: dict[str, Any]) -> bool:
@@ -787,27 +754,12 @@ _HARMLESS_REDIRECT_RE = re.compile(
 
 def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
     """判定只读覆写/熔断锁/Plan 锁生效时可放行的终端命令：每个子命令均须为只读排查或测试验证命令。"""
-    if not cmd or not cmd.strip():
-        return False
-    # 命令替换可在只读命令内嵌套任意写操作，直接拒绝
-    if "`" in cmd or "$(" in cmd or "<(" in cmd or ">(" in cmd:
-        return False
-    stripped = _HARMLESS_REDIRECT_RE.sub(" ", cmd)
-    if _has_unquoted_redirect(stripped):
-        return False
-    segments = _split_shell_segments(stripped)
-    if not segments:
-        return False
-
-    for seg in segments:
-        clean = _strip_env_prefix(seg)
-        if not clean:
-            return False
-        if _is_readonly_segment(clean):
-            continue
-        if any(pat.match(clean) for pat in TEST_COMMAND_PATTERNS):
-            continue
-        if matches_custom_test_cmd(clean, config):
-            continue
-        return False
-    return True
+    segments = _write_free_segments(cmd)
+    return bool(segments) and all(
+        seg and (
+            _is_readonly_segment(seg)
+            or any(pat.match(seg) for pat in TEST_COMMAND_PATTERNS)
+            or matches_custom_test_cmd(seg, config)
+        )
+        for seg in segments
+    )

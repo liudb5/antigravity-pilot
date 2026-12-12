@@ -67,14 +67,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
-def resolve_plugin_root() -> Path:
-    """解析当前插件根目录路径。"""
-    env_root = os.environ.get("PLUGIN_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser().resolve()
-    return Path(__file__).resolve().parent.parent
-
-
 def _is_unexpanded_placeholder(raw: str) -> bool:
     """判断路径字符串是否包含未展开的环境变量占位符。"""
     text = raw.strip()
@@ -170,65 +162,6 @@ def _normalize_str_list(value: Any, fallback: list[str]) -> list[str]:
     return result
 
 
-def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
-    """按严格 Schema 规范化配置对象，忽略未知异常类型。"""
-    cfg = copy.deepcopy(DEFAULT_CONFIG)
-    if not isinstance(raw, dict):
-        return cfg
-
-    if raw.get("routingMode") in VALID_ROUTING_MODES:
-        cfg["routingMode"] = raw["routingMode"]
-    if raw.get("accountTier") in VALID_ACCOUNT_TIERS:
-        cfg["accountTier"] = raw["accountTier"]
-    if raw.get("routingBadgeMode") in VALID_BADGE_MODES:
-        cfg["routingBadgeMode"] = raw["routingBadgeMode"]
-    if raw.get("hookNoticeMode") in VALID_HOOK_NOTICE_MODES:
-        cfg["hookNoticeMode"] = raw["hookNoticeMode"]
-
-    cfg["maxRetries"] = _clamp_int(raw.get("maxRetries"), 0, 50, cfg["maxRetries"])
-    cfg["circuitBreakerThreshold"] = _clamp_int(
-        raw.get("circuitBreakerThreshold"), 1, 20, cfg["circuitBreakerThreshold"]
-    )
-
-    cfg["auditRetentionDays"] = _clamp_int(raw.get("auditRetentionDays"), 1, 90, 7)
-    if isinstance(raw.get("requiredChecks"), list):
-        cfg["requiredChecks"] = _normalize_str_list(raw["requiredChecks"], [])[:32]
-    if isinstance(raw.get("deliveryTestGate"), bool):
-        cfg["deliveryTestGate"] = raw["deliveryTestGate"]
-    if isinstance(raw.get("deliveryTestCmd"), str):
-        cfg["deliveryTestCmd"] = raw["deliveryTestCmd"].strip()[:300]
-    if isinstance(raw.get("planApprovalGuard"), bool):
-        cfg["planApprovalGuard"] = raw["planApprovalGuard"]
-    if isinstance(raw.get("nextPromptPredictions"), bool):
-        cfg["nextPromptPredictions"] = raw["nextPromptPredictions"]
-    if isinstance(raw.get("quotaSaverMode"), bool):
-        cfg["quotaSaverMode"] = raw["quotaSaverMode"]
-    if isinstance(raw.get("preferBuiltinSubagents"), bool):
-        cfg["preferBuiltinSubagents"] = raw["preferBuiltinSubagents"]
-    if isinstance(raw.get("prePlanReview"), bool):
-        cfg["prePlanReview"] = raw["prePlanReview"]
-    if isinstance(raw.get("postPlanBlindReview"), bool):
-        cfg["postPlanBlindReview"] = raw["postPlanBlindReview"]
-
-    for guard_key in (
-        "circuitBreakerMode",
-        "privacyGuardMode",
-        "outboundNetworkGuard",
-        "dangerousCommandGuard",
-    ):
-        if raw.get(guard_key) in VALID_GUARD_MODES:
-            cfg[guard_key] = raw[guard_key]
-
-    if "sensitivePathPatterns" in raw:
-        cfg["sensitivePathPatterns"] = _normalize_str_list(
-            raw["sensitivePathPatterns"], DEFAULT_SENSITIVE_PATTERNS
-        )
-    if "sensitivePathAllowlist" in raw:
-        cfg["sensitivePathAllowlist"] = _normalize_str_list(raw["sensitivePathAllowlist"], [])
-
-    return cfg
-
-
 _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "routingMode": VALID_ROUTING_MODES,
     "accountTier": VALID_ACCOUNT_TIERS,
@@ -258,6 +191,32 @@ _BOOL_FIELDS: frozenset[str] = frozenset(
     }
 )
 _LIST_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist", "requiredChecks"})
+
+
+def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """按严格 Schema 规范化配置对象，忽略未知异常类型。"""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if not isinstance(raw, dict):
+        return cfg
+    for key, allowed in _ENUM_FIELDS.items():
+        if raw.get(key) in allowed:
+            cfg[key] = raw[key]
+    for key, (lo, hi) in _INT_RANGES.items():
+        cfg[key] = _clamp_int(raw.get(key), lo, hi, cfg[key])
+    for key in _BOOL_FIELDS:
+        if isinstance(raw.get(key), bool):
+            cfg[key] = raw[key]
+    if isinstance(raw.get("requiredChecks"), list):
+        cfg["requiredChecks"] = _normalize_str_list(raw["requiredChecks"], [])[:32]
+    if isinstance(raw.get("deliveryTestCmd"), str):
+        cfg["deliveryTestCmd"] = raw["deliveryTestCmd"].strip()[:300]
+    if "sensitivePathPatterns" in raw:
+        cfg["sensitivePathPatterns"] = _normalize_str_list(
+            raw["sensitivePathPatterns"], DEFAULT_SENSITIVE_PATTERNS
+        )
+    if "sensitivePathAllowlist" in raw:
+        cfg["sensitivePathAllowlist"] = _normalize_str_list(raw["sensitivePathAllowlist"], [])
+    return cfg
 
 
 def validate_config_patch(patch: Any) -> tuple[dict[str, Any], list[str]]:

@@ -174,12 +174,6 @@ def lookup_result(path: Path, step: int | None, call_id: str) -> tuple[str, int 
     return "", None
 
 
-def resolve_tool_outcome_from_transcript(transcript_path: Path | None, step_idx: int | None) -> str | None:
-    if transcript_path:
-        return lookup_result(transcript_path, step_idx, "")[0] or None
-    return None
-
-
 def inspect_stop_brakes(transcript_path: Path | None) -> dict[str, bool]:
     """单次尾读检测 429 限流、原生 /goal 或 /swarm 活跃态以及 /compact 发生痕迹。"""
     result = {

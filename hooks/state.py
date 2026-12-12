@@ -199,13 +199,23 @@ def update_session(
         return session
 
 
-def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None = None) -> int:
-    """解除指定会话（或全部活跃会话）的熔断锁与 Plan 锁。"""
+def clear_breaker_state(session: dict[str, Any]) -> None:
+    """统一重置熔断锁状态与失败计数。"""
+    session.update(circuitBreakerTripped=False, breakerPrompted=False, breakerAskTriggered=False,
+                   pendingBreakerUnlockCallIds=[])
+    reset_failures(session)
+
+
+def _mutate_sessions(
+    data_dir: str | Path | None,
+    mutator: Callable[[dict[str, Any]], bool],
+    conv_id: str | None = None,
+) -> int:
+    """对指定会话（或全部会话）逐个加锁执行 读 -> 改 -> 原子写回；mutator 返回 False 表示无需写回。"""
     resolved_dir = resolve_data_dir(data_dir)
     sessions_dir = resolved_dir / "sessions"
     if not sessions_dir.is_dir():
         return 0
-
     targets = (
         [_session_path(resolved_dir, sanitize_conv_id(conv_id))]
         if conv_id
@@ -218,88 +228,51 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
         with file_lock(_session_lock_path(resolved_dir, path.stem)):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
+                if not isinstance(data, dict) or mutator(data) is False:
                     continue
-                data["circuitBreakerTripped"] = False
-                data["breakerPrompted"] = False
-                data["breakerAskTriggered"] = False
-                data["pendingBreakerUnlockCallIds"] = []
-                reset_failures(data)
-                data["planLockActive"] = False
-                data["planApproved"] = True
-                data["testWeakeningEvents"] = []
-                data["testWeakeningPrompted"] = False
-                data["postPlanReviewPrompted"] = False
-                data["lastStopActionCount"] = -1
                 data["updatedAt"] = time.time()
                 atomic_write_json(path, data)
                 count += 1
             except (OSError, ValueError):
                 continue
     return count
+
+
+def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None = None) -> int:
+    """解除指定会话（或全部活跃会话）的熔断锁与 Plan 锁。"""
+
+    def unlock(data: dict[str, Any]) -> bool:
+        clear_breaker_state(data)
+        data.update(planLockActive=False, planApproved=True, testWeakeningEvents=[],
+                    testWeakeningPrompted=False, postPlanReviewPrompted=False, lastStopActionCount=-1)
+        return True
+
+    return _mutate_sessions(data_dir, unlock, conv_id)
 
 
 def clear_circuit_breaker_locks(data_dir: str | Path | None = None) -> int:
     """清除全部活跃会话的熔断锁状态（保留 Plan 锁），用于将 circuitBreakerMode 切换为 off 时同步生效。"""
-    resolved_dir = resolve_data_dir(data_dir)
-    sessions_dir = resolved_dir / "sessions"
-    if not sessions_dir.is_dir():
-        return 0
 
-    count = 0
-    for path in sessions_dir.glob("*.json"):
-        if not path.is_file():
-            continue
-        with file_lock(_session_lock_path(resolved_dir, path.stem)):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    continue
-                if not (
-                    data.get("circuitBreakerTripped")
-                    or data.get("breakerAskTriggered")
-                    or data.get("pendingBreakerUnlockCallIds")
-                ):
-                    continue
-                data["circuitBreakerTripped"] = False
-                data["breakerPrompted"] = False
-                data["breakerAskTriggered"] = False
-                data["pendingBreakerUnlockCallIds"] = []
-                reset_failures(data)
-                data["updatedAt"] = time.time()
-                atomic_write_json(path, data)
-                count += 1
-            except (OSError, ValueError):
-                continue
-    return count
+    def clear(data: dict[str, Any]) -> bool:
+        if not (data.get("circuitBreakerTripped") or data.get("breakerAskTriggered")
+                or data.get("pendingBreakerUnlockCallIds")):
+            return False
+        clear_breaker_state(data)
+        return True
+
+    return _mutate_sessions(data_dir, clear)
 
 
 def _clear_session_override_field(field_name: str, data_dir: str | Path | None = None) -> int:
-    """清除全部活跃会话的指定口头覆写字段，使全局配置立即生效。"""
-    resolved_dir = resolve_data_dir(data_dir)
-    sessions_dir = resolved_dir / "sessions"
-    if not sessions_dir.is_dir():
-        return 0
+    """清除全部活跃会话的指定口头覆写字段，使全局配置立即生效（保留 lastInjectedPolicyKey 以感知状态翻转）。"""
 
-    count = 0
-    for path in sessions_dir.glob("*.json"):
-        if not path.is_file():
-            continue
-        with file_lock(_session_lock_path(resolved_dir, path.stem)):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    continue
-                if data.get(field_name) is None:
-                    continue
-                # 仅清除口头覆写并保留 lastInjectedPolicyKey，确保下一轮能感知状态翻转
-                data[field_name] = None
-                data["updatedAt"] = time.time()
-                atomic_write_json(path, data)
-                count += 1
-            except (OSError, ValueError):
-                continue
-    return count
+    def clear(data: dict[str, Any]) -> bool:
+        if data.get(field_name) is None:
+            return False
+        data[field_name] = None
+        return True
+
+    return _mutate_sessions(data_dir, clear)
 
 
 def clear_session_predictions_override(data_dir: str | Path | None = None) -> int:
@@ -570,17 +543,14 @@ def build_session_handoff_markdown(
         last_test_cmd = str(session.get("lastTestCmd") or "").strip()
         dirty = bool(session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest"))
 
+    passed_line = failed_line = "无"
     if last_test_passed is True:
         passed_line = f"`{last_test_cmd}`（通过）" if last_test_cmd else "最近测试通过"
-        failed_line = "无"
         untested_line = "存在测试通过后的新增源码修改，交付前需重跑校验" if dirty else "无"
     elif last_test_passed is False:
-        passed_line = "无"
         failed_line = f"`{last_test_cmd}`（最近一次失败）" if last_test_cmd else "最近一次校验失败"
         untested_line = "无"
     else:
-        passed_line = "无"
-        failed_line = "无"
         untested_line = "本会话尚未记录到真实测试命令执行"
 
     all_audits = read_audit(data_dir=resolved_dir, limit=MAX_AUDIT_LINES)
@@ -600,13 +570,9 @@ def build_session_handoff_markdown(
         f"- 源码版本 r{session['revision']} · 最近路由 {session['lastRoute'] or '未记录'}", "",
         f"## 3. 已修改文件（{len(edited_files)} 个）",
     ]
-    if shown_files:
-        for fpath in shown_files:
-            lines.append(f"  - `{fpath}`")
-        if len(edited_files) > len(shown_files):
-            lines.append(f"  - … 其余 {len(edited_files) - len(shown_files)} 个文件已省略")
-    else:
-        lines.append("  - 暂无记录")
+    lines += [f"  - `{fpath}`" for fpath in shown_files] or ["  - 暂无记录"]
+    if len(edited_files) > len(shown_files):
+        lines.append(f"  - … 其余 {len(edited_files) - len(shown_files)} 个文件已省略")
 
     lines.extend(["", "## 4. 已确认的重要决策", "- 待补充，插件不保存原始对话。", "",
                   "## 5. 测试与验收结果"])
@@ -618,24 +584,11 @@ def build_session_handoff_markdown(
     lines.extend(["", "## 6. 未解决问题与近期审计"])
     if session["stateRecovered"]:
         lines.append("- 此会话曾出现状态损坏，需人工核对。")
-    if sess_audits:
-        for rec in sess_audits:
-            ts = str(rec.get("ts") or "")
-            action = str(rec.get("action") or "")
-            event = str(rec.get("event") or "")
-            reason = str(rec.get("reason") or "")
-            lines.append(f"- [{ts}] `{event}/{action}`: {reason}")
-    else:
-        lines.append("- 本会话暂无拦截或熔断事件")
-
-    lines.extend(
-        [
-            "",
-            "## 7. 新会话首步指令",
-            "- " + next_step(session),
-            "",
-        ]
-    )
+    lines += [
+        f"- [{rec.get('ts') or ''}] `{rec.get('event') or ''}/{rec.get('action') or ''}`: {rec.get('reason') or ''}"
+        for rec in sess_audits
+    ] or ["- 本会话暂无拦截或熔断事件"]
+    lines += ["", "## 7. 新会话首步指令", "- " + next_step(session), ""]
 
     return {
         "conversationId": session["conversationId"],

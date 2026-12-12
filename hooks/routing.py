@@ -37,55 +37,6 @@ _PREDICTIONS_META_SUFFIX_RE = re.compile(
 )
 
 
-def _is_quoted_match(clause: str, match: re.Match[str]) -> bool:
-    """判断匹配片段是否被引号或反引号包裹，避免代码/示例讨论误触发。"""
-    start, end = match.span()
-    left = clause[start - 1] if start > 0 else ""
-    right = clause[end] if end < len(clause) else ""
-    if left == "`" or right == "`":
-        return True
-    return bool(left and right and left in "\"'“‘「『" and right in "\"'”’」』")
-
-
-def _parse_bool_clause_directive(
-    lower: str,
-    on_re: re.Pattern[str],
-    off_re: re.Pattern[str],
-) -> bool | None:
-    """按子句解析布尔型口头开关指令，排除否定开启、引号引用与元讨论误触发。"""
-    for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
-        if not clause.strip():
-            continue
-        match = off_re.search(clause)
-        value: bool | None = False if match else None
-        if match is None:
-            match = on_re.search(clause)
-            if match:
-                value = True
-        if match is None or value is None:
-            continue
-        if _is_quoted_match(clause, match):
-            continue
-        prefix = clause[: match.start()]
-        suffix = clause[match.end() :]
-        if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
-            continue
-        if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
-            continue
-        return value
-    return None
-
-
-def _parse_predictions_directive(lower: str) -> bool | None:
-    """按子句解析下一条消息预测开/关指令，排除否定开启与元讨论误触发。"""
-    return _parse_bool_clause_directive(lower, _PREDICTIONS_ON_RE, _PREDICTIONS_OFF_RE)
-
-
-def _parse_quota_saver_directive(lower: str) -> bool | None:
-    """按子句解析省额保缓存模式开/关指令，排除否定开启与元讨论误触发。"""
-    return _parse_bool_clause_directive(lower, _QUOTA_SAVER_ON_RE, _QUOTA_SAVER_OFF_RE)
-
-
 _DIRECTIVE_NEG_PREFIX_RE = re.compile(
     r"(?:不要|别|不用|无需|禁止|切勿|不能|未|不|don'?t|do\s+not|never)\s*$"
 )
@@ -106,26 +57,50 @@ _APPROVAL_EXPLICIT_RE = re.compile(
 )
 
 
-def _match_safe_clause(lower: str, pattern: re.Pattern[str]) -> bool:
-    """在子句级别安全匹配指令，过滤引号引用、否定前置词与元讨论语句。"""
-    for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
-        stripped = clause.strip()
-        if not stripped:
-            continue
-        match = pattern.search(stripped)
-        if not match:
-            continue
-        if _is_quoted_match(stripped, match):
-            continue
-        prefix = stripped[: match.start()]
-        suffix = stripped[match.end() :]
-        if _DIRECTIVE_NEG_PREFIX_RE.search(prefix):
-            continue
-        if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
-            continue
-        if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
-            continue
+def _is_quoted_match(clause: str, match: re.Match[str]) -> bool:
+    """判断匹配片段是否被引号或反引号包裹，避免代码/示例讨论误触发。"""
+    start, end = match.span()
+    left = clause[start - 1] if start > 0 else ""
+    right = clause[end] if end < len(clause) else ""
+    if left == "`" or right == "`":
         return True
+    return bool(left and right and left in "\"'“‘「『" and right in "\"'”’」』")
+
+
+def _clauses(lower: str) -> list[str]:
+    return [c.strip() for c in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower) if c.strip()]
+
+
+def _is_real_directive(clause: str, match: re.Match[str], *, check_negation: bool = True) -> bool:
+    """过滤引号引用、否定前置词与元讨论语句（如“检查一下关闭预测的逻辑”），判断匹配是否为真实指令。"""
+    if _is_quoted_match(clause, match):
+        return False
+    prefix, suffix = clause[: match.start()], clause[match.end() :]
+    if check_negation and _DIRECTIVE_NEG_PREFIX_RE.search(prefix):
+        return False
+    if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
+        return False
+    return not (_PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix))
+
+
+def _parse_bool_clause_directive(lower: str, on_re: re.Pattern[str], off_re: re.Pattern[str]) -> bool | None:
+    """按子句解析布尔型口头开关（关闭优先；否定开启已由 off_re 覆盖，故不再做否定前缀过滤）。"""
+    for clause in _clauses(lower):
+        for value, regex in ((False, off_re), (True, on_re)):
+            match = regex.search(clause)
+            if match:
+                if _is_real_directive(clause, match, check_negation=False):
+                    return value
+                break
+    return None
+
+
+def _match_safe_clause(lower: str, pattern: re.Pattern[str]) -> bool:
+    """在子句级别安全匹配指令。"""
+    for clause in _clauses(lower):
+        match = pattern.search(clause)
+        if match and _is_real_directive(clause, match):
+            return True
     return False
 
 
@@ -135,27 +110,13 @@ def _match_plan_approval(lower: str) -> str | None:
     返回 "explicit"（如“同意，按计划执行”）、"short"（仅“ok/确认/lgtm”等单词）或 None。
     """
     short = False
-    for clause in _PREDICTIONS_CLAUSE_SPLIT_RE.split(lower):
-        stripped = clause.strip()
-        if not stripped:
-            continue
-        if _APPROVAL_STANDALONE_RE.match(stripped):
+    for clause in _clauses(lower):
+        if _APPROVAL_STANDALONE_RE.match(clause):
             short = True
             continue
-        match = _APPROVAL_EXPLICIT_RE.search(stripped)
-        if not match:
-            continue
-        if _is_quoted_match(stripped, match):
-            continue
-        prefix = stripped[: match.start()]
-        suffix = stripped[match.end() :]
-        if _DIRECTIVE_NEG_PREFIX_RE.search(prefix):
-            continue
-        if _PREDICTIONS_META_SUFFIX_RE.search(suffix):
-            continue
-        if _PREDICTIONS_META_PREFIX_RE.search(prefix) and not _PREDICTIONS_ACTION_GUIDE_RE.search(prefix):
-            continue
-        return "explicit"
+        match = _APPROVAL_EXPLICIT_RE.search(clause)
+        if match and _is_real_directive(clause, match):
+            return "explicit"
     return "short" if short else None
 
 
@@ -209,11 +170,11 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
             except ValueError:
                 pass
 
-    pred_directive = _parse_predictions_directive(lower)
+    pred_directive = _parse_bool_clause_directive(lower, _PREDICTIONS_ON_RE, _PREDICTIONS_OFF_RE)
     if pred_directive is not None:
         directives["nextPromptPredictions"] = pred_directive
 
-    quota_directive = _parse_quota_saver_directive(lower)
+    quota_directive = _parse_bool_clause_directive(lower, _QUOTA_SAVER_ON_RE, _QUOTA_SAVER_OFF_RE)
     if quota_directive is not None:
         directives["quotaSaverMode"] = quota_directive
 
