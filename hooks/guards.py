@@ -562,8 +562,8 @@ def is_source_file(path_str: str) -> bool:
     return True
 
 
-def _split_shell_segments(cmd: str) -> list[str]:
-    """按引号外的命令分隔符（&&, ||, ;, &, |, 换行）切分命令片段。"""
+def _split_shell_segments(cmd: str, *, reject_redirect: bool = False) -> list[str]:
+    """按引号外的命令分隔符（&&, ||, ;, &, |, 换行）切分命令片段；reject_redirect 为真时遇引号外 `>` 返回空列表。"""
     segments: list[str] = []
     buf: list[str] = []
     quote: str | None = None
@@ -594,19 +594,14 @@ def _split_shell_segments(cmd: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
-        if cmd[i : i + 2] in ("&&", "||"):
+        if reject_redirect and ch == ">":
+            return []
+        if cmd[i : i + 2] in ("&&", "||") or ch in (";", "&", "|", "\n"):
             seg = "".join(buf).strip()
             if seg:
                 segments.append(seg)
             buf = []
-            i += 2
-            continue
-        if ch in (";", "&", "|", "\n"):
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
-            i += 1
+            i += 2 if cmd[i : i + 2] in ("&&", "||") else 1
             continue
         buf.append(ch)
         i += 1
@@ -631,29 +626,6 @@ def _strip_env_prefix(segment: str) -> str:
             continue
         break
     return cur
-
-
-def _has_unquoted_redirect(cmd: str) -> bool:
-    """判断命令是否在引号外包含重定向写符号（> 或 >>）。"""
-    quote: str | None = None
-    escaped = False
-    for ch in cmd:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and quote != "'":
-            escaped = True
-            continue
-        if quote:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            continue
-        if ch == ">":
-            return True
-    return False
 
 
 # 只读命令中仍可能产生写入/删除副作用的参数
@@ -708,9 +680,7 @@ def _write_free_segments(cmd: str) -> list[str]:
     if not cmd or not cmd.strip() or any(tok in cmd for tok in ("`", "$(", "<(", ">(")):
         return []
     stripped = _HARMLESS_REDIRECT_RE.sub(" ", cmd)
-    if _has_unquoted_redirect(stripped):
-        return []
-    return [_strip_env_prefix(seg) for seg in _split_shell_segments(stripped)]
+    return [_strip_env_prefix(seg) for seg in _split_shell_segments(stripped, reject_redirect=True)]
 
 
 def is_readonly_shell_command(cmd: str) -> bool:

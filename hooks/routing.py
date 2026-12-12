@@ -225,7 +225,7 @@ def estimate_turn_mode(
     ):
         return "L4"
 
-    if directives.get("readOnlyOnly") or directives.get("isReadOnlyPrompt"):
+    if directives.get("isReadOnlyPrompt"):
         return "L0"
 
     if directives.get("skipApproval") or directives.get("isApproval"):
@@ -245,7 +245,6 @@ def estimate_turn_mode(
 
     if (
         config.get("routingMode") == "plan_first"
-        or (session.get("planLockActive") and not session.get("planApproved"))
         or re.search(
             r"(重构|架构|方案|计划|设计|新增模块|跨文件|迁移|开发一个|\brefactor\b|\barchitect)",
             lower,
