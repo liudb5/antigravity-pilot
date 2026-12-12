@@ -176,6 +176,14 @@ def scan_panel_html(plugin_root: Path) -> tuple[bool, int, list[dict[str, Any]]]
                     "detail": f"命中外部资源或外联 API 规则: {rule_name}",
                 }
             )
+    csp = re.search(r"""<meta\s+http-equiv=["']Content-Security-Policy["']\s+content="([^"]+)"\s*/?>""",
+                    content, re.I)
+    allowed = {"default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
+               "img-src data:", "base-uri 'none'", "form-action 'none'", "connect-src 'none'"}
+    directives = {d.strip() for d in csp.group(1).split(";") if d.strip()} if csp else set()
+    if "default-src 'none'" not in directives or not directives.issubset(allowed):
+        violations.append({"file": "mcp/panel/panel.html", "rule": "missing_csp",
+                           "detail": "面板缺少离线内容安全策略，或含未获允许的指令"})
     if size_bytes >= 1024 * 1024:
         violations.append(
             {
@@ -190,6 +198,7 @@ def scan_panel_html(plugin_root: Path) -> tuple[bool, int, list[dict[str, Any]]]
 # 与 ui-src/build.mjs 保持完全一致的面板源码哈希输入清单
 PANEL_HASH_SOURCES: tuple[str, ...] = (
     "ui-src/app.js",
+    "ui-src/delivery.js",
     "ui-src/index.html",
     "ui-src/styles.css",
     "ui-src/build.mjs",

@@ -1,3 +1,4 @@
+import { bindDelivery, renderDelivery, selectReview, confirmAction } from './delivery.js';
 import {
   App,
   applyDocumentTheme,
@@ -9,7 +10,7 @@ import {
 const app = new App({ name: 'AGY Pilot', version: __AGY_PILOT_VERSION__ }, {});
 
 const ROUTING_MODE_DESC = {
-  auto: '按任务规模自动分流至 L0 直出、L1 澄清、L2 规划或 L3 多 Agent。',
+  auto: '结合任务风险、用户指令和模块依赖在 L0–L4 之间选择。',
   plan_first: '修改源码前默认进入 Plan 审批锁，经你明确同意后再动手改代码。',
   guard_only: '保留原生对话节奏，仅运行隐私、外传、高危命令与熔断等确定性护栏。',
 };
@@ -217,6 +218,25 @@ function renderSessions(sessions, activeConvId = null) {
       actions.appendChild(unlockBtn);
     }
 
+    const review = document.createElement('button');
+    review.type = 'button';
+    review.className = 'btn btn-xs btn-secondary';
+    review.textContent = '验收';
+    review.addEventListener('click', () => { selectReview(rawId); switchTab('verify'); });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn btn-xs btn-danger-ghost';
+    remove.textContent = '清理';
+    remove.addEventListener('click', () => confirmAction(
+      '清理此会话？', '移除 ' + rawId + ' 的 Pilot 状态、锁与审计记录。保留宿主对话和项目文件。', '确认清理',
+      async () => {
+        if (await callServer('pilot_reset_session', {action: 'clear_session', conversationId: rawId})) {
+          document.getElementById('handoff-preview-box').classList.add('hidden');
+          document.getElementById('handoff-preview-text').textContent = '';
+        }
+      }
+    ));
+    actions.append(review, remove);
     head.append(idWrap, actions);
 
     const meta = document.createElement('div');
@@ -359,7 +379,7 @@ function renderDashboard(data, { showActionToast = true } = {}) {
   if (descEl) descEl.textContent = ROUTING_MODE_DESC[routingMode] || ROUTING_MODE_DESC.auto;
 
   syncSegmentValue('cfg-accountTier', cfg.accountTier || 'free');
-  syncSegmentValue('cfg-routingBadgeMode', cfg.routingBadgeMode || 'all');
+  syncSegmentValue('cfg-routingBadgeMode', cfg.routingBadgeMode || 'non_trivial');
   syncSegmentValue('cfg-hookNoticeMode', cfg.hookNoticeMode || 'all');
   const breakerMode = cfg.circuitBreakerMode || 'force_ask';
   syncSegmentValue('cfg-circuitBreakerMode', breakerMode);
@@ -392,6 +412,10 @@ function renderDashboard(data, { showActionToast = true } = {}) {
   if (breakerEl) breakerEl.value = String(cfg.circuitBreakerThreshold ?? 3);
   const cmdEl = document.getElementById('cfg-deliveryTestCmd');
   if (cmdEl) cmdEl.value = cfg.deliveryTestCmd || '';
+
+  document.getElementById('cfg-auditRetentionDays').value = cfg.auditRetentionDays ?? 7;
+  document.getElementById('cfg-requiredChecks').value = (cfg.requiredChecks || []).join('\n');
+  renderDelivery(data, formatRelativeTime);
 
   const allowlist = cfg.sensitivePathAllowlist || [];
   const denylist = cfg.sensitivePathPatterns || [];
@@ -603,6 +627,18 @@ async function exportSessionHandoff(conversationId) {
 }
 
 function bindEvents() {
+  bindDelivery(app, showToast, switchTab, () => callServer('pilot_get_dashboard'), updateConfig);
+  document.querySelector('.nav-segment').addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const tabs = [...document.querySelectorAll('.tab-btn')];
+    const index = tabs.indexOf(document.activeElement);
+    if (index < 0) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+      (index + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
+    tabs[next].focus();
+    switchTab(tabs[next].dataset.tab);
+  });
   // 主导航 Tab
   for (const btn of document.querySelectorAll('.tab-btn')) {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -610,7 +646,7 @@ function bindEvents() {
 
   // 点击顶部“锁定会话” KPI 直达会话卡片
   document.getElementById('kpi-locked-tile')?.addEventListener('click', () => {
-    switchTab('config');
+    switchTab('sessions');
     document.getElementById('sessions-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
 
@@ -745,6 +781,7 @@ function bindEvents() {
   // 自定义交付测试命令
   const saveTestCmd = () => {
     const val = (document.getElementById('cfg-deliveryTestCmd')?.value || '').trim();
+    if (val.includes('[已隐藏]')) return showToast('请移除敏感参数后重新保存', true);
     updateConfig({ deliveryTestCmd: val }, val ? '交付验证命令已保存' : '已恢复自动识别测试命令');
   };
   document.getElementById('btn-save-test-cmd')?.addEventListener('click', saveTestCmd);
@@ -795,7 +832,8 @@ function bindEvents() {
   });
 
   // 会话解锁与审计操作
-  const unlockAll = () => callServer('pilot_reset_session', { action: 'unlock_sessions' });
+  const unlockAll = () => confirmAction('解除全部会话锁？', '这会解除所有本地会话的熔断锁与计划审批锁。', '全部解锁',
+    () => callServer('pilot_reset_session', { action: 'unlock_sessions' }));
   document.getElementById('btn-unlock-all')?.addEventListener('click', unlockAll);
   document.getElementById('btn-unlock-banner')?.addEventListener('click', unlockAll);
 
@@ -819,7 +857,8 @@ function bindEvents() {
     });
   });
   document.getElementById('btn-clear-audit')?.addEventListener('click', () => {
-    callServer('pilot_reset_session', { action: 'clear_audit' });
+    confirmAction('清空审计日志？', '已清空的记录无法恢复。会话与项目文件会保留。', '清空',
+      () => callServer('pilot_reset_session', { action: 'clear_audit' }));
   });
 
   const privacyTopBtn = document.getElementById('btn-run-privacy');

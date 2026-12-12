@@ -1,0 +1,157 @@
+// Browser integration test. Only the parent host is simulated. Hooks, stdio and HTML are real.
+import { chromium } from 'playwright-core';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const scratch = mkdtempSync(join(tmpdir(), 'pilot-ui-'));
+const options = {cwd: root, env: {...process.env, HOME: scratch, PYTHONDONTWRITEBYTECODE: '1'}};
+const python = process.env.PYTHON || 'python3';
+const host = spawn(python, ['mcp/server.py', '--data-dir', scratch], options);
+const calls = new Map();
+let serial = 0;
+createInterface({input: host.stdout}).on('line', line => {
+  const response = JSON.parse(line);
+  calls.get(response.id)?.(response);
+  calls.delete(response.id);
+});
+host.stderr.pipe(process.stderr);
+
+function rpc(method, params) {
+  const id = ++serial;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('No MCP response for ' + method)), 8000);
+    calls.set(id, response => { clearTimeout(timeout); resolve(response); });
+    host.stdin.write(JSON.stringify({jsonrpc:'2.0', id, method, params}) + '\n');
+  });
+}
+
+const requests = [];
+const errors = [];
+const current = 'checkout-revision-28';
+const shots = process.env.PILOT_SCREENSHOTS;
+let browser;
+
+async function open(page, html, theme) {
+  await page.setContent('<style>body{margin:0}iframe{width:100%;height:100%;border:0;display:block}</style><iframe title="Pilot"></iframe>');
+  await page.evaluate(({html, theme}) => {
+    const frame = document.querySelector('iframe');
+    window.onmessage = async ({source, data}) => {
+      if (source !== frame.contentWindow || data.id === undefined) return;
+      const base = {jsonrpc: '2.0', id: data.id};
+      if (data.method === 'ui/initialize') {
+        source.postMessage({...base, result: {protocolVersion: data.params.protocolVersion,
+          hostInfo:{name:'pilot-test', version:'1.0'}, hostCapabilities:{serverTools:{}},
+          hostContext:{theme, displayMode:'inline'}}}, '*');
+      } else if (data.method === 'tools/call') {
+        const response = await window.pilotTestRpc(data.params);
+        source.postMessage({...response, id: data.id}, '*');
+      } else source.postMessage({...base, result:{}}, '*');
+    };
+    frame.srcdoc = html;
+  }, {html, theme});
+  const view = page.frameLocator('iframe');
+  await view.locator('#privacy-status-text').filter({hasText:/已审/}).waitFor();
+  return view;
+}
+
+try {
+  browser = await chromium.launch({channel:'chrome', headless:true});
+  const page = await browser.newPage({viewport:{width:420, height:860}, colorScheme:'light', reducedMotion:'reduce'});
+  page.setDefaultTimeout(6000);
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text().slice(0, 140)); });
+  await page.route(/^https?:/, route => { requests.push(route.request().url()); route.abort(); });
+  await page.exposeFunction('pilotTestRpc', params => rpc('tools/call', {
+    ...params, _meta:{'antigravity.google/root_conversation_id':current}
+  }));
+  const response = await rpc('resources/read', {uri:'ui://agy-pilot/panel.html'});
+  const html = response.result.contents[0].text;
+  let view = await open(page, html, 'light');
+  assert.match(await view.locator('#home-proof').innerText(), /首次会话/);
+  execFileSync(python, ['-c', `
+import sys
+from hooks.engine import process_hook_event as run
+from hooks.config import save_config
+data = sys.argv[1]
+save_config({"deliveryTestGate": True, "requiredChecks":["npm run typecheck", "npm test", "npm run lint", "npm run test:e2e"]}, data_dir=data)
+for conv in ("docs-update", "checkout-revision-28"):
+    def event(name, **kw):
+        return run(dict(hookEventName=name, conversationId=conv, **kw),data_dir=data)
+    event("PreInvocation",lastUserInput="重构订单计算模块")
+    event("PostToolUse",toolCall={"name":"run_command","args":{"CommandLine":"npm run typecheck"}},exitCode=0)
+    event("PostToolUse",toolCall={"name":"edit_file","args":{"Path":"tests/test_checkout.py","Target":"assert amount == 100","Replacement":"assert amount > 0"}})
+    for cmd, code in [("npm test",1),("npm run lint",0)]:
+        event("PostToolUse",toolCall={"name":"run_command","args":{"CommandLine":cmd}},exitCode=code)
+    event("Stop",fullyIdle=True)
+`, scratch], options);
+  await view.locator('#btn-refresh').click();
+  await view.locator('#home-proof').filter({hasText: '有检查失败'}).waitFor();
+  const shot = async name => {
+    if (!shots) return;
+    mkdirSync(shots, {recursive:true});
+    await view.locator('#toast-bar').waitFor({state:'hidden'});
+    await page.screenshot({path: join(shots, name + '.png')});
+  };
+  await shot('overview');
+  await view.locator('[data-open=verify]').click();
+  const text = await view.locator('#check-list').innerText();
+  for (const label of ['通过', '失败', '已过期', '未执行']) assert.ok(text.includes(label), text);
+  assert.match(await view.locator('#finding-list').innerText(), /预期变化 1/);
+  await shot('verification');
+  await view.locator('#btn-report').click();
+  await view.locator('#report-text').filter({hasText:'npm test'}).waitFor();
+  await view.locator('#verify-session').selectOption('docs-update');
+  assert.ok(await view.locator('#report-box').isHidden());
+  await view.locator('[data-tab=guard]').click();
+  await view.locator('#cfg-requiredChecks').fill('npm test\nnpm run lint');
+  await view.locator('#btn-save-required').click();
+  await view.locator('#toast-bar').filter({hasText:'已更新必需检查'}).waitFor();
+  await view.locator('[data-tab=config]').click();
+  await view.locator('#cfg-auditRetentionDays').fill('91');
+  await view.locator('#btn-save-days').click();
+  await view.locator('#toast-bar').filter({hasText:'整数'}).waitFor();
+  await view.locator('#cfg-auditRetentionDays').fill('14');
+  await view.locator('#btn-save-days').click();
+  await view.locator('#toast-bar').filter({hasText:'已保存'}).waitFor();
+  view = await open(page, html, 'dark');
+  assert.equal(await view.locator('#cfg-requiredChecks').inputValue(),'npm test\nnpm run lint');
+  assert.equal(await view.locator('#cfg-auditRetentionDays').inputValue(),'14');
+  await view.locator('[data-tab=verify]').click();
+  await shot('verification-dark');
+  for (const width of [320, 390, 720]) {
+    await page.setViewportSize({width, height:800});
+    for (const tab of ['home','guard','config','sessions','verify','modes','audit']) {
+      await view.locator('[data-tab=' + tab + ']').click();
+      const overflow = await view.locator('html').evaluate(el => el.scrollWidth - el.clientWidth);
+      assert.ok(overflow < 2, tab + ' overflow ' + overflow + 'px at ' + width);
+    }
+  }
+  await view.locator('[data-tab=sessions]').click();
+  await view.locator('.session-item').first().getByText('交接卡').click();
+  await view.locator('#handoff-preview-text').filter({hasText:'npm test'}).waitFor();
+  await view.locator('.session-item').last().getByText('清理').click();
+  await view.locator('#confirm-dialog button[value=cancel]').click();
+  assert.equal(await view.locator('.session-item').count(), 2);
+  await view.locator('.session-item').last().getByText('清理').click();
+  await view.locator('#confirm-ok').click();
+  await view.locator('.session-item').nth(1).waitFor({state:'detached'});
+  assert.equal(await view.locator('.session-item').count(), 1);
+  await view.locator('#btn-run-privacy').click();
+  await view.locator('#toast-bar').filter({hasText:'自检通过'}).waitFor();
+  assert.deepEqual(requests, []);
+  assert.deepEqual(errors, []);
+  console.log('Panel passed: 7 tabs, 3 widths, light/dark, state, handoff, export, confirmation and privacy.');
+} catch (e) {
+  console.error({requests, errors});
+  throw e;
+} finally {
+  await browser?.close();
+  host.stdin.end();
+  rmSync(scratch, {recursive:true, force:true});
+}

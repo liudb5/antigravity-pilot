@@ -15,7 +15,7 @@ if (typeof pluginVersion !== 'string' || !pluginVersion) {
 }
 
 // 源码哈希：与 hooks/privacy_scanner.py 的 compute_panel_src_hash 保持完全一致的规则
-const HASH_SOURCES = ['ui-src/app.js', 'ui-src/index.html', 'ui-src/styles.css', 'ui-src/build.mjs'];
+const HASH_SOURCES = ['ui-src/app.js', 'ui-src/delivery.js', 'ui-src/index.html', 'ui-src/styles.css', 'ui-src/build.mjs'];
 const hasher = createHash('sha256');
 for (const rel of HASH_SOURCES) {
   const text = readFileSync(resolve(repoRoot, rel), 'utf-8').replace(/\r\n/g, '\n');

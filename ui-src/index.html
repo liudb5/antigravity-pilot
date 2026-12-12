@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
   <!--SRC_HASH-->
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY Pilot 控制面板</title>
@@ -49,6 +50,9 @@
             </div>
           </div>
         </div>
+        <button class="refresh-action" id="btn-refresh" type="button" aria-label="刷新面板" title="刷新本地状态">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+        </button>
         <button id="btn-run-privacy" class="icon-pill-btn" type="button" title="执行离线 AST 与 HTML 零外联自检">
           <svg class="btn-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 1.8 13.2 4v3.8c0 3.2-2.2 5.5-5.2 6.4-3-.9-5.2-3.2-5.2-6.4V4L8 1.8Z" />
@@ -58,6 +62,59 @@
         </button>
       </div>
 
+    </header>
+    <nav class="nav-segment" role="tablist" aria-label="工作区视图">
+      <button class="tab-btn active" data-tab="home" type="button" role="tab" aria-selected="true" aria-controls="tab-home">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>
+        <span>总览</span>
+      </button>
+      <button class="tab-btn" data-tab="sessions" type="button" role="tab" aria-selected="false" aria-controls="tab-sessions">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v13H9l-5 4z M8 8h8 M8 12h5"/></svg>
+        <span>会话</span>
+      </button>
+      <button class="tab-btn" data-tab="verify" type="button" role="tab" aria-selected="false" aria-controls="tab-verify">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6v4H9z M8 5H5v16h14V5h-3 M8 13l3 3 5-6"/></svg>
+        <span>验收</span>
+      </button>
+      <button class="tab-btn" data-tab="modes" type="button" role="tab" aria-selected="false" aria-controls="tab-modes">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h5l8 14h4 M4 19h5l2-4 M14 9l3-4h4 M18 2l3 3-3 3 M18 16l3 3-3 3"/></svg>
+        <span>调度</span>
+      </button>
+      <button class="tab-btn" data-tab="guard" type="button" role="tab" aria-selected="false" aria-controls="tab-guard">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l8 4v6q0 6-8 10-8-4-8-10V6z M9 12l2 2 4-5"/></svg>
+        <span>护栏</span>
+      </button>
+      <button class="tab-btn" data-tab="audit" type="button" role="tab" aria-selected="false" aria-controls="tab-audit">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20H4V4 M8 16v-4 M12 16V6 M16 16V9 M20 16v-2"/></svg>
+        <span>审计</span>
+      </button>
+      <button class="tab-btn" data-tab="config" type="button" role="tab" aria-selected="false" aria-controls="tab-config">
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h9m4 0h5 M3 12h4m4 0h10 M3 18h11m4 0h3 M12 4h4v4h-4z M7 10h4v4H7z M14 16h4v4h-4z"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+    <main class="tab-content active" id="tab-home" role="tabpanel">
+      <div id="lock-alert-banner" class="alert-banner hidden">
+        <div class="alert-banner-copy">
+          <strong id="lock-alert-title">检测到会话锁已激活</strong>
+          <span id="lock-alert-desc">写操作受限，确认根因或审批方案后可随时解除。</span>
+        </div>
+        <button id="btn-unlock-banner" class="btn btn-sm btn-warning" type="button">一键解锁</button>
+      </div>
+
+      <section class="panel-card focus-card">
+        <div class="section-head"><span class="section-title" id="home-context">最近会话</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-open="sessions">全部会话 →</button></div>
+        <div class="home-id" id="home-session">等待本地会话</div>
+        <div class="proof-summary" id="home-proof"></div>
+        <button class="btn btn-primary" type="button" data-open="verify">查看交付验收</button>
+      </section>
+      <section class="panel-card">
+        <div class="section-head"><span class="section-title">运行策略</span><button class="btn btn-xs btn-ghost" type="button" data-open="guard">配置护栏 →</button></div>
+        <div id="home-controls" class="status-list"></div>
+      </section>
+      <section class="panel-card">
+        <div class="section-head"><span class="section-title">本地活动</span><button class="btn btn-xs btn-ghost" type="button" data-open="audit">审计记录 →</button></div>
       <div class="kpi-grid" id="stat-strip">
         <div class="kpi-tile">
           <span class="kpi-label">安全拦截</span>
@@ -76,46 +133,56 @@
           <strong class="kpi-value" id="stat-locked">0</strong>
         </button>
       </div>
-    </header>
-
-    <!-- 分段胶囊导航 -->
-    <nav class="nav-segment" role="tablist" aria-label="控制面板视图">
-      <button class="tab-btn active" data-tab="config" type="button" role="tab" aria-selected="true">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-          <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
-          <circle cx="5.5" cy="4.5" r="1.4" fill="currentColor" />
-          <circle cx="10.5" cy="8" r="1.4" fill="currentColor" />
-          <circle cx="6.5" cy="11.5" r="1.4" fill="currentColor" />
-        </svg>
-        <span>控制台</span>
-      </button>
-      <button class="tab-btn" data-tab="modes" type="button" role="tab" aria-selected="false">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="8" cy="8" r="6" />
-          <path d="m10.6 5.4-1.5 3.7-3.7 1.5 1.5-3.7 3.7-1.5Z" />
-        </svg>
-        <span>路由指南</span>
-      </button>
-      <button class="tab-btn" data-tab="audit" type="button" role="tab" aria-selected="false">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="2.2" width="10" height="11.6" rx="1.8" />
-          <path d="M5.5 5.8h5M5.5 8.5h5M5.5 11.2h3" />
-        </svg>
-        <span>审计隐私</span>
-      </button>
-    </nav>
-
-    <!-- Tab 1: 控制台 -->
-    <main class="tab-content active" id="tab-config">
-      <!-- 存在锁定会话时动态浮现的高亮提示条 -->
-      <div id="lock-alert-banner" class="alert-banner hidden">
-        <div class="alert-banner-copy">
-          <strong id="lock-alert-title">检测到会话锁已激活</strong>
-          <span id="lock-alert-desc">写操作受限，确认根因或审批方案后可随时解除。</span>
+        <div class="activity-list" id="home-log"></div>
+      </section>
+    </main>
+    <main class="tab-content" id="tab-sessions" role="tabpanel">
+      <!-- 卡片 4: 活跃会话状态 -->
+      <section class="panel-card" id="sessions-card">
+        <div class="section-head">
+          <span class="section-title">本地会话与锁状态</span>
+          <button id="btn-unlock-all" class="btn btn-xs btn-ghost" type="button">全部解锁</button>
         </div>
-        <button id="btn-unlock-banner" class="btn btn-sm btn-warning" type="button">一键解锁</button>
-      </div>
+        <div id="sessions-list" class="session-list">
+          <div class="empty-state">暂无活跃本地会话记录</div>
+        </div>
+        <div id="handoff-preview-box" class="handoff-preview hidden">
+          <div class="handoff-preview-head">
+            <span class="control-label" id="handoff-preview-title">结构化交接卡</span>
+            <div class="btn-group">
+              <button id="btn-copy-handoff" class="btn btn-xs btn-secondary" type="button">复制</button>
+              <button id="btn-close-handoff" class="btn btn-xs btn-ghost" type="button">收起</button>
+            </div>
+          </div>
+          <pre id="handoff-preview-text" class="code-box"></pre>
+        </div>
+      </section>
 
+    </main>
+    <main class="tab-content" id="tab-verify" role="tabpanel">
+      <section class="panel-card">
+        <div class="section-head">
+          <label for="verify-session" class="section-title">交付验收</label>
+          <button id="btn-report" class="btn btn-xs btn-secondary" type="button" disabled>导出报告</button>
+        </div>
+        <select class="mono-input" id="verify-session" aria-label="选择验收会话"></select>
+        <div class="proof-summary" id="verify-proof" aria-live="polite"></div>
+        <div class="status-list" id="check-list"></div>
+        <p class="control-desc">按完整命令区分检查范围。参数以短摘要区分，r 表示会话中记录到的源码版本。</p>
+        <div class="handoff-preview hidden" id="report-box">
+          <div class="handoff-preview-head"><span class="control-label">Markdown 报告</span>
+          <div class="btn-group"><button type="button" class="btn btn-xs btn-secondary" id="btn-copy-report">复制</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-close-report">收起</button></div></div>
+          <pre id="report-text" class="code-box"></pre>
+        </div>
+      </section>
+      <section class="panel-card">
+        <div class="section-head"><span class="section-title">测试完整性</span><span class="section-tag">最近 10 次提示</span></div>
+        <div id="finding-list" class="status-list"></div>
+        <p class="control-desc">历史提示会保留。请对照最终差异确认跳过、断言和预期变化是否合理。</p>
+      </section>
+    </main>
+    <main class="tab-content" id="tab-modes" role="tabpanel">
       <!-- 卡片 1: 路由与配额 -->
       <section class="panel-card">
         <div class="section-head">
@@ -161,8 +228,8 @@
 
           <label class="toggle-row" for="cfg-preferBuiltinSubagents">
             <div class="toggle-copy">
-              <span class="toggle-title">内置 1× 子 Agent 优先</span>
-              <span class="toggle-sub">调研/盲审用内置 research、轻执行用 self，规避自定义 4× 倍率</span>
+              <span class="toggle-title">内置子 Agent 优先</span>
+              <span class="toggle-sub">调研/盲审用内置 research、轻执行用 self，具体消耗以宿主为准</span>
             </div>
             <span class="toggle-switch">
               <input id="cfg-preferBuiltinSubagents" type="checkbox" />
@@ -183,6 +250,104 @@
         </div>
       </section>
 
+      <section class="panel-card">
+        <div class="section-head">
+          <span class="section-title">五级任务自动路由矩阵</span>
+          <span class="section-tag">L0–L4</span>
+        </div>
+        <div class="track-list">
+          <article class="track-card track-l0">
+            <div class="track-head">
+              <span class="track-badge">L0 直出</span>
+              <span class="track-cmd">默认直行</span>
+            </div>
+            <p class="track-desc">纯问答、只读排查或 1–2 文件 ≤30 行微调，直接落地并局部验证。</p>
+          </article>
+          <article class="track-card track-l1">
+            <div class="track-head">
+              <span class="track-badge">L1 澄清</span>
+              <code class="track-cmd">/grill-me</code>
+            </div>
+            <p class="track-desc">需求模糊或存在互斥技术选型，先集中选择题对齐约束再编码。</p>
+          </article>
+          <article class="track-card track-l2">
+            <div class="track-head">
+              <span class="track-badge">L2 规划</span>
+              <code class="track-cmd">/plan</code>
+            </div>
+            <p class="track-desc">跨模块重构、接口变更或单文件高风险改动，先说明计划并等待批准。</p>
+          </article>
+          <article class="track-card track-l3">
+            <div class="track-head">
+              <span class="track-badge">L3 多 Agent</span>
+              <code class="track-cmd">invoke_subagent / run_workflow / /swarm</code>
+            </div>
+            <p class="track-desc">先确认模块可独立执行且写入范围互不重叠。按宿主能力选择并行方式，主会话负责最终复验。</p>
+          </article>
+          <article class="track-card track-l4">
+            <div class="track-head">
+              <span class="track-badge">L4 熔断诊断</span>
+              <code class="track-cmd">弹窗确认 / /boost</code>
+            </div>
+            <p class="track-desc">死锁、竞态或连续失败触及阈值，先只读定位，写操作强制弹窗确认（允许即当场解锁）。</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="panel-card">
+        <div class="section-head">
+          <span class="section-title">口头覆写与会话指令</span>
+          <span class="section-tag">点击复制粘贴发送</span>
+        </div>
+        <p class="control-desc">随消息发送给对话即可触发本地 Hook 确定性解析。</p>
+        <div class="phrase-subhead">单轮覆写（仅限当轮生效）</div>
+        <div class="phrase-grid">
+          <button class="phrase-chip" data-copy="先制定计划，我批准后再执行" type="button">先制定计划</button>
+          <button class="phrase-chip" data-copy="不要使用子 Agent" type="button">仅主会话</button>
+          <button class="phrase-chip" data-copy="这次跳过测试" type="button">这次跳过测试</button>
+          <button class="phrase-chip" data-copy="这次最多重试 5 次" type="button">这次最多重试 5 次</button>
+          <button class="phrase-chip" data-copy="这次不用重试" type="button">这次不用重试</button>
+          <button class="phrase-chip" data-copy="只看别改" type="button">只看别改</button>
+          <button class="phrase-chip" data-copy="跳过审批" type="button">跳过审批</button>
+          <button class="phrase-chip" data-copy="同意，按计划执行" type="button">同意，按计划执行</button>
+          <button class="phrase-chip" data-copy="解除熔断" type="button">解除熔断</button>
+          <button class="phrase-chip" data-copy="跳过计划审查" type="button">跳过计划审查</button>
+          <button class="phrase-chip" data-copy="允许删改断言" type="button">允许删改断言</button>
+        </div>
+        <div class="phrase-subhead">会话开关（本会话内生效）</div>
+        <div class="phrase-grid">
+          <button class="phrase-chip" data-copy="开启下一条预测" type="button">开启下一条预测</button>
+          <button class="phrase-chip" data-copy="关闭下一条预测" type="button">关闭下一条预测</button>
+          <button class="phrase-chip" data-copy="开启省额模式" type="button">开启省额模式</button>
+          <button class="phrase-chip" data-copy="关闭省额模式" type="button">关闭省额模式</button>
+        </div>
+      </section>
+
+      <section class="panel-card">
+        <div class="section-head">
+          <span class="section-title">省额与 Prompt Cache 速查</span>
+        </div>
+        <div class="tip-grid">
+          <div class="tip-tile">
+            <strong>Orchestrator + /btw</strong>
+            <span>日常优先 <code>Orchestrator</code>（慎默认挂 <code>xhigh</code>）；中途只读追问用 <code>/btw</code>，切档少清缓存。</span>
+          </div>
+          <div class="tip-tile">
+            <strong>/plan /grill-me · 回退试错</strong>
+            <span>复杂需求先 <code>/plan /grill-me</code> 对齐；跑偏用 <code>/rewind</code> 回退或 <code>/fork</code> 分支试错。</span>
+          </div>
+          <div class="tip-tile">
+            <strong>Handoff &amp; 日志复盘</strong>
+            <span>轻量续接可拖拽历史对话；超长会话导交接卡，每周跑离线日志体检沉淀 <code>/learn</code>。</span>
+          </div>
+          <div class="tip-tile">
+            <strong>官方原生与边界</strong>
+            <span>本地零外联，跨仓目录用 Multi-folder Project；云端 Remote Agents 请配 Network Secrets。</span>
+          </div>
+        </div>
+      </section>
+    </main>
+    <main class="tab-content" id="tab-guard" role="tabpanel">
       <!-- 卡片 2: 质量门禁与重试熔断 -->
       <section class="panel-card">
         <div class="section-head">
@@ -215,7 +380,7 @@
           <label class="toggle-row" for="cfg-prePlanReview">
             <div class="toggle-copy">
               <span class="toggle-title">写前计划冷审</span>
-              <span class="toggle-sub">提交计划审批前用 1× 内置 research 独立核查跨文件引用方</span>
+              <span class="toggle-sub">提交计划审批前用 内置 research 独立核查跨文件引用方</span>
             </div>
             <span class="toggle-switch">
               <input id="cfg-prePlanReview" type="checkbox" />
@@ -226,7 +391,7 @@
           <label class="toggle-row" for="cfg-postPlanBlindReview">
             <div class="toggle-copy">
               <span class="toggle-title">完工独立盲审</span>
-              <span class="toggle-sub">批准计划落地后用 1× 内置 research 逐条核销计划条款 vs Diff</span>
+              <span class="toggle-sub">批准计划落地后用 内置 research 逐条核销计划条款 vs Diff</span>
             </div>
             <span class="toggle-switch">
               <input id="cfg-postPlanBlindReview" type="checkbox" />
@@ -276,6 +441,12 @@
             <button id="btn-save-test-cmd" class="btn btn-sm btn-primary" type="button">保存</button>
           </div>
         </div>
+        <div class="control-block">
+          <label class="control-label" for="cfg-requiredChecks">必需检查（每行一条）</label>
+          <textarea rows="3" id="cfg-requiredChecks" class="mono-input" placeholder="npm run typecheck&#10;npm test"></textarea>
+          <p class="control-desc">填写后优先于上方命令。仅匹配实际执行记录，插件不会代为运行命令。请勿填入密钥。</p>
+          <button id="btn-save-required" class="btn btn-sm btn-secondary" type="button">保存必需检查</button>
+        </div>
       </section>
 
       <!-- 卡片 3: 确定性安全护栏 -->
@@ -324,29 +495,16 @@
         </div>
       </section>
 
-      <!-- 卡片 4: 活跃会话状态 -->
-      <section class="panel-card" id="sessions-card">
-        <div class="section-head">
-          <span class="section-title">本地会话与锁状态</span>
-          <button id="btn-unlock-all" class="btn btn-xs btn-ghost" type="button">全部解锁</button>
-        </div>
-        <div id="sessions-list" class="session-list">
-          <div class="empty-state">暂无活跃本地会话记录</div>
-        </div>
-        <div id="handoff-preview-box" class="handoff-preview hidden">
-          <div class="handoff-preview-head">
-            <span class="control-label" id="handoff-preview-title">结构化交接卡</span>
-            <div class="btn-group">
-              <button id="btn-copy-handoff" class="btn btn-xs btn-secondary" type="button">复制</button>
-              <button id="btn-close-handoff" class="btn btn-xs btn-ghost" type="button">收起</button>
-            </div>
-          </div>
-          <pre id="handoff-preview-text" class="code-box"></pre>
-        </div>
+    </main>
+    <main class="tab-content" id="tab-config" role="tabpanel">
+      <section class="panel-card">
+        <div class="section-head"><label class="section-title" for="cfg-auditRetentionDays">审计记录保留天数</label></div>
+        <div class="inline-form"><input type="number" min="1" max="90" class="mono-input" id="cfg-auditRetentionDays" value="7">
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-save-days">保存</button></div>
+        <p class="control-desc">保留 1–90 天内最近 100 条记录。缩短期限会在下一次写入时清除过期记录。</p>
       </section>
-
       <!-- 折叠高级抽屉: 徽章显示与敏感路径规则 -->
-      <details class="panel-card accordion" id="advanced-drawer">
+      <details class="panel-card accordion" id="advanced-drawer" open>
         <summary class="accordion-summary">
           <div class="accordion-title-group">
             <span class="section-title">高级显示与路径规则</span>
@@ -403,107 +561,8 @@
 
       <p class="scope-footnote">当前面板管理全局默认配置，工作区 <code>.agents/agy-pilot.json</code> 仅可覆写安全协作项。</p>
     </main>
-
-    <!-- Tab 2: 路由指南与快捷指令 -->
-    <main class="tab-content" id="tab-modes">
-      <section class="panel-card">
-        <div class="section-head">
-          <span class="section-title">五级任务自动路由矩阵</span>
-          <span class="section-tag">L0–L4</span>
-        </div>
-        <div class="track-list">
-          <article class="track-card track-l0">
-            <div class="track-head">
-              <span class="track-badge">L0 直出</span>
-              <span class="track-cmd">默认直行</span>
-            </div>
-            <p class="track-desc">纯问答、只读排查或 1–2 文件 ≤30 行微调，直接落地并局部验证。</p>
-          </article>
-          <article class="track-card track-l1">
-            <div class="track-head">
-              <span class="track-badge">L1 澄清</span>
-              <code class="track-cmd">/grill-me</code>
-            </div>
-            <p class="track-desc">需求模糊或存在互斥技术选型，先集中选择题对齐约束再编码。</p>
-          </article>
-          <article class="track-card track-l2">
-            <div class="track-head">
-              <span class="track-badge">L2 规划</span>
-              <code class="track-cmd">/plan</code>
-            </div>
-            <p class="track-desc">≥3 文件变更、跨模块重构或 API 变动，先出施工图等批准。</p>
-          </article>
-          <article class="track-card track-l3">
-            <div class="track-head">
-              <span class="track-badge">L3 多 Agent</span>
-              <code class="track-cmd">invoke_subagent / run_workflow / /swarm</code>
-            </div>
-            <p class="track-desc">2–4 模块用子 Agent；多文件扇出用 <code>run_workflow</code>；超大型多线并行用 <code>/swarm</code>。</p>
-          </article>
-          <article class="track-card track-l4">
-            <div class="track-head">
-              <span class="track-badge">L4 熔断诊断</span>
-              <code class="track-cmd">弹窗确认 / /boost</code>
-            </div>
-            <p class="track-desc">死锁、竞态或连续失败触及阈值，先只读定位，写操作强制弹窗确认（允许即当场解锁）。</p>
-          </article>
-        </div>
-      </section>
-
-      <section class="panel-card">
-        <div class="section-head">
-          <span class="section-title">口头覆写与会话指令</span>
-          <span class="section-tag">点击复制粘贴发送</span>
-        </div>
-        <p class="control-desc">随消息发送给对话即可触发本地 Hook 确定性解析。</p>
-        <div class="phrase-subhead">单轮覆写（仅限当轮生效）</div>
-        <div class="phrase-grid">
-          <button class="phrase-chip" data-copy="这次跳过测试" type="button">这次跳过测试</button>
-          <button class="phrase-chip" data-copy="这次最多重试 5 次" type="button">这次最多重试 5 次</button>
-          <button class="phrase-chip" data-copy="这次不用重试" type="button">这次不用重试</button>
-          <button class="phrase-chip" data-copy="只看别改" type="button">只看别改</button>
-          <button class="phrase-chip" data-copy="跳过审批" type="button">跳过审批</button>
-          <button class="phrase-chip" data-copy="同意，按计划执行" type="button">同意，按计划执行</button>
-          <button class="phrase-chip" data-copy="解除熔断" type="button">解除熔断</button>
-          <button class="phrase-chip" data-copy="跳过计划审查" type="button">跳过计划审查</button>
-          <button class="phrase-chip" data-copy="允许删改断言" type="button">允许删改断言</button>
-        </div>
-        <div class="phrase-subhead">会话开关（本会话内生效）</div>
-        <div class="phrase-grid">
-          <button class="phrase-chip" data-copy="开启下一条预测" type="button">开启下一条预测</button>
-          <button class="phrase-chip" data-copy="关闭下一条预测" type="button">关闭下一条预测</button>
-          <button class="phrase-chip" data-copy="开启省额模式" type="button">开启省额模式</button>
-          <button class="phrase-chip" data-copy="关闭省额模式" type="button">关闭省额模式</button>
-        </div>
-      </section>
-
-      <section class="panel-card">
-        <div class="section-head">
-          <span class="section-title">省额与 Prompt Cache 速查</span>
-        </div>
-        <div class="tip-grid">
-          <div class="tip-tile">
-            <strong>Orchestrator + /btw</strong>
-            <span>日常优先 <code>Orchestrator</code>（慎默认挂 <code>xhigh</code>）；中途只读追问用 <code>/btw</code>，切档少清缓存。</span>
-          </div>
-          <div class="tip-tile">
-            <strong>/plan /grill-me · 回退试错</strong>
-            <span>复杂需求先 <code>/plan /grill-me</code> 对齐；跑偏用 <code>/rewind</code> 回退或 <code>/fork</code> 分支试错。</span>
-          </div>
-          <div class="tip-tile">
-            <strong>Handoff &amp; 日志复盘</strong>
-            <span>轻量续接可拖拽历史对话；超长会话导交接卡，每周跑离线日志体检沉淀 <code>/learn</code>。</span>
-          </div>
-          <div class="tip-tile">
-            <strong>官方原生与边界</strong>
-            <span>本地零外联，跨仓目录用 Multi-folder Project；云端 Remote Agents 请配 Network Secrets。</span>
-          </div>
-        </div>
-      </section>
-    </main>
-
     <!-- Tab 3: 审计与隐私 -->
-    <main class="tab-content" id="tab-audit">
+    <main class="tab-content" id="tab-audit" role="tabpanel">
       <!-- 零外联安全证书卡 -->
       <section class="panel-card cert-card" id="privacy-cert-card">
         <div class="cert-header">
@@ -604,6 +663,11 @@
       </section>
     </main>
 
+    <dialog id="confirm-dialog"><form method="dialog">
+      <h3 id="confirm-title"></h3><p class="control-desc" id="confirm-body"></p>
+      <div class="btn-group"><button value="cancel" class="btn btn-secondary" autofocus>取消</button>
+        <button value="ok" class="btn btn-danger-ghost" id="confirm-ok">确认</button></div>
+    </form></dialog>
     <!-- 底部悬浮毛玻璃 Toast（不引发页面抖动） -->
     <div id="toast-bar" class="toast-floating hidden" role="status" aria-live="polite"></div>
   </div>

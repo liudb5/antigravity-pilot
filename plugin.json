@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-pilot",
   "displayName": "AGY Pilot",
-  "version": "1.3.0",
-  "description": "100% 离线零外联的 Google Antigravity 模式自动路由、多 Agent 编排、离线日志体检与安全护栏插件，提供隐私防泄密拦截、Hunk 级反削弱断言、省额保缓存门禁、测试尾读对账、卡死熔断、Plan 审批硬拦截及原生右侧控制面板。",
+  "version": "1.4.0",
+  "description": "Track tests per revision, review weakened assertions and recover from repeated failures. Local routing, privacy checks and a built-in delivery panel.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "liudb5",
@@ -22,7 +22,7 @@
   ],
   "suggestedPrompts": [
     "打开 AGY Pilot 右侧控制面板，帮我查看当前护栏、离线日志体检与隐私自检状态",
-    "帮我判断当前任务最适合哪种 Antigravity 模式（直出 / Orchestrator / Plan / 多 Agent / Boost / Swarm / Teamwork）",
+    "查看当前会话的交付验收，列出失败、过期和未执行的检查",
     "对当前插件和工作区运行一次离线隐私安全自检"
   ]
 }

@@ -13,6 +13,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from core.redaction import public_config  # noqa: E402
 from hooks.config import (  # noqa: E402
     load_config,
     reset_sensitive_patterns,
@@ -23,6 +24,8 @@ from hooks.config import (  # noqa: E402
 from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
     build_session_handoff_markdown,
+    build_verification_report,
+    clear_session_history,
     clear_audit,
     clear_circuit_breaker_locks,
     clear_session_predictions_override,
@@ -57,7 +60,7 @@ class PilotMcpServer:
         """聚合面板渲染所需的全部纯本地数据（默认复用已缓存的静态隐私审计结果）。"""
         config = load_config(data_dir=self.data_dir)
         stats = compute_stats(data_dir=self.data_dir)
-        sessions = list_recent_sessions(data_dir=self.data_dir, limit=8)
+        sessions = list_recent_sessions(data_dir=self.data_dir, limit=50)
         if self._active_conv_id:
             sessions.sort(
                 key=lambda s: 0 if s.get("conversationId") == self._active_conv_id else 1
@@ -68,21 +71,27 @@ class PilotMcpServer:
         privacy = self._cached_privacy
         breaker_enabled = config.get("circuitBreakerMode", "force_ask") != "off"
         return {
-            "config": config,
+            "config": public_config(config),
             "stats": stats,
             "activeConversationId": self._active_conv_id,
             "sessions": [
                 {
                     "conversationId": s.get("conversationId"),
                     "updatedAt": s.get("updatedAt"),
-                    "editedCount": len(s.get("editedSourceFiles") or []),
+                    "editedCount": len(s.get("sessionEditedFiles") or s.get("editedSourceFiles") or []),
+                    "verification": s["verification"],
+                    "findings": s["assertionFindings"],
+                    "revision": s["revision"],
+                    "route": s["lastRoute"],
+                    "recovered": s["stateRecovered"],
+                    "failureKind": s["failureKind"],
                     "retryCount": s.get("retryCount", 0),
                     "lastTestPassed": s.get("lastTestPassed"),
                     "planLockActive": bool(s.get("planLockActive")),
                     "planApproved": bool(s.get("planApproved")),
                     "circuitBreakerTripped": bool(breaker_enabled and s.get("circuitBreakerTripped")),
                 }
-                for s in sessions
+                for s in sessions[:12]
             ],
             "auditLogs": audit_logs,
             "privacy": privacy,
@@ -101,7 +110,7 @@ class PilotMcpServer:
             {
                 "name": "open_control_panel",
                 "title": "AGY Pilot 控制面板",
-                "description": "打开 AGY Pilot 右侧控制面板，查看与配置离线路由规则、测试门禁、熔断锁、审计日志与零外联隐私自检。",
+                "description": "打开 AGY Pilot 本地面板，查看交付验收、路由、锁和隐私审计。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -153,7 +162,7 @@ class PilotMcpServer:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["unlock_sessions", "clear_audit", "reset_sensitive_patterns"],
+                            "enum": ["unlock_sessions", "clear_session", "clear_audit", "reset_sensitive_patterns"],
                         },
                         "conversationId": {"type": "string"},
                     },
@@ -171,6 +180,14 @@ class PilotMcpServer:
                     "additionalProperties": False,
                 },
                 "_meta": {"ui": {"visibility": ["app", "model"]}},
+            },
+            {
+                "name": "pilot_export_verification",
+                "title": "导出交付验收报告",
+                "description": "读取指定会话的脱敏检查结果和测试变更。",
+                "inputSchema": {"type": "object", "properties": {"conversationId": {"type": "string"}},
+                                "additionalProperties": False},
+                "_meta": {"ui": {"visibility": ["app"]}},
             },
             {
                 "name": "pilot_export_handoff",
@@ -275,6 +292,15 @@ class PilotMcpServer:
                     "content": [{"type": "text", "text": dashboard["actionResult"]}],
                     "structuredContent": dashboard,
                 }
+            if action == "clear_session":
+                conv_id = args.get("conversationId")
+                if not isinstance(conv_id, str) or not conv_id or conv_id != sanitize_conv_id(conv_id):
+                    return {"isError": True, "content": [{"type": "text", "text": "请指定有效会话"}]}
+                removed = clear_session_history(conv_id, data_dir=self.data_dir)
+                dashboard = self.build_dashboard()
+                dashboard["actionResult"] = "已清理该会话的本地记录" if removed else "会话已不存在"
+                return {"content": [{"type": "text", "text": dashboard["actionResult"]}],
+                        "structuredContent": dashboard}
             if action == "clear_audit":
                 clear_audit(data_dir=self.data_dir)
                 dashboard = self.build_dashboard(refresh_privacy=False)
@@ -305,6 +331,10 @@ class PilotMcpServer:
                 ],
                 "structuredContent": report,
             }
+
+        if name == "pilot_export_verification":
+            review = build_verification_report(args.get("conversationId") or self._active_conv_id, self.data_dir)
+            return {"content": [{"type": "text", "text": review["markdown"]}], "structuredContent": review}
 
         if name == "pilot_export_handoff":
             raw_conv = args.get("conversationId")
