@@ -11,6 +11,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+# 宽泛关键词黑名单不误杀的常规源码/文档扩展名（与路径脱敏共用同一份定义）
+from core.redaction import CODE_AND_DOC_EXTENSIONS
+
 FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file", "view_file"})
 FILE_SEARCH_TOOLS: frozenset[str] = frozenset({"grep_search", "find_by_name"})
 FILE_WRITE_TOOLS: frozenset[str] = frozenset(
@@ -23,38 +26,6 @@ FILE_WRITE_TOOLS: frozenset[str] = frozenset(
     }
 )
 SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
-
-# 宽泛关键词黑名单不误杀的常规源码/文档扩展名
-CODE_AND_DOC_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".py",
-        ".ts",
-        ".tsx",
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".cjs",
-        ".go",
-        ".rs",
-        ".java",
-        ".kt",
-        ".c",
-        ".cpp",
-        ".h",
-        ".hpp",
-        ".cs",
-        ".rb",
-        ".php",
-        ".swift",
-        ".md",
-        ".rst",
-        ".html",
-        ".css",
-        ".scss",
-        ".vue",
-        ".svelte",
-    }
-)
 
 # 明确放行的示例环境变量文件（不包含真实密钥）
 SAFE_ENV_BASENAMES: frozenset[str] = frozenset(

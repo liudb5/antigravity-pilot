@@ -40,15 +40,36 @@ def command_label(command: str) -> str:
     return prefix + " … #" + fingerprint(command)[:6]
 
 
+_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+_SECRET_DIRS = frozenset({".ssh", ".aws", ".kube", ".docker", ".gnupg"})
+_SECRET_FILES = frozenset({".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials"})
+_SECRET_EXTS = (".pem", ".key", ".p12", ".pfx")
+_SECRET_WORDS = ("credential", "secret", "token")
+# 源码/文档文件名含关键词（tokenizer.py、secret_manager.py）本身不是凭据，路径可以记录
+CODE_AND_DOC_EXTENSIONS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h",
+    ".hpp", ".cs", ".rb", ".php", ".swift", ".vue", ".svelte", ".md", ".rst", ".html", ".css", ".scss",
+})
+
+
 def safe_path(path: str) -> bool:
-    norm = path.replace("\\", "/").lower()
-    if norm.rsplit("/", 1)[-1] in (".env.example", ".env.sample", ".env.template"):
-        norm = norm.rsplit(".env.", 1)[0]
-    return not any(part in norm for part in (
-        ".env", ".ssh/", ".aws/", ".kube/", ".docker/", ".netrc", "_netrc", ".npmrc",
-        ".pypirc", ".git-credentials", "id_rsa", "id_ed25519", "credential", "secret", "token", ".pem",
-        ".key", ".p12", "\n", "\r", chr(96),
-    ))
+    """按目录段与文件名判断路径能否持久化，避免子串误伤 tokenizer.py 等普通源码。"""
+    if any(ch in path for ch in ("\n", "\r", chr(96))):
+        return False
+    parts = [p for p in path.replace("\\", "/").lower().split("/") if p]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in _ENV_TEMPLATES:
+        return not any(p in _SECRET_DIRS for p in parts)
+    if (any(p in _SECRET_DIRS for p in parts) or name in _SECRET_FILES
+            or name.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
+            or name.endswith((".env",) + _SECRET_EXTS)):
+        return False
+    ext = name.rsplit(".", 1)[-1] if "." in name.lstrip(".") else ""
+    if f".{ext}" in CODE_AND_DOC_EXTENSIONS:
+        return True
+    return not any(word in p for p in parts for word in _SECRET_WORDS)
 
 
 def public_config(config: dict) -> dict:

@@ -1654,6 +1654,30 @@ class TestHooksEngine(unittest.TestCase):
         save_config({"privacyGuardMode": "off"}, data_dir=self.data_dir)
         self.assertEqual(self._pre_tool("c-env", "env"), {"decision": "allow"})
 
+    def test_safe_path_keeps_source_files_with_sensitive_words(self) -> None:
+        """路径脱敏只拦真实凭据文件，不能把 tokenizer.py / secret_manager.py 这类源码从改动记录中丢掉。"""
+        from core.redaction import safe_path  # noqa: PLC0415
+
+        kept = ("src/tokenizer.py", "app/secret_manager.py", "ui/credentials_form.tsx",
+                "C:\\repo\\auth\\token_service.go", "/repo/.env.example", "docs/secrets.md")
+        dropped = ("/repo/.env", "/repo/.env.local", ".envrc", "deploy/prod.env", "~/.ssh/config",
+                   "/home/u/.aws/credentials", "certs/server.pem", "keys/tls.key", "id_rsa.pub",
+                   "config/secrets.json", "secrets/db.yaml", "token.txt", "~/.npmrc", "a`b.py", "a\nb.py")
+        for path in kept:
+            self.assertTrue(safe_path(path), f"应保留: {path}")
+        for path in dropped:
+            self.assertFalse(safe_path(path), f"应丢弃: {path!r}")
+
+        conv = "c-safe-path"
+        for idx, path in enumerate(("/repo/src/tokenizer.py", "/repo/.env")):
+            process_hook_event(
+                {"hookEventName": "PostToolUse", "conversationId": conv, "exitCode": 0,
+                 "toolCall": {"id": f"sp{idx}", "name": "edit_file",
+                              "args": {"Path": path, "Target": "a", "Replacement": "b"}}},
+                data_dir=self.data_dir,
+            )
+        self.assertEqual(load_session(conv, data_dir=self.data_dir)["editedSourceFiles"], ["/repo/src/tokenizer.py"])
+
     def test_workspace_test_cmd_requires_exact_match(self) -> None:
         """工作区声明的 deliveryTestCmd 仅能整串精确匹配，不能借前缀让任意参数在锁内放行或计为测试。"""
         from core.redaction import public_config  # noqa: PLC0415
