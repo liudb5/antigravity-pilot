@@ -1,0 +1,58 @@
+name: AGY Pilot checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11"]
+        include:
+          - os: ubuntu-22.04
+            python: "3.8"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -q
+      - run: python scripts/eval_skills.py
+      - run: python scripts/eval_behavior.py
+      - run: python scripts/pilot_cli.py --privacy-audit
+      - run: python scripts/package.py
+      - run: python scripts/verify_package.py
+      - run: python scripts/package_skill.py
+      - run: python scripts/verify_skill.py
+
+  panel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui-src/package-lock.json
+      - run: npm --prefix ui-src ci
+      - run: npm --prefix ui-src run build
+      - run: git diff --exit-code -- mcp/panel/panel.html
+      - run: npm --prefix ui-src test
+      - run: python scripts/package.py
+      - run: sha256sum -c SHA256SUMS.txt
+        working-directory: dist
