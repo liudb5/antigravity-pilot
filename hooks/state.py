@@ -8,7 +8,6 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -375,6 +374,8 @@ def append_audit(
     data_dir: str | Path | None = None,
 ) -> None:
     """加锁记录一条脱敏审计日志（仅保存事件类型、动作与脱敏摘要，绝不存文件内容或敏感值）。"""
+    from datetime import datetime, timezone  # noqa: PLC0415  懒加载：仅写审计时需要
+
     resolved_dir = resolve_data_dir(data_dir)
     path = _audit_path(resolved_dir)
     record = {
@@ -395,6 +396,8 @@ def _audit_records(directory: Path) -> list[dict]:
     path = _audit_path(directory)
     if not path.is_file():
         return []
+    from datetime import datetime, timedelta, timezone  # noqa: PLC0415
+
     days = load_config(data_dir=directory)["auditRetentionDays"]
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     records = []

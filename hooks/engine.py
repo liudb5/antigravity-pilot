@@ -39,14 +39,12 @@ from hooks.guards import (  # noqa: E402
     is_source_file,
     normalize_tool_name,
 )
-from hooks.routing import MODE_BADGES, estimate_turn_mode, parse_turn_directives  # noqa: E402
 from hooks.state import (  # noqa: E402
     append_audit,
     cleanup_old_sessions,
     load_session,
     update_session,
 )
-from hooks.test_audit import detect_test_assertion_weakening  # noqa: E402
 from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     inspect_stop_brakes,
@@ -317,6 +315,8 @@ def _build_pre_invocation_notice(
     if mode == "off" or mode == "non_trivial" and mode_key == "L0":
         return (f"> 🛡️ AGY Pilot{suffix}", True) if has_special_event else ("", False)
 
+    from hooks.routing import MODE_BADGES  # noqa: PLC0415
+
     badge = MODE_BADGES.get(mode_key, MODE_BADGES["L0"])["badge"]
     return f"> {badge}（预判）· 零外联护栏运行中{suffix}", has_special_event
 
@@ -366,6 +366,9 @@ def _handle_pre_invocation(
     user_input = str(payload.get("lastUserInput") or "")
     if is_host_idle_notice(user_input):
         return {}
+    # 懒加载：路由正则仅新一轮用户输入时需要，避免每次工具调用都编译
+    from hooks.routing import estimate_turn_mode, parse_turn_directives  # noqa: PLC0415
+
     conv_id = payload.get("conversationId")
     initial_steps = payload.get("initialNumSteps")
     invocation_num = payload.get("invocationNum")
@@ -814,6 +817,9 @@ def _handle_post_tool_use(
 
     weakening_audit: dict[str, Any] | None = None
     if tool_name in FILE_WRITE_TOOLS and not error:
+        # 懒加载：断言审计依赖 ast/textwrap，仅写文件时需要
+        from hooks.test_audit import detect_test_assertion_weakening  # noqa: PLC0415
+
         weakening_audit = detect_test_assertion_weakening(tool_name, args)
 
     breaker_mode = _breaker_mode(config)

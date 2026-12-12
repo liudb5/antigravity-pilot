@@ -7,7 +7,6 @@ import os
 import posixpath
 import re
 import shlex
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -371,6 +370,8 @@ def is_outside_workspace(
 
     if not allowed_roots:
         return False
+
+    import tempfile  # noqa: PLC0415  懒加载：tempfile 会连带导入 shutil/random，约 7ms
 
     for tmp_candidate in ("/tmp", "/private/tmp", tempfile.gettempdir()):
         try:
@@ -810,7 +811,3 @@ def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
             continue
         return False
     return True
-
-
-# Backwards compatible public names.
-from hooks.routing import MODE_BADGES, estimate_turn_mode, parse_turn_directives  # noqa: E402,F401

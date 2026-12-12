@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hooks.config import load_config, resolve_data_dir, save_config
 from hooks.engine import process_hook_event
-from hooks.guards import is_sensitive_path, parse_turn_directives
+from hooks.guards import is_sensitive_path
+from hooks.routing import parse_turn_directives
 from hooks.state import (
     append_audit,
     build_session_handoff_markdown,
