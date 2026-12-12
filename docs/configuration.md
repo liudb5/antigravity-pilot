@@ -1,0 +1,77 @@
+# 配置与本地数据
+
+[中文首页](../README.md) · [English overview](../README.en.md) · [验收指南](validation.md)
+
+## 作用范围
+
+Hook 从内置默认值开始，加载全局配置，再按宿主给出的工作区顺序合并各仓库的 `.agents/agy-pilot.json`。多根工作区中的同名协作项以后读取的有效值为准。面板修改全局配置。会话验收列表保存最近一次收到相关 Hook 时所用的检查，变更配置后可在下一轮对话中核对。对话中的单轮指令优先于自动路由。
+
+`--data-dir`、已展开的 `PLUGIN_DATA`、`~/.gemini/antigravity/plugin_data/agy-pilot` 依次决定存储位置。请在插件目录运行 CLI。Windows 可以将 `python3` 换成 `python`。
+
+```bash
+python3 scripts/pilot_cli.py --status
+python3 scripts/pilot_cli.py --export-team-config
+python3 scripts/pilot_cli.py --set routingBadgeMode=non_trivial
+python3 scripts/pilot_cli.py --set 'requiredChecks=npm run typecheck,npm test,npm run lint'
+python3 scripts/pilot_cli.py --set deliveryTestGate=true
+```
+
+`--export-team-config` 只输出模板。请将实际需要的字段复制到项目中。`--set` 更新全局配置，列表按逗号分隔。含逗号的命令请在面板逐行填写或在 JSON 中使用数组。不要把凭据写进命令、配置或提示。
+
+## 验收和恢复
+
+| 字段 | 初始值 | 用法 |
+| --- | --- | --- |
+| `deliveryTestGate` | `false` | 有源码改动且最终验证不完整时，在 Stop 提醒补跑 |
+| `requiredChecks` | `[]` | 最多 32 条独立命令，每条上限 300 字符，不支持管道、换行及多命令操作符 |
+| `deliveryTestCmd` | 空字符串 | 兼容原有配置。仅当必需列表为空时生效，支持简单 `&&` 串联 |
+| `maxRetries` | `3` | 每轮测试失败或漏测的自动重试上限，范围 0–50 |
+| `circuitBreakerThreshold` | `3` | 连续失败或同类失败的熔断阈值，范围 1–20 |
+| `circuitBreakerMode` | `force_ask` | 下次写入请求确认，另可选 `deny` 锁定或 `off` 关闭 |
+| `prePlanReview` / `postPlanBlindReview` | `false` / `false` | 可选的写前复核与完工独立复核，服从本轮禁止委派的指示 |
+
+- 检查按去除首尾空白后的完整命令区分。同一检查以当前编辑序号上匹配的结果为准。额外参数、限定文件或调整内部空白可能产生不同记录。命令参数在报告中用短摘要标识。
+- 成功的简单 `&&` 组合可给各个已识别的检查记通过。组合失败时保留一项组合结果，请重跑原组合。管道等可能掩盖退出码的写法无法提供可靠通过证据。建议每项分别执行。
+- 有明确退出码时按该证据记录，错误会优先标记失败。缺少结果时仅从宿主提供的日志尾部匹配相同调用或步骤。兼容旧版同步事件时，如果宿主没有提供日志路径、错误、状态或退出码，会沿用正常完成的语义。遇到日志不完整、异步状态不明或工具调用无法匹配时，请查阅真实执行输出。
+- 失败项和未确认结果需要同范围复验。源码编辑后，已有项目显示为过期。旧失败会继续阻止完整通过。每个会话最多保留 96 种检查，容量用尽时优先淘汰非必需的通过记录，无法安全淘汰时提示复核。
+- 关闭交付门禁时，已发生的失败仍可触发自动重试。设 `maxRetries=0` 可关闭这两类重试。断言复核和熔断有独立提示。取消、限流、无进展、只读查看报告和宿主任务运行中会限制 Stop 的再次介入。
+
+## 调度和提示
+
+| 字段 | 初始值 | 选项或行为 |
+| --- | --- | --- |
+| `routingMode` | `auto` | 自动路由、`plan_first` 计划优先、`guard_only` 仅护栏 |
+| `routingBadgeMode` | `non_trivial` | 默认仅 L1–L4，`all` 全部，`off` 关闭 |
+| `hookNoticeMode` | `all` | `events_only` 仅事件，`off` 关闭 Hook 状态提示 |
+| `planApprovalGuard` | `true` | 计划未批准时限制写入及退出计划模式 |
+| `accountTier` | `free` | 也可选 `pro_ultra`，用于本地建议 |
+| `quotaSaverMode` | `false` | 优先留在主会话，委派前提示确认 |
+| `preferBuiltinSubagents` | `true` | 有适合的内置角色时优先选用 |
+| `nextPromptPredictions` | `false` | 可选回复末尾建议 |
+
+示例口令包括“本轮只读”“先制定计划，我审查通过再执行”“可以，开始吧”“这次不要使用子 Agent”。涉及多个写入范围时，应先确定负责人、允许改动的文件与合并验收方式。模型是否遵循提示取决于宿主及可用工具。
+
+## 隐私和数据生命周期
+
+`privacyGuardMode` 默认 `deny`。`outboundNetworkGuard`、`dangerousCommandGuard` 默认 `force_ask`。三项均可设置为 `deny`、`force_ask` 或 `off`。`sensitivePathPatterns` 内置常见凭据路径，`sensitivePathAllowlist` 默认为空。模板文件如 `.env.example` 可正常使用。请保持宿主审批开启。
+
+项目配置无法修改上述三项护栏模式、全局敏感路径模式或审计保留时间，也无法放宽已开启的计划审批、交付门禁与更严格的熔断模式。项目白名单只接受受限的仓库内具体相对路径。对不熟悉的仓库，请在运行前审查其检查配置及脚本内容。
+
+| 本地文件 | 保留策略 |
+| --- | --- |
+| `config.json` | 保存原始全局配置，直至用户修改或移除 |
+| `sessions/*.json` | 记录会话 ID、普通源码路径、命令摘要、执行结果及锁状态等。超过 7 天未更新的记录在会话清理时移除 |
+| `audit.jsonl` | 最多 100 条，`auditRetentionDays` 默认 7，范围 1–90。读时过滤，写入时清除过期行 |
+| 宿主的 `transcript.jsonl` | 仅由宿主管理。Pilot 在事件处理时按需读取片段，周度体检按指定范围读取日志 |
+
+```bash
+python3 scripts/pilot_cli.py --verification
+python3 scripts/pilot_cli.py --verification SESSION_ID --json
+python3 scripts/pilot_cli.py --export-handoff SESSION_ID
+python3 scripts/pilot_cli.py --weekly-audit --days 7 --top 5
+python3 scripts/pilot_cli.py --privacy-audit
+```
+
+省略会话 ID 时，报告使用最近更新的会话。JSON 中 `passed` 的 `true` 表示已记录检查满足条件，`false` 表示有当前失败，`null` 表示尚不能判断。命令成功输出报告时返回 0。对历史断言提示和恢复过的损坏状态，请另外复核。
+
+**删除与解锁**。`--clear-session SESSION_ID` 立即移除指定会话的 Pilot 记录及关联审计行。面板等价操作有确认框。`--reset-audit` 清空 Pilot 审计，`--unlock` 解除所有会话的计划锁和熔断锁。仅需处理单个会话时建议使用面板。上述操作保留宿主原始对话。

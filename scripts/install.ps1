@@ -31,11 +31,11 @@ if (Test-Path $TargetDir) {
 }
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
-foreach ($file in @("plugin.json", "hooks.json", "mcp_config.json", "README.md")) {
+foreach ($file in @("plugin.json", "hooks.json", "mcp_config.json", "README.md", "README.en.md", "CHANGELOG.md")) {
   Copy-Item (Join-Path $RepoRoot $file) -Destination $TargetDir -Force
 }
 
-foreach ($dir in @("assets", "rules", "agents", "skills", "core", "hooks", "mcp")) {
+foreach ($dir in @("docs", "assets", "rules", "agents", "skills", "core", "hooks", "mcp")) {
   Copy-Item (Join-Path $RepoRoot $dir) -Destination $TargetDir -Recurse -Force
 }
 
@@ -64,7 +64,7 @@ if (-not $hasPython3) {
       if (Test-Path $cfgPath) {
         $raw = Get-Content -Path $cfgPath -Raw -Encoding UTF8
         $patched = $raw.Replace('"python3 ', '"python ').Replace('"python3"', '"python"')
-        Set-Content -Path $cfgPath -Value $patched -Encoding UTF8 -NoNewline
+        [System.IO.File]::WriteAllText($cfgPath, $patched, [System.Text.UTF8Encoding]::new($false))
       }
     }
     Write-Host "[提示] 未检测到 python3，已自动将安装副本中的 hooks.json 与 mcp_config.json 入口切换为 python。"
