@@ -11,7 +11,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from core.redaction import command_label, redact
 from hooks.config import resolve_data_dir
+from hooks.state import read_audit, MAX_AUDIT_LINES
 
 # 默认扫描的 Antigravity 多端脑目录（按需自动跳过不存在或无权限的目录）
 DEFAULT_BRAIN_SOURCES: tuple[tuple[str, Path], ...] = (
@@ -43,7 +45,7 @@ def _redact_snippet(text: str, max_len: int = 72) -> str:
     match = _USER_REQ_RE.search(text)
     core = match.group(1) if match else text
     core = re.sub(r"<[A-Z_]+>.*?</[A-Z_]+>", " ", core, flags=re.DOTALL)
-    core = _SECRET_RE.sub("[REDACTED]", core)
+    core = redact(_SECRET_RE.sub("[REDACTED]", core))
     core = " ".join(core.split())
     if len(core) > max_len:
         return core[: max_len - 1] + "…"
@@ -51,25 +53,11 @@ def _redact_snippet(text: str, max_len: int = 72) -> str:
 
 
 def _extract_cmd_prefix(raw_args: Any) -> str:
-    """从 tool_calls 的命令行参数提取脱敏后的前两个词作为命令特征。"""
+    """Never include arbitrary positional arguments in the weekly report."""
     if not isinstance(raw_args, dict):
         return ""
-    cmd = (
-        str(raw_args.get("CommandLine") or raw_args.get("commandLine") or raw_args.get("command") or "")
-        .strip()
-        .strip('"')
-        .strip("'")
-    )
-    if not cmd:
-        return ""
-    cmd = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+", "", cmd)
-    parts = cmd.split()
-    if not parts:
-        return ""
-    head = parts[0]
-    if len(parts) >= 2 and not parts[1].startswith(("-", "/", "~", ".")):
-        return f"{head} {parts[1]}"[:40]
-    return head[:40]
+    cmd = raw_args.get("CommandLine") or raw_args.get("commandLine") or raw_args.get("command")
+    return command_label(str(cmd or ""))
 
 
 def _parse_iso_ts(ts_str: str | None) -> float | None:
@@ -261,21 +249,7 @@ def _analyze_pilot_audit(cutoff_ts: float, data_dir: Path) -> dict[str, Any]:
 
     ev_counter: Counter[str] = Counter()
     reason_counter: Counter[str] = Counter()
-    try:
-        lines = audit_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        result["available"] = False
-        return result
-
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
+    for rec in read_audit(data_dir, MAX_AUDIT_LINES):
         ts = _parse_iso_ts(rec.get("ts") or rec.get("timestamp"))
         if ts is not None and ts < cutoff_ts:
             continue

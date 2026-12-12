@@ -12,7 +12,7 @@ from typing import Any
 HEAD_READ_BYTES = 64 * 1024
 TAIL_READ_BYTES = 256 * 1024
 
-_CMD_EXIT_FAIL_RE = re.compile(r"Command exited with code ([1-9]\d*)")
+_CMD_EXIT_RE = re.compile(r"Command exited with code (-?\d+)")
 _RATE_LIMIT_RE = re.compile(
     r"\bRESOURCE_EXHAUSTED\b|\(code 429\)|\bHTTP\s*429\b|No capacity available|would have ended on a model turn",
     re.IGNORECASE,
@@ -144,41 +144,39 @@ def detect_subagent_or_swarm_worker(
     return False
 
 
-def resolve_tool_outcome_from_transcript(
-    transcript_path: Path | None,
-    step_idx: int | None,
-) -> str | None:
-    """当 PostToolUse 省略 error 字段时，从 transcript 尾部按 stepIdx 反查真实失败摘要。"""
-    if not transcript_path:
-        return None
-    tail = read_transcript_tail(transcript_path)
-    if not tail:
-        return None
-
-    candidates: list[dict[str, Any]] = []
-    if isinstance(step_idx, int) and step_idx >= 0:
-        for rec in tail:
-            r_idx = rec.get("step_index")
-            if isinstance(r_idx, int) and r_idx in (step_idx, step_idx + 1):
-                candidates.append(rec)
-    if not candidates:
-        candidates = tail[-4:]
-
-    for rec in reversed(candidates):
-        rec_type = str(rec.get("type") or "").upper()
-        if rec_type in ("USER_INPUT", "PLANNER_RESPONSE"):
+def lookup_result(path: Path, step: int | None, call_id: str) -> tuple[str, int | None]:
+    """Match a call ID or an exact step. Never borrow a neighbouring tool's error."""
+    for rec in reversed(read_transcript_tail(path)):
+        if str(rec.get("type", "")).upper() in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
             continue
-        status = str(rec.get("status") or "").upper()
+        actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
+        if actual_id and call_id:
+            if actual_id != call_id:
+                continue
+        elif step is None or rec.get("step_index") != step:
+            continue
         content = str(rec.get("content") or "")
-        err_field = str(rec.get("error") or "").strip()
-        if err_field:
-            return err_field[:200]
-        exit_m = _CMD_EXIT_FAIL_RE.search(content)
-        if exit_m:
-            return f"Command exited with code {exit_m.group(1)}"
-        if status == "ERROR":
-            snippet = " ".join(content.split()).strip()
-            return snippet[:200] if snippet else "tool execution failed (transcript status=ERROR)"
+        error = str(rec.get("error") or "")
+        status = str(rec.get("status") or "").upper()
+        match = _CMD_EXIT_RE.search(content)
+        code = rec.get("exitCode", rec.get("exit_code"))
+        if type(code) is not int:
+            code = int(match[1]) if match else None
+        if status in ("ERROR", "FAILED", "FAILURE") and not error:
+            error = content[:200] or "tool execution failed"
+        if status in ("CANCELLED", "CANCELED"):
+            return "User cancelled", None
+        if status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS") and not error:
+            return "", None
+        if code and not error:
+            error = f"Command exited with code {code}"
+        return error, code
+    return "", None
+
+
+def resolve_tool_outcome_from_transcript(transcript_path: Path | None, step_idx: int | None) -> str | None:
+    if transcript_path:
+        return lookup_result(transcript_path, step_idx, "")[0] or None
     return None
 
 

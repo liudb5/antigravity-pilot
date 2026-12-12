@@ -13,6 +13,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from core.redaction import public_config  # noqa: E402
 from hooks.config import (  # noqa: E402
     DEFAULT_CONFIG,
     load_config,
@@ -23,6 +24,8 @@ from hooks.config import (  # noqa: E402
 from hooks.privacy_scanner import run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
     build_session_handoff_markdown,
+    build_verification_report,
+    clear_session_history,
     clear_audit,
     clear_circuit_breaker_locks,
     clear_session_predictions_override,
@@ -71,13 +74,28 @@ def main() -> int:
         metavar="CONV_ID",
         help="导出最近或指定会话的结构化 Markdown 交接卡骨架",
     )
+    parser.add_argument("--verification", nargs="?", const="", metavar="CONV_ID", help="输出会话交付验收报告")
+    parser.add_argument("--clear-session", metavar="CONV_ID", help="清理指定会话的 Pilot 状态和审计记录")
     parser.add_argument("--weekly-audit", action="store_true", help="离线扫描近 N 天本地会话日志并输出周度体检报告")
     parser.add_argument("--days", type=int, default=7, help="配合 --weekly-audit 使用，回溯天数（默认 7，范围 1–90）")
     parser.add_argument("--top", type=int, default=5, help="配合 --weekly-audit 使用，展示热点会话数量（默认 5）")
-    parser.add_argument("--json", dest="as_json", action="store_true", help="配合 --weekly-audit 使用，以 JSON 格式输出")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="配合 --weekly-audit 或 --verification 使用，以 JSON 格式输出")
     args = parser.parse_args()
 
     data_dir = resolve_data_dir(args.data_dir)
+
+    if args.verification is not None:
+        review = build_verification_report(args.verification or None, data_dir)
+        sys.stdout.write(json.dumps(review, ensure_ascii=False, indent=2) + "\n" if args.as_json else review["markdown"])
+        return 0
+
+    if args.clear_session is not None:
+        try:
+            cleared = clear_session_history(args.clear_session, data_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps({"cleared": cleared}))
+        return 0 if cleared else 1
 
     if args.privacy_audit:
         report = run_privacy_audit(_PLUGIN_ROOT)
@@ -89,7 +107,7 @@ def main() -> int:
         team_template = {
             "routingMode": "auto",
             "accountTier": "free",
-            "routingBadgeMode": "all",
+            "routingBadgeMode": "non_trivial",
             "hookNoticeMode": "all",
             "nextPromptPredictions": False,
             "quotaSaverMode": False,
@@ -99,6 +117,7 @@ def main() -> int:
             "maxRetries": 3,
             "deliveryTestGate": True,
             "deliveryTestCmd": "npm test",
+            "requiredChecks": [],
             "planApprovalGuard": True,
             "circuitBreakerThreshold": 3,
             "circuitBreakerMode": "force_ask",
@@ -132,7 +151,7 @@ def main() -> int:
             clear_session_quota_saver_override(data_dir=data_dir)
         if cleaned.get("circuitBreakerMode") == "off":
             clear_circuit_breaker_locks(data_dir=data_dir)
-        sys.stdout.write(json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.write(json.dumps(public_config(updated), ensure_ascii=False, indent=2) + "\n")
         return 0
 
     if args.unlock:
@@ -163,7 +182,7 @@ def main() -> int:
     status = {
         "pluginRoot": str(_PLUGIN_ROOT),
         "dataDir": str(data_dir),
-        "config": load_config(data_dir=data_dir),
+        "config": public_config(load_config(data_dir=data_dir)),
         "stats": compute_stats(data_dir=data_dir),
         "recentSessions": list_recent_sessions(data_dir=data_dir, limit=5),
     }

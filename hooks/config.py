@@ -44,7 +44,7 @@ VALID_HOOK_NOTICE_MODES = ("all", "events_only", "off")
 DEFAULT_CONFIG: dict[str, Any] = {
     "routingMode": "auto",
     "accountTier": "free",
-    "routingBadgeMode": "all",
+    "routingBadgeMode": "non_trivial",
     "hookNoticeMode": "all",
     "nextPromptPredictions": False,
     "quotaSaverMode": False,
@@ -54,6 +54,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "maxRetries": 3,
     "deliveryTestGate": False,
     "deliveryTestCmd": "",
+    "requiredChecks": [],
+    "auditRetentionDays": 7,
     "planApprovalGuard": True,
     "circuitBreakerThreshold": 3,
     "circuitBreakerMode": "force_ask",
@@ -126,6 +128,8 @@ def file_lock(lock_path: Path) -> Iterator[None]:
             except OSError:
                 if attempt < 4:
                     time.sleep(0.02 * (attempt + 1))
+        if not locked_mode:
+            raise OSError("无法获取本地状态文件锁")
         yield
     finally:
         try:
@@ -186,6 +190,9 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         raw.get("circuitBreakerThreshold"), 1, 20, cfg["circuitBreakerThreshold"]
     )
 
+    cfg["auditRetentionDays"] = _clamp_int(raw.get("auditRetentionDays"), 1, 90, 7)
+    if isinstance(raw.get("requiredChecks"), list):
+        cfg["requiredChecks"] = _normalize_str_list(raw["requiredChecks"], [])[:32]
     if isinstance(raw.get("deliveryTestGate"), bool):
         cfg["deliveryTestGate"] = raw["deliveryTestGate"]
     if isinstance(raw.get("deliveryTestCmd"), str):
@@ -235,6 +242,7 @@ _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
 
 _INT_RANGES: dict[str, tuple[int, int]] = {
     "maxRetries": (0, 50),
+    "auditRetentionDays": (1, 90),
     "circuitBreakerThreshold": (1, 20),
 }
 
@@ -249,7 +257,7 @@ _BOOL_FIELDS: frozenset[str] = frozenset(
         "postPlanBlindReview",
     }
 )
-_LIST_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist"})
+_LIST_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist", "requiredChecks"})
 
 
 def validate_config_patch(patch: Any) -> tuple[dict[str, Any], list[str]]:
@@ -294,6 +302,11 @@ def validate_config_patch(patch: Any) -> tuple[dict[str, Any], list[str]]:
             if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
                 errors.append(f"{key} 必须是字符串数组")
                 continue
+            if key == "requiredChecks" and (len(val) > 32 or any(
+                not item.strip() or len(item) > 300 or any(c in item for c in ";&|\n\r") for item in val
+            )):
+                errors.append("requiredChecks 最多 32 项，每项为一条不超过 300 字符的独立命令")
+                continue
             cleaned[key] = _normalize_str_list(val, [])
 
     return cleaned, errors
@@ -337,6 +350,7 @@ WORKSPACE_SAFE_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "maxRetries",
         "deliveryTestGate",
         "deliveryTestCmd",
+        "requiredChecks",
         "planApprovalGuard",
         "circuitBreakerThreshold",
         "circuitBreakerMode",
@@ -409,7 +423,7 @@ def load_config(
                 if key not in ws_raw:
                     continue
                 val = ws_raw[key]
-                if key == "planApprovalGuard" and merged.get("planApprovalGuard") is True and val is False:
+                if key in ("deliveryTestGate", "planApprovalGuard") and merged.get(key) is True and val is not True:
                     continue
                 if key == "routingMode" and merged.get("routingMode") == "plan_first" and val != "plan_first":
                     continue
@@ -417,11 +431,13 @@ def load_config(
                     _rank = {"off": 0, "force_ask": 1, "deny": 2}
                     if _rank.get(str(val), -1) < _rank.get(str(merged.get("circuitBreakerMode")), 1):
                         continue
-                if key == "deliveryTestCmd" and isinstance(val, str) and val.strip():
-                    from hooks.guards import check_dangerous_command, check_outbound_network  # noqa: PLC0415
+                if key in ("requiredChecks", "deliveryTestCmd"):
+                    from hooks.guards import check_dangerous_command, check_outbound_network
 
-                    cmd_text = val.strip()
-                    if check_outbound_network(cmd_text) or check_dangerous_command(cmd_text):
+                    if validate_config_patch({key: val})[1]:
+                        continue
+                    commands = val if isinstance(val, list) else [val]
+                    if any(check_dangerous_command(cmd) or check_outbound_network(cmd) for cmd in commands):
                         continue
                 merged[key] = val
 

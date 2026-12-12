@@ -15,37 +15,35 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from core import failure_tracker, verification  # noqa: E402
+from core.redaction import command_label, fingerprint  # noqa: E402
+from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
 from hooks.guards import (  # noqa: E402
     FILE_READ_TOOLS,
     FILE_SEARCH_TOOLS,
     FILE_WRITE_TOOLS,
-    MODE_BADGES,
     SUBAGENT_DISPATCH_TOOLS,
     check_command_sensitive_read,
     check_dangerous_command,
     check_env_dump,
     check_outbound_network,
-    estimate_turn_mode,
     extract_command_line,
     extract_file_paths,
     extract_search_targets,
-    has_masked_exit_code,
     is_outside_workspace,
     is_protected_guard_config_path,
     is_lock_safe_command,
     is_readonly_shell_command,
     is_sensitive_path,
     is_source_file,
-    is_test_or_verify_command,
     normalize_tool_name,
-    parse_turn_directives,
 )
+from hooks.routing import MODE_BADGES, estimate_turn_mode, parse_turn_directives  # noqa: E402
 from hooks.state import (  # noqa: E402
     append_audit,
     cleanup_old_sessions,
     load_session,
-    save_session,
     update_session,
 )
 from hooks.test_audit import detect_test_assertion_weakening  # noqa: E402
@@ -53,7 +51,6 @@ from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     inspect_stop_brakes,
     is_host_idle_notice,
-    resolve_tool_outcome_from_transcript,
     resolve_transcript_path,
 )
 
@@ -91,8 +88,7 @@ def _clear_breaker_state(session: dict[str, Any]) -> None:
     session["circuitBreakerTripped"] = False
     session["breakerPrompted"] = False
     session["breakerAskTriggered"] = False
-    session["consecutiveCmdFailures"] = 0
-    session["editFailCycles"] = 0
+    failure_tracker.reset(session)
     session["pendingBreakerUnlockCallIds"] = []
 
 
@@ -169,7 +165,7 @@ def _policy_messages(
 ) -> tuple[str, list[str]]:
     """根据当前路由策略、徽章模式、账号档位与开关状态生成策略指纹与精简系统指令。"""
     routing_mode = str(config.get("routingMode", "auto"))
-    badge_mode = str(config.get("routingBadgeMode", "all"))
+    badge_mode = str(config.get("routingBadgeMode", "non_trivial"))
     account_tier = str(config.get("accountTier", "free"))
     pred_on = _effective_predictions(config, session)
     quota_on = _effective_quota_saver(config, session)
@@ -177,9 +173,10 @@ def _policy_messages(
     pre_plan_rev = bool(config.get("prePlanReview", False))
     post_plan_rev = bool(config.get("postPlanBlindReview", False))
     policy_key = (
-        f"{routing_mode}|{badge_mode}|{account_tier}|pred={int(pred_on)}|quota={int(quota_on)}"
+        f"{routing_mode}|{badge_mode}|{account_tier}|quiet={int(config.get('hookNoticeMode') == 'off')}|pred={int(pred_on)}|quota={int(quota_on)}"
         f"|builtin={int(prefer_builtin)}|preplan={int(pre_plan_rev)}|postrev={int(post_plan_rev)}"
     )
+    policy_key += f"|solo={int(bool((session or {}).get('turnOverrides', {}).get('noAgents')))}"
     last_tokens = set(str((session or {}).get("lastInjectedPolicyKey") or "").split("|"))
 
     msgs: list[str] = []
@@ -189,8 +186,11 @@ def _policy_messages(
         )
     else:
         badge_msg = _badge_preference_message(badge_mode)
-        if badge_msg:
+        if badge_msg and (badge_mode == "off" or config.get("hookNoticeMode") == "off"
+                          or "all" in last_tokens or "off" in last_tokens):
             msgs.append(badge_msg)
+        elif badge_mode == "all":
+            msgs.append("[AGY Pilot 徽章策略] 所有任务均显示模式徽章。")
 
     if account_tier == "pro_ultra":
         msgs.append(
@@ -216,24 +216,23 @@ def _policy_messages(
         )
 
     if not prefer_builtin:
-        msgs.append(
-            "[AGY Pilot 子 Agent 路由] 已关闭「内置 1× 子 Agent 优先」，可按需直接派发自定义 pilot-* 专家角色。"
-        )
+        msgs.append("[AGY Pilot 子 Agent 路由] 已关闭内置角色优先。")
     elif "builtin=0" in last_tokens:
         msgs.append(
-            "[AGY Pilot 子 Agent 路由] 已恢复「内置 1× 子 Agent 优先」：只读调查/盲审优先使用内置 research，轻执行优先使用内置 self（1× 原价，规避自定义子 Agent 4× 倍率）。"
+            "[AGY Pilot 子 Agent 路由] 已恢复内置角色优先。"
         )
 
-    if pre_plan_rev:
+    no_agents = (session or {}).get("turnOverrides", {}).get("noAgents", False)
+    if pre_plan_rev and not no_agents:
         msgs.append(
-            "[AGY Pilot 写前计划冷审] 已开启：提交实施计划等待用户审批前，最多先派 1 轮内置只读 1× research 核查跨文件引用方与遗漏点（用户说“跳过计划审查”可豁免）。"
+            "[AGY Pilot 写前计划冷审] 已开启：提交实施计划等待用户审批前，最多先派 1 轮内置只读 research 核查跨文件引用方与遗漏点（用户说“跳过计划审查”可豁免）。"
         )
     elif "preplan=1" in last_tokens:
         msgs.append("[AGY Pilot 写前计划冷审] 已关闭。")
 
-    if post_plan_rev:
+    if post_plan_rev and not no_agents:
         msgs.append(
-            "[AGY Pilot 完工独立盲审] 已开启：按已批准计划完成源码改动并跑通测试后，请派 1 轮内置只读 1× research 对照批准计划条款与实际 Git Diff 逐条核销防跑偏。"
+            "[AGY Pilot 完工独立盲审] 已开启：按已批准计划完成源码改动并跑通测试后，请派 1 轮内置只读 research 对照批准计划条款与实际 Git Diff 逐条核销防跑偏。"
         )
     elif "postrev=1" in last_tokens:
         msgs.append("[AGY Pilot 完工独立盲审] 已关闭。")
@@ -296,8 +295,9 @@ def _build_pre_invocation_notice(
         tags.append("🗺️ Plan 锁等待批准")
         has_special_event = True
 
-    if config.get("deliveryTestGate"):
-        tags.append("🧪 交付测试门禁已开")
+    if directives.get("noAgents"):
+        tags.append("仅主会话")
+        has_special_event = True
 
     # 基于 Hook 原生 modelName 字段的零 Token 缓存与档位预警
     if prev_model_name and model_name and model_name != prev_model_name:
@@ -313,6 +313,10 @@ def _build_pre_invocation_notice(
             return "", False
         return f"> 🛡️ [AGY Pilot · 仅安全护栏]{suffix}", True
 
+    mode = config.get("routingBadgeMode")
+    if mode == "off" or mode == "non_trivial" and mode_key == "L0":
+        return (f"> 🛡️ AGY Pilot{suffix}", True) if has_special_event else ("", False)
+
     badge = MODE_BADGES.get(mode_key, MODE_BADGES["L0"])["badge"]
     return f"> {badge}（预判）· 零外联护栏运行中{suffix}", has_special_event
 
@@ -325,10 +329,16 @@ def _handle_session_start(
         return {}
     cleanup_old_sessions(data_dir=data_dir)
     conv_id = payload.get("conversationId")
-    session = load_session(conv_id, data_dir=data_dir)
-    policy_key, policy_msgs = _policy_messages(config, session)
-    session["lastInjectedPolicyKey"] = policy_key
-    save_session(session, data_dir=data_dir)
+    policy_msgs: list[str] = []
+
+    def initialize(session: dict) -> bool:
+        nonlocal policy_msgs
+        key, policy_msgs = _policy_messages(config, session)
+        session["lastInjectedPolicyKey"] = key
+        verification.sync_requirements(session, config)
+        return True
+
+    update_session(conv_id, initialize, data_dir=data_dir)
 
     inject_steps: list[dict[str, Any]] = []
     if config.get("hookNoticeMode", "all") != "off":
@@ -378,8 +388,8 @@ def _handle_pre_invocation(
             and isinstance(last_invocation, int)
             and invocation_num <= last_invocation
             and (
-                not isinstance(initial_steps, int)
-                or initial_steps != last_initial_steps
+                invocation_num < last_invocation
+                or (isinstance(initial_steps, int) and initial_steps != last_initial_steps)
             )
         )
         is_new_turn = bool(user_input) and (
@@ -398,8 +408,10 @@ def _handle_pre_invocation(
                 session["lastTurnInitialSteps"] = initial_steps
             if isinstance(invocation_num, int):
                 session["lastInvocationNum"] = invocation_num
+            verification.sync_requirements(session, config)
             session["retryCount"] = 0
             session["turnOverrides"] = directives
+            session["pendingBreakerUnlockCallIds"] = []
             if "nextPromptPredictions" in directives:
                 session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
             if "quotaSaverMode" in directives:
@@ -419,6 +431,7 @@ def _handle_pre_invocation(
             session["testWeakeningEvents"] = []
             session["testWeakeningPrompted"] = False
             session["lastStopActionCount"] = -1
+            session["pauseRetries"] = False
             session["postPlanReviewDone"] = False
             session["postPlanReviewPrompted"] = False
             # 熔断锁仅在用户显式解锁（解除熔断 / 批准方案 / 跳过审批）或模式关闭时于新回合解除，普通“继续”不会自动解锁
@@ -441,7 +454,10 @@ def _handle_pre_invocation(
             else:
                 _clear_breaker_state(session)
 
-            if directives.get("isApproval") or directives.get("skipApproval"):
+            if directives.get("planRequested"):
+                session["planApproved"] = False
+                session["planLockActive"] = True
+            elif directives.get("isApproval") or directives.get("skipApproval"):
                 session["planApproved"] = True
                 session["planLockActive"] = False
             elif (
@@ -461,9 +477,10 @@ def _handle_pre_invocation(
 
             session_dirty = True
 
+            session["lastRoute"] = estimate_turn_mode(user_input, config, directives, session)
             notice_mode = config.get("hookNoticeMode", "all")
             if notice_mode != "off":
-                mode_key = estimate_turn_mode(user_input, config, directives, session)
+                mode_key = session["lastRoute"]
                 notice_md, has_special = _build_pre_invocation_notice(
                     mode_key,
                     directives,
@@ -501,6 +518,8 @@ def _handle_pre_invocation(
             f"|brk={int(breaker_active)}:{breaker_mode}|plan={int(plan_active)}"
         )
         if lock_key != session.get("lastInjectedLockKey"):
+            if overrides.get("noAgents"):
+                messages.append("[AGY Pilot] 本轮按用户要求仅限主会话执行。")
             session["lastInjectedLockKey"] = lock_key
             session_dirty = True
             if ro_active:
@@ -519,8 +538,8 @@ def _handle_pre_invocation(
                     )
             elif plan_active:
                 plan_msg = "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
-                if config.get("prePlanReview") and not overrides.get("skipPlanReview"):
-                    plan_msg += "（已开启写前计划冷审：提交方案前可先派 1 轮内置只读 1× research 查跨文件引用方遗漏。）"
+                if config.get("prePlanReview") and not overrides.get("skipPlanReview") and not overrides.get("noAgents"):
+                    plan_msg += "（已开启写前计划冷审：提交方案前可先派 1 轮内置只读 research 查跨文件引用方遗漏。）"
                 messages.append(plan_msg)
 
         policy_key, policy_msgs = _policy_messages(config, session)
@@ -738,6 +757,11 @@ def _handle_pre_tool_use(
                 append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
                 return {"decision": "ask", "reason": reason}
 
+    if not is_subagent and tool_name in SUBAGENT_DISPATCH_TOOLS and overrides.get("noAgents"):
+        reason = "[AGY Pilot] 本轮用户已明确禁用多 Agent。"
+        append_audit("PreToolUse", "deny", reason, conv_id, tool_name, data_dir)
+        return {"decision": "deny", "reason": reason}
+
     # 3.5 省额保缓存模式下对自动派发子 Agent / 工作流执行确定性确认门禁（仅主会话）
     if not is_subagent and tool_name in SUBAGENT_DISPATCH_TOOLS and _effective_quota_saver(config, session):
         reason = (
@@ -745,6 +769,10 @@ def _handle_pre_tool_use(
         )
         append_audit("PreToolUse", "ask", reason, conv_id, tool_name, data_dir)
         return {"decision": "ask", "reason": reason}
+
+    if tool_name == "run_command" and tool_call_id and not is_subagent:
+        if results.check_parts(extract_command_line(args), config)[0]:
+            update_session(conv_id, lambda current: results.begin(current, tool_call_id), data_dir=data_dir)
 
     # 4. 未命中拦截规则时的精确放行：出沙箱提权命令交由宿主审批("ask")，其余安全操作明确放行("allow")
     if tool_name == "run_command" and (
@@ -766,15 +794,18 @@ def _handle_post_tool_use(
     tool_name = normalize_tool_name(tool_call.get("name"))
     tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
-    error = str(payload.get("error") or "").strip()
+    if tool_name == "apply_edits" and args.get("dryRun") is True:
+        return {}
     transcript_path = resolve_transcript_path(payload)
-    raw_step_idx = payload.get("stepIdx") if "stepIdx" in payload else payload.get("step_idx")
-    step_idx = raw_step_idx if isinstance(raw_step_idx, int) else None
-    # 当宿主省略 PostToolUse 的 error 字段时，高速尾读 transcript.jsonl 对账真实退出码
-    if tool_name == "run_command" and not error and transcript_path:
-        inferred_err = resolve_tool_outcome_from_transcript(transcript_path, step_idx)
-        if inferred_err:
-            error = inferred_err
+    error, code, status = results.outcome(payload, transcript_path, tool_call_id)
+    host_status = results.host_status(payload)
+    in_progress = host_status in results.IN_PROGRESS and not error
+    if in_progress and tool_name != "run_command":
+        return {}
+    step = payload.get("stepIdx", payload.get("step_idx"))
+    event_key = fingerprint(tool_call_id) if tool_call_id else (
+        fingerprint(f"{step}:{tool_name}") if type(step) is int else ""
+    )
 
     weakening_audit: dict[str, Any] | None = None
     if tool_name in FILE_WRITE_TOOLS and not error:
@@ -794,8 +825,34 @@ def _handle_post_tool_use(
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
         changed = False
         overrides = session.get("turnOverrides") or {}
+        revision = session["revision"]
+        if event_key:
+            if event_key in session["recentCalls"]:
+                return False
+            if in_progress:
+                pending = session["pendingChecks"]
+                if event_key not in pending and len(pending) >= 128:
+                    pending.pop(next(iter(pending)))
+                revision = pending.setdefault(event_key, revision)
+            else:
+                session["recentCalls"] = (session["recentCalls"] + [event_key])[-128:]
+                revision = session["pendingChecks"].pop(event_key, revision)
+            changed = True
+        if (failure_tracker.cancelled(error) or failure_tracker.limited(error)
+                or host_status in ("CANCELLED", "CANCELED")):
+            session["pauseRetries"] = True
+            changed = True
+            if tool_call_id in session["pendingBreakerUnlockCallIds"]:
+                session["pendingBreakerUnlockCallIds"].remove(tool_call_id)
+            return changed
+        if in_progress:
+            results.finish_command(session, config, cmd_text, revision, "", None, "unknown",
+                                   is_readonly_shell_command(cmd_text))
+            return True
+        if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
+            session["pauseRetries"] = False
+            changed = True
         rejected_breaker_ask = False
-        effective_write_error = error
 
         # 若处于熔断状态且本次工具通过弹窗确认放行，则当场解除熔断锁并清零历史失败计数
         if session.get("circuitBreakerTripped"):
@@ -809,15 +866,9 @@ def _handle_post_tool_use(
                     if str(cid)
                 ]
                 matched_pending = bool(tool_call_id and tool_call_id in pending_ids)
-                if matched_pending or (breaker_mode == "force_ask" and is_write_action):
-                    if not effective_write_error and tool_name in FILE_WRITE_TOOLS and transcript_path:
-                        inferred_write_err = resolve_tool_outcome_from_transcript(
-                            transcript_path, step_idx
-                        )
-                        if inferred_write_err:
-                            effective_write_error = inferred_write_err
-                    if _is_user_rejection_error(effective_write_error):
-                        # 防御某些宿主在用户拒绝弹窗时仍触发 PostToolUse：绝不误解锁
+                if matched_pending or (not tool_call_id and session["breakerAskTriggered"]
+                                       and breaker_mode == "force_ask" and is_write_action):
+                    if _is_user_rejection_error(error):
                         rejected_breaker_ask = True
                         if matched_pending:
                             session["pendingBreakerUnlockCallIds"] = [
@@ -842,10 +893,16 @@ def _handle_post_tool_use(
                 session["postPlanReviewDone"] = True
                 changed = True
 
-        if tool_name in FILE_WRITE_TOOLS and not effective_write_error:
+        if tool_name in FILE_WRITE_TOOLS and not error:
             edited = list(session.get("editedSourceFiles") or [])
             sess_edited = list(session.get("sessionEditedFiles") or [])
-            for p in extract_file_paths(args):
+            paths = extract_file_paths(args)
+            if any(is_source_file(p) for p in paths):
+                verification.edited(session, config)
+                session["postPlanReviewDone"] = False
+                if len(args) > 1:
+                    failure_tracker.patch(session, json.dumps(args, sort_keys=True))
+            for p in paths:
                 if is_source_file(p):
                     if p not in edited:
                         edited.append(p)
@@ -860,55 +917,24 @@ def _handle_post_tool_use(
             session["sessionEditedFiles"] = sess_edited[-SESSION_EDITED_FILES_CAP:]
 
             if weakening_audit and not overrides.get("allowTestWeakening"):
-                existing = list(session.get("testWeakeningEvents") or [])
-                existing.append(weakening_audit)
-                session["testWeakeningEvents"] = existing[-10:]
-                session["testWeakeningPrompted"] = False
-                weakening_recorded = True
+                session["assertionFindings"] = (session["assertionFindings"] + [weakening_audit])[-10:]
+                if weakening_audit["level"] != "unknown":
+                    session["testWeakeningEvents"] = (session["testWeakeningEvents"] + [weakening_audit])[-10:]
+                    session["testWeakeningPrompted"] = False
+                    weakening_recorded = True
                 changed = True
 
         elif tool_name == "run_command":
-            cmd = cmd_text
-            is_test = is_test_or_verify_command(cmd, config)
-            is_readonly = is_readonly_shell_command(cmd)
-
-            if error:
-                # 纯只读排查命令（如 rg/grep 无匹配退出码 1）不计入失败熔断累加
-                if not is_readonly:
-                    session["consecutiveCmdFailures"] = int(session.get("consecutiveCmdFailures") or 0) + 1
-                    changed = True
-                if is_test:
-                    session["lastTestPassed"] = False
-                    session["lastTestCmd"] = cmd[:160]
-                    session["sessionLastTestPassed"] = False
-                    session["sessionLastTestCmd"] = cmd[:160]
-                    if session.get("dirtySinceLastTest"):
-                        session["editFailCycles"] = int(session.get("editFailCycles") or 0) + 1
-                    changed = True
-            else:
-                if is_test:
-                    if has_masked_exit_code(cmd):
-                        session["lastTestCmd"] = cmd[:160]
-                    else:
-                        session["consecutiveCmdFailures"] = 0
-                        session["lastTestPassed"] = True
-                        session["lastTestCmd"] = cmd[:160]
-                        session["dirtySinceLastTest"] = False
-                        session["compactCarryoverDirty"] = False
-                        session["editFailCycles"] = 0
-                        session["sessionLastTestPassed"] = True
-                        session["sessionLastTestCmd"] = cmd[:160]
-                        session["sessionDirtySinceLastTest"] = False
-                    changed = True
-                elif not is_readonly:
-                    session["consecutiveCmdFailures"] = 0
-                    changed = True
+            results.finish_command(session, config, cmd_text, revision, error, code, status,
+                                   is_readonly_shell_command(cmd_text))
+            changed = True
 
             if (
                 breaker_mode != "off"
                 and (
                     session["consecutiveCmdFailures"] >= threshold
                     or session["editFailCycles"] >= threshold
+                    or session["repeatedFailures"] >= threshold
                 )
                 and not session.get("circuitBreakerTripped")
             ):
@@ -936,7 +962,7 @@ def _handle_post_tool_use(
         append_audit(
             "PostToolUse",
             "ask",
-            f"[AGY Pilot 反削弱断言审计] 检测到测试文件 ({files_str}) 净增 skip={weakening_audit['addedSkip']} / 净减断言={weakening_audit['droppedAssert']}",
+            f"[AGY Pilot 反削弱断言审计] 检测到测试文件 ({files_str}) 新增跳过 {weakening_audit['addedSkip']} · 减少断言 {weakening_audit['droppedAssert']} · 预期变化 {weakening_audit.get('changedExpectations', 0)}",
             conv_id,
             tool_name,
             data_dir,
@@ -994,7 +1020,9 @@ def _handle_stop(
         audit_reason = None
         overrides = session.get("turnOverrides") or {}
 
-        if overrides.get("skipTests") or overrides.get("readOnlyOnly"):
+        if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not session["editedSourceFiles"]:
+            return False
+        if session["pauseRetries"] or overrides.get("skipTests") or overrides.get("readOnlyOnly"):
             return False
 
         # 1. 若触发熔断：弹窗确认模式下若已弹过框（用户拒绝）则直接放行汇报；否则首次拉回提示确认/诊断
@@ -1037,8 +1065,11 @@ def _handle_stop(
             files_set: list[str] = []
             total_skip = 0
             total_drop = 0
+            total_removed = total_review = 0
             for item in weak_events:
                 total_skip += int(item.get("addedSkip") or 0)
+                total_removed += int(item.get("removedTests") or 0)
+                total_review += int(item.get("changedExpectations") or 0)
                 total_drop += int(item.get("droppedAssert") or 0)
                 for fn in item.get("files") or []:
                     if fn not in files_set:
@@ -1046,13 +1077,13 @@ def _handle_stop(
             reason = (
                 f"[AGY Pilot 反削弱断言核验] 检测到对测试文件（{', '.join(files_set[:5])}）的修改存在"
                 f"净增跳过标记 {total_skip} 处、净减少断言 {total_drop} 处。"
-                "请核查并恢复被削弱的测试断言，或向用户明确说明删除/跳过的正当理由后再结束。"
+                f"移除用例 {total_removed} 处、预期或比较条件变化 {total_review} 处。请核对最终差异和修改依据。"
             )
             decision_payload = {"decision": "continue", "reason": reason}
             audit_reason = reason
             return True
 
-        has_source_edits = bool(session.get("editedSourceFiles"))
+        has_source_edits = bool(session.get("editedSourceFiles") or session["dirtySinceLastTest"])
         carryover_dirty = bool(session.get("compactCarryoverDirty"))
 
         # 仅在当前回合确实修改了源码（或存在跨 /compact 延续的未验证源码修改）时触发测试门禁
@@ -1072,23 +1103,30 @@ def _handle_stop(
             return False
 
         # 3. 最近一次测试失败 -> 拉回自动修复
-        if session.get("lastTestPassed") is False:
+        if session.get("lastTestPassed") is False or any(
+            row["status"] == "failed" or row.get("priorFailure") for row in verification.snapshot(session)
+        ):
             session["retryCount"] = current_retries + 1
             session["lastStopActionCount"] = total_actions
             reason = (
                 f"[AGY Pilot 自动重试 {session['retryCount']}/{effective_max}] "
-                "最近一次测试/校验尚未通过，请继续定位报错根因并修复后再结束。"
+                "仍有测试/校验尚未通过，请定位失败项并复验。"
+                + failure_tracker.guidance(session)
+                + " ".join(row["name"] for row in verification.snapshot(session) if row["blocking"])[:180]
             )
             decision_payload = {"decision": "continue", "reason": reason}
             audit_reason = reason
             return True
 
         # 4. 开启交付测试门禁且改完源码（含跨 /compact 延续）后尚未跑通验证 -> 拉回补跑验证
-        if config.get("deliveryTestGate") and (session.get("dirtySinceLastTest") or carryover_dirty):
+        if config.get("deliveryTestGate") and (
+            session.get("dirtySinceLastTest") or carryover_dirty or verification.verdict(session) is not True
+        ):
             session["retryCount"] = current_retries + 1
             session["lastStopActionCount"] = total_actions
-            custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
-            cmd_hint = f"（建议执行 `{custom_cmd}`）" if custom_cmd else ""
+            pending = [row["name"] for row in verification.snapshot(session) if row["blocking"]]
+            custom_cmd = "、".join(pending[:5]) or command_label(config.get("deliveryTestCmd") or "")
+            cmd_hint = f"（待核对 {custom_cmd}）" if custom_cmd else ""
             reason = (
                 f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
                 f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{cmd_hint}，请补跑验证后再交付。"
@@ -1097,7 +1135,7 @@ def _handle_stop(
             audit_reason = reason
             return True
 
-        # 5. 开启完工独立盲审且本轮在已批准计划下修改了源码、但尚未调起内置 1× research -> 最多补拉 1 次
+        # 5. 开启完工独立盲审且本轮在已批准计划下修改了源码、但尚未调起内置 research -> 最多补拉 1 次
         if (
             config.get("postPlanBlindReview")
             and session.get("planApproved")
@@ -1105,6 +1143,7 @@ def _handle_stop(
             and not session.get("postPlanReviewDone")
             and not session.get("postPlanReviewPrompted")
             and not overrides.get("skipPlanReview")
+            and not overrides.get("noAgents")
         ):
             session["postPlanReviewPrompted"] = True
             session["lastStopActionCount"] = total_actions
@@ -1162,7 +1201,7 @@ def main() -> int:
         return 0
     except Exception as exc:  # noqa: BLE001
         # PreToolUse 异常时绝不返回空对象（fail-closed 会误杀工具），回退为 ask 由宿主处理
-        sys.stderr.write(f"[agy-pilot hook error] {exc}\n")
+        sys.stderr.write(f"[agy-pilot hook error] {type(exc).__name__}\n")
         if str(payload.get("hookEventName") or "") == "PreToolUse":
             fallback = {
                 "decision": "ask",

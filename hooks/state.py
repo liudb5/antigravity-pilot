@@ -8,10 +8,14 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from core.failure_tracker import reset as reset_failures
+from core.handoff import next_step, report
+from core.redaction import command_label, redact, safe_path
+from core.verification import STATES, snapshot, verdict
 from hooks.config import atomic_write_json, file_lock, load_config, resolve_data_dir
 
 MAX_AUDIT_LINES = 100
@@ -20,6 +24,21 @@ SESSION_TTL_SECONDS = 7 * 24 * 3600
 DEFAULT_SESSION: dict[str, Any] = {
     "conversationId": "default",
     "updatedAt": 0.0,
+    "revision": 0,
+    "checks": {},
+    "checksOverflow": False,
+    "requiredChecks": {},
+    "pendingChecks": {},
+    "recentCalls": [],
+    "lastFailureKey": "",
+    "failureKind": "",
+    "repeatedFailures": 0,
+    "lastPatchKey": "",
+    "repeatedPatches": 0,
+    "stateRecovered": False,
+    "pauseRetries": False,
+    "assertionFindings": [],
+    "lastRoute": "",
     "editedSourceFiles": [],
     "dirtySinceLastTest": False,
     "lastTestPassed": None,
@@ -79,24 +98,74 @@ def _session_lock_path(data_dir: Path, conv_id: str) -> Path:
     return sessions_dir / f".{sanitize_conv_id(conv_id)}.lock"
 
 
-def load_session(conv_id: str | None, data_dir: str | Path | None = None) -> dict[str, Any]:
-    """加载或初始化单个会话状态。"""
-    resolved_dir = resolve_data_dir(data_dir)
-    safe_id = sanitize_conv_id(conv_id)
-    path = _session_path(resolved_dir, safe_id)
+def _sanitize_state(session: dict) -> None:
+    for key in ("lastTestCmd", "sessionLastTestCmd"):
+        session[key] = command_label(session.get(key, ""))
+    for key in ("editedSourceFiles", "sessionEditedFiles"):
+        session[key] = [p for p in session.get(key, []) if isinstance(p, str) and safe_path(p)]
+
+
+def _load(path: Path, safe_id: str) -> dict:
     session = copy.deepcopy(DEFAULT_SESSION)
     session["conversationId"] = safe_id
     if not path.is_file():
         return session
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            for key in DEFAULT_SESSION:
-                if key in data:
-                    session[key] = data[key]
-    except (OSError, ValueError):
+        if not isinstance(data, dict):
+            raise ValueError("invalid state")
+    except ValueError:
+        session["stateRecovered"] = True
         return session
+    for key, default in DEFAULT_SESSION.items():
+        if key == "conversationId" or key not in data:
+            continue
+        value = data[key]
+        valid = type(value) is type(default)
+        if default is None:
+            valid = value is None or type(value) is (int if key in ("lastTurnInitialSteps", "lastInvocationNum") else bool)
+        if key == "updatedAt":
+            valid = type(value) in (int, float)
+        if valid:
+            session[key] = value
+        else:
+            session["stateRecovered"] = True
+    for key, check in list(session["checks"].items()):
+        if not (isinstance(check, dict) and isinstance(check.get("name"), str)
+                and type(check.get("revision")) is int and isinstance(check.get("status"), str)
+                and check["status"] in STATES and (check.get("exitCode") is None or type(check["exitCode"]) is int)):
+            del session["checks"][key]
+            session["checksOverflow"] = True
+            session["stateRecovered"] = True
+        else:
+            check["name"] = command_label(check["name"])
+    session["requiredChecks"] = {k: command_label(v) for k, v in session["requiredChecks"].items()
+                                 if isinstance(v, str)}
+    session["pendingChecks"] = {k: v for k, v in session["pendingChecks"].items() if type(v) is int}
+    for key in ("testWeakeningEvents", "assertionFindings"):
+        sanitized = []
+        for item in session[key][-10:]:
+            if not isinstance(item, dict) or not isinstance(item.get("files"), list):
+                session["stateRecovered"] = True
+                continue
+            clean = {"files": [f for f in item["files"] if isinstance(f, str) and safe_path(f)],
+                     "level": "unknown" if item.get("level") == "unknown" else "review"}
+            for field in ("addedSkip", "droppedAssert", "removedTests", "changedExpectations"):
+                count = item.get(field, 0)
+                if type(count) is not int or count < 0:
+                    session["stateRecovered"] = True
+                    count = 0
+                clean[field] = count
+            sanitized.append(clean)
+        session[key] = sanitized
+    _sanitize_state(session)
     return session
+
+
+def load_session(conv_id: str | None, data_dir: str | Path | None = None) -> dict[str, Any]:
+    """Read atomically replaced state, also accepting legacy 1.3 records."""
+    safe_id = sanitize_conv_id(conv_id)
+    return _load(_session_path(resolve_data_dir(data_dir), safe_id), safe_id)
 
 
 def save_session(session: dict[str, Any], data_dir: str | Path | None = None) -> dict[str, Any]:
@@ -106,6 +175,7 @@ def save_session(session: dict[str, Any], data_dir: str | Path | None = None) ->
     session["conversationId"] = safe_id
     session["updatedAt"] = time.time()
     with file_lock(_session_lock_path(resolved_dir, safe_id)):
+        _sanitize_state(session)
         atomic_write_json(_session_path(resolved_dir, safe_id), session)
     return session
 
@@ -120,21 +190,12 @@ def update_session(
     safe_id = sanitize_conv_id(conv_id)
     path = _session_path(resolved_dir, safe_id)
     with file_lock(_session_lock_path(resolved_dir, safe_id)):
-        session = copy.deepcopy(DEFAULT_SESSION)
-        session["conversationId"] = safe_id
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    for key in DEFAULT_SESSION:
-                        if key in data:
-                            session[key] = data[key]
-            except (OSError, ValueError):
-                pass
+        session = _load(path, safe_id)
         changed = bool(mutator(session))
         if changed:
             session["conversationId"] = safe_id
             session["updatedAt"] = time.time()
+            _sanitize_state(session)
             atomic_write_json(path, session)
         return session
 
@@ -164,8 +225,7 @@ def reset_session_locks(conv_id: str | None = None, data_dir: str | Path | None 
                 data["breakerPrompted"] = False
                 data["breakerAskTriggered"] = False
                 data["pendingBreakerUnlockCallIds"] = []
-                data["consecutiveCmdFailures"] = 0
-                data["editFailCycles"] = 0
+                reset_failures(data)
                 data["planLockActive"] = False
                 data["planApproved"] = True
                 data["testWeakeningEvents"] = []
@@ -206,8 +266,7 @@ def clear_circuit_breaker_locks(data_dir: str | Path | None = None) -> int:
                 data["breakerPrompted"] = False
                 data["breakerAskTriggered"] = False
                 data["pendingBreakerUnlockCallIds"] = []
-                data["consecutiveCmdFailures"] = 0
-                data["editFailCycles"] = 0
+                reset_failures(data)
                 data["updatedAt"] = time.time()
                 atomic_write_json(path, data)
                 count += 1
@@ -267,10 +326,11 @@ def cleanup_old_sessions(
     removed = 0
     for path in sessions_dir.glob("*.json"):
         try:
-            mtime = path.stat().st_mtime
-            if now - mtime > max_age_seconds:
-                path.unlink(missing_ok=True)
-                removed += 1
+            if now - path.stat().st_mtime > max_age_seconds:
+                with file_lock(_session_lock_path(resolved_dir, path.stem)):
+                    if now - path.stat().st_mtime > max_age_seconds:
+                        path.unlink(missing_ok=True)
+                        removed += 1
         except OSError:
             continue
     return removed
@@ -287,9 +347,11 @@ def list_recent_sessions(
     entries: list[dict[str, Any]] = []
     for path in sessions_dir.glob("*.json"):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                entries.append(data)
+            data = _load(path, path.stem)
+            data["verification"] = snapshot(data)
+            if data["verification"]:
+                data["lastTestPassed"] = verdict(data)
+            entries.append(data)
         except (OSError, ValueError):
             continue
     entries.sort(key=lambda item: float(item.get("updatedAt") or 0.0), reverse=True)
@@ -321,47 +383,69 @@ def append_audit(
         "event": str(event),
         "tool": str(tool),
         "action": str(action),
-        "reason": str(reason)[:240],
+        "reason": redact(str(reason))[:240],
     }
 
     with file_lock(_audit_lock_path(resolved_dir)):
-        lines: list[str] = []
-        if path.is_file():
-            try:
-                lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            except OSError:
-                lines = []
-        lines.append(json.dumps(record, ensure_ascii=False))
-        if len(lines) > MAX_AUDIT_LINES:
-            lines = lines[-MAX_AUDIT_LINES:]
+        records = _audit_records(resolved_dir)
+        _write_audit(path, [*records, record][-MAX_AUDIT_LINES:])
 
-        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+def _audit_records(directory: Path) -> list[dict]:
+    path = _audit_path(directory)
+    if not path.is_file():
+        return []
+    days = load_config(data_dir=directory)["auditRetentionDays"]
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    records = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, path)
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        timestamp = item.get("ts")
+        if (not isinstance(timestamp, str) or timestamp < cutoff
+                or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", timestamp)):
+            continue
+        records.append({
+            "ts": timestamp,
+            "conversationId": sanitize_conv_id(item.get("conversationId")),
+            "reason": redact(str(item.get("reason", "")))[:240],
+            **{key: str(item.get(key, ""))[:80] for key in ("event", "tool", "action")},
+        })
+    return records[-MAX_AUDIT_LINES:]
+
+
+def _write_audit(path: Path, records: list[dict]) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fp:
+        os.chmod(tmp_path, 0o600)
+        for row in records:
+            fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp_path, path)
 
 
 def read_audit(data_dir: str | Path | None = None, limit: int = 30) -> list[dict[str, Any]]:
-    """倒序读取最近的脱敏审计记录。"""
-    resolved_dir = resolve_data_dir(data_dir)
-    path = _audit_path(resolved_dir)
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            item = json.loads(line)
-            if isinstance(item, dict):
-                records.append(item)
-    except (OSError, ValueError):
-        return []
-    records.reverse()
-    return records[:limit]
+    """Read newest entries first, skipping a damaged row independently."""
+    return _audit_records(resolve_data_dir(data_dir))[::-1][:limit]
+
+
+def clear_session_history(conv_id: str, data_dir: str | Path | None = None) -> bool:
+    """Only remove an explicitly selected session and its Pilot audit rows."""
+    directory = resolve_data_dir(data_dir)
+    if not conv_id or conv_id != sanitize_conv_id(conv_id):
+        raise ValueError("请指定有效会话")
+    path = _session_path(directory, conv_id)
+    with file_lock(_session_lock_path(directory, conv_id)):
+        if not path.is_file():
+            return False
+        with file_lock(_audit_lock_path(directory)):
+            _write_audit(_audit_path(directory), [row for row in _audit_records(directory)
+                                                 if row.get("conversationId") != conv_id])
+        path.unlink()
+    return True
 
 
 def clear_audit(data_dir: str | Path | None = None) -> None:
@@ -401,24 +485,18 @@ def compute_stats(data_dir: str | Path | None = None) -> dict[str, int]:
     return stats
 
 
-_HANDOFF_SENSITIVE_HINTS: tuple[str, ...] = (
-    ".env",
-    ".pem",
-    ".key",
-    ".p12",
-    "id_rsa",
-    "id_ed25519",
-    "credentials",
-    "secret",
-)
-
-
-def _is_safe_handoff_path(path_text: str) -> bool:
-    """过滤疑似凭据文件名，确保交接卡仅列出普通源码路径。"""
-    name = Path(path_text).name.lower()
-    if name in (".env.example", ".env.sample", ".env.template"):
-        return True
-    return not any(tok in name for tok in _HANDOFF_SENSITIVE_HINTS)
+def build_verification_report(conv_id: str | None, data_dir: str | Path | None = None) -> dict:
+    if conv_id:
+        session = load_session(conv_id, data_dir)
+    else:
+        sessions = list_recent_sessions(data_dir, 1)
+        session = sessions[0] if sessions else load_session(None, data_dir)
+    return {
+        "conversationId": session["conversationId"], "revision": session["revision"],
+        "checks": snapshot(session), "passed": verdict(session),
+        "findings": session["assertionFindings"],
+        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + report(session) + "\n",
+    }
 
 
 def build_session_handoff_markdown(
@@ -440,40 +518,19 @@ def build_session_handoff_markdown(
             session = load_session(str(recent[0].get("conversationId") or "default"), data_dir=resolved_dir)
             target_id = session["conversationId"]
 
-    if session is None:
-        fallback_id = target_id or "none"
-        markdown = (
-            f"# Session Handoff（{fallback_id}）\n\n"
-            "## 1. 目标与已定决策\n"
-            "- （待补充：本阶段目标、关键决策与边界约束）\n\n"
-            "## 2. 本地会话状态与触达文件\n"
-            "- 当前未找到对应的本地会话记录。\n\n"
-            "## 3. 真实校验结论\n"
-            "- **Passed**：无\n"
-            "- **Failed**：无\n"
-            "- **Untested**：尚未记录测试命令\n\n"
-            "## 4. 风险与未决事项\n"
-            "- 无\n\n"
-            "## 5. 新会话首步指令\n"
-            "- （待补充：下一步可执行动作）\n"
-        )
-        return {
-            "conversationId": fallback_id,
-            "found": False,
-            "editedCount": 0,
-            "lastTestPassed": None,
-            "locked": False,
-            "markdown": markdown,
-        }
+    found = session is not None
+    if not found:
+        session = copy.deepcopy(DEFAULT_SESSION)
+        session["conversationId"] = target_id or "none"
 
     edited_raw = session.get("sessionEditedFiles") or session.get("editedSourceFiles") or []
-    edited_files = [str(p) for p in edited_raw if isinstance(p, str) and _is_safe_handoff_path(p)]
+    edited_files = [str(p) for p in edited_raw if isinstance(p, str) and safe_path(p)]
     shown_files = edited_files[:30]
     breaker_enabled = load_config(data_dir=resolved_dir).get("circuitBreakerMode", "force_ask") != "off"
     breaker_locked = bool(breaker_enabled and session.get("circuitBreakerTripped"))
     plan_locked = bool(session.get("planLockActive") and not session.get("planApproved"))
     locked = bool(breaker_locked or plan_locked)
-    lock_desc = "正常"
+    lock_desc = "正常" if found else "未找到对应的本地会话记录"
     if breaker_locked:
         lock_desc = "熔断锁定（待弹窗确认或手动解锁）"
     elif plan_locked:
@@ -510,15 +567,17 @@ def build_session_handoff_markdown(
         rec for rec in all_audits if rec.get("conversationId") == session["conversationId"]
     ][:5]
 
-    lines: list[str] = [
-        f"# Session Handoff（{session['conversationId']}）",
-        "",
-        "## 1. 目标与已定决策",
-        "- （待补充：当前目标、已确认架构决策与不可破坏约束）",
-        "",
-        "## 2. 本地会话状态与触达文件",
-        f"- 状态：{lock_desc} · 自动重试 {int(session.get('retryCount') or 0)} 次 · 连续失败 {int(session.get('consecutiveCmdFailures') or 0)} 次",
-        f"- 触达源码文件（{len(edited_files)} 个）：",
+    verified = bool(session["checks"] or session["requiredChecks"])
+    if verified:
+        last_test_passed = verdict(session)
+    approval = "本会话记录了计划批准" if session["planApproved"] else "未记录计划批准"
+    lines = [
+        f"# Session Handoff（{session['conversationId']}）", "",
+        "## 1. 目标与已批准计划", f"- {approval}。具体目标与计划内容待补充。", "",
+        "## 2. 当前进度",
+        f"- 状态：{lock_desc} · 自动重试 {session['retryCount']} 次 · 连续失败 {session['consecutiveCmdFailures']} 次",
+        f"- 源码版本 r{session['revision']} · 最近路由 {session['lastRoute'] or '未记录'}", "",
+        f"## 3. 已修改文件（{len(edited_files)} 个）",
     ]
     if shown_files:
         for fpath in shown_files:
@@ -528,17 +587,16 @@ def build_session_handoff_markdown(
     else:
         lines.append("  - 暂无记录")
 
-    lines.extend(
-        [
-            "",
-            "## 3. 真实校验结论",
-            f"- **Passed**：{passed_line}",
-            f"- **Failed**：{failed_line}",
-            f"- **Untested**：{untested_line}",
-            "",
-            "## 4. 拦截 / 熔断脱敏摘要",
-        ]
-    )
+    lines.extend(["", "## 4. 已确认的重要决策", "- 待补充，插件不保存原始对话。", "",
+                  "## 5. 测试与验收结果"])
+    if verified:
+        lines.append(report(session))
+    else:
+        lines.extend([f"- **Passed** {passed_line}", f"- **Failed** {failed_line}",
+                      f"- **Untested** {untested_line}"])
+    lines.extend(["", "## 6. 未解决问题与近期审计"])
+    if session["stateRecovered"]:
+        lines.append("- 此会话曾出现状态损坏，需人工核对。")
     if sess_audits:
         for rec in sess_audits:
             ts = str(rec.get("ts") or "")
@@ -552,15 +610,15 @@ def build_session_handoff_markdown(
     lines.extend(
         [
             "",
-            "## 5. 新会话首步指令",
-            "- （待补充：新会话直接执行的第一步动作与验证命令）",
+            "## 7. 新会话首步指令",
+            "- " + next_step(session),
             "",
         ]
     )
 
     return {
         "conversationId": session["conversationId"],
-        "found": True,
+        "found": found,
         "editedCount": len(edited_files),
         "lastTestPassed": last_test_passed,
         "locked": locked,
