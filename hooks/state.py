@@ -344,7 +344,15 @@ def list_recent_sessions(
     if not sessions_dir.is_dir():
         return []
     entries: list[dict[str, Any]] = []
-    for path in sessions_dir.glob("*.json"):
+
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    # 先按文件修改时间（与 updatedAt 同步写入）粗排，只解析校验最近 limit 个会话，避免面板每次全量扫描
+    for path in sorted(sessions_dir.glob("*.json"), key=_mtime, reverse=True)[:max(0, limit)]:
         try:
             data = _load(path, path.stem)
             data["verification"] = snapshot(data)
@@ -460,10 +468,20 @@ def clear_audit(data_dir: str | Path | None = None) -> None:
             path.unlink(missing_ok=True)
 
 
-def compute_stats(data_dir: str | Path | None = None) -> dict[str, int]:
-    """汇总本地审计与会话统计指标。"""
-    records = read_audit(data_dir=data_dir, limit=MAX_AUDIT_LINES)
-    sessions = list_recent_sessions(data_dir=data_dir, limit=50)
+def compute_stats(
+    data_dir: str | Path | None = None,
+    *,
+    sessions: list[dict[str, Any]] | None = None,
+    records: list[dict[str, Any]] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """汇总本地审计与会话统计指标（可传入已加载的数据，避免重复读盘）。"""
+    if records is None:
+        records = read_audit(data_dir=data_dir, limit=MAX_AUDIT_LINES)
+    if sessions is None:
+        sessions = list_recent_sessions(data_dir=data_dir, limit=50)
+    if config is None:
+        config = load_config(data_dir=data_dir)
     stats = {
         "sessionCount": len(sessions),
         "blockedCount": 0,
@@ -479,7 +497,7 @@ def compute_stats(data_dir: str | Path | None = None) -> dict[str, int]:
             stats["retryCount"] += 1
         elif action == "circuit_breaker":
             stats["breakerCount"] += 1
-    breaker_enabled = load_config(data_dir=data_dir).get("circuitBreakerMode", "force_ask") != "off"
+    breaker_enabled = config.get("circuitBreakerMode", "force_ask") != "off"
     for sess in sessions:
         breaker_locked = bool(breaker_enabled and sess.get("circuitBreakerTripped"))
         plan_locked = bool(sess.get("planLockActive") and not sess.get("planApproved"))

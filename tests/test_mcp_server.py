@@ -18,6 +18,36 @@ from hooks.state import load_session, save_session  # noqa: E402
 class TestMcpStdioServer(unittest.TestCase):
     """通过真实子进程 stdio 通信验证 MCP 协议与 MCP App 资源/工具契约。"""
 
+    def test_dashboard_loads_only_recent_sessions_once(self) -> None:
+        """面板只加载最近 N 个会话并复用于统计，结果与逐项统计一致。"""
+        import os  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        sys.path.insert(0, str(PLUGIN_ROOT / "mcp"))
+        import server  # noqa: PLC0415
+        from hooks import state  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for idx in range(60):
+                sess = load_session(f"s{idx}", data_dir=tmpdir)
+                sess["circuitBreakerTripped"] = idx >= 58
+                save_session(sess, data_dir=tmpdir)
+                path = Path(tmpdir) / "sessions" / f"s{idx}.json"
+                os.utime(path, (1_000_000 + idx, 1_000_000 + idx))
+
+            recent = state.list_recent_sessions(data_dir=tmpdir, limit=3)
+            self.assertEqual([s["conversationId"] for s in recent], ["s59", "s58", "s57"])
+
+            with mock.patch.object(server, "list_recent_sessions", wraps=state.list_recent_sessions) as spy, \
+                    mock.patch.object(state, "_load", wraps=state._load) as load_spy:
+                dashboard = server.PilotMcpServer(data_dir=tmpdir).build_dashboard()
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(load_spy.call_count, 50)
+            self.assertEqual(dashboard["stats"]["sessionCount"], 50)
+            self.assertEqual(dashboard["stats"]["lockedSessions"], 2)
+            self.assertEqual(dashboard["stats"], state.compute_stats(data_dir=tmpdir))
+            self.assertEqual(dashboard["sessions"][0]["conversationId"], "s59")
+
     def test_mcp_stdio_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             requests = [

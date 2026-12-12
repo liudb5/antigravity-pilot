@@ -23,6 +23,7 @@ from hooks.config import (  # noqa: E402
 )
 from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
+    MAX_AUDIT_LINES,
     build_session_handoff_markdown,
     build_verification_report,
     clear_session_history,
@@ -59,13 +60,15 @@ class PilotMcpServer:
     def build_dashboard(self, refresh_privacy: bool = False) -> dict[str, Any]:
         """聚合面板渲染所需的全部纯本地数据（默认复用已缓存的静态隐私审计结果）。"""
         config = load_config(data_dir=self.data_dir)
-        stats = compute_stats(data_dir=self.data_dir)
+        # 会话与审计各读一次，统计复用同一份数据（此前 compute_stats 会再完整扫描一遍）
         sessions = list_recent_sessions(data_dir=self.data_dir, limit=50)
+        records = read_audit(data_dir=self.data_dir, limit=MAX_AUDIT_LINES)
+        stats = compute_stats(data_dir=self.data_dir, sessions=sessions, records=records, config=config)
         if self._active_conv_id:
             sessions.sort(
                 key=lambda s: 0 if s.get("conversationId") == self._active_conv_id else 1
             )
-        audit_logs = read_audit(data_dir=self.data_dir, limit=30)
+        audit_logs = records[:30]
         if self._cached_privacy is None or refresh_privacy:
             self._cached_privacy = run_privacy_audit(self.plugin_root)
         privacy = self._cached_privacy
