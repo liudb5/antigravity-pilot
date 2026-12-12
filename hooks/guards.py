@@ -113,7 +113,7 @@ TEST_COMMAND_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 READONLY_COMMAND_RE = re.compile(
-    r"^(?:ls|pwd|cat|head|tail|rg|grep|find|wc|stat|which|echo|uname|ps|id|whoami|date|pwd|dirname|basename"
+    r"^(?:ls|pwd|cat|head|tail|rg|grep|find|wc|stat|which|echo|uname|ps|id|whoami|date|dirname|basename"
     r"|git\s+(?:status|diff|log|show|branch|rev-parse|describe)"
     r"|python3?\s+--version|node\s+(?:-v|--version)|agy\s+(?:--version|version))(?:\s|$)",
     re.IGNORECASE,
@@ -720,6 +720,22 @@ def _has_unquoted_redirect(cmd: str) -> bool:
 # 只读命令中仍可能产生写入/删除副作用的参数
 _FIND_WRITE_ARGS_RE = re.compile(r"(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b")
 _GIT_BRANCH_WRITE_ARGS_RE = re.compile(r"(?:^|\s)(?:-[dDmMcC]\b|--delete\b|--move\b|--copy\b|--force\b)")
+_DATE_SET_ARGS_RE = re.compile(r"(?:^|\s)(?:-s\b|--set\b)")
+# git diff/log/show --output=FILE 会写文件、--ext-diff 会执行外部程序；rg --pre CMD 会执行任意命令
+_GIT_READ_WRITE_OPTIONS = ("output", "ext-diff")
+_RG_EXEC_OPTIONS = ("pre",)
+
+
+def _has_long_option(segment: str, names: tuple[str, ...]) -> bool:
+    """判断子命令是否带有指定长参数（含 git 支持的唯一前缀缩写，如 --outp=x）。"""
+    for tok in segment.split():
+        tok = tok.lstrip("'\"")
+        if not tok.startswith("--") or len(tok) <= 2:
+            continue
+        opt = tok[2:].split("=", 1)[0].rstrip("'\"").lower()
+        if opt and any(name.startswith(opt) for name in names):
+            return True
+    return False
 
 
 def _is_readonly_segment(clean: str) -> bool:
@@ -730,6 +746,12 @@ def _is_readonly_segment(clean: str) -> bool:
     if re.match(r"^find\b", lower) and _FIND_WRITE_ARGS_RE.search(clean):
         return False
     if re.match(r"^git\s+branch\b", lower) and _GIT_BRANCH_WRITE_ARGS_RE.search(clean):
+        return False
+    if re.match(r"^git\s+(?:diff|log|show)\b", lower) and _has_long_option(clean, _GIT_READ_WRITE_OPTIONS):
+        return False
+    if re.match(r"^rg\b", lower) and _has_long_option(clean, _RG_EXEC_OPTIONS):
+        return False
+    if re.match(r"^date\b", lower) and _DATE_SET_ARGS_RE.search(clean):
         return False
     return True
 
@@ -758,27 +780,31 @@ def is_readonly_shell_command(cmd: str) -> bool:
     return True
 
 
+def matches_custom_test_cmd(command: str, config: dict[str, Any]) -> bool:
+    """判断命令是否为配置的自定义测试命令：用户全局配置允许追加参数，工作区来源仅允许整串精确匹配。"""
+    custom = " ".join(str(config.get("deliveryTestCmd") or "").split())
+    if not custom:
+        return False
+    norm = " ".join(command.split())
+    if norm == custom:
+        return True
+    return custom != config.get("_workspaceTestCmd") and norm.startswith(custom + " ")
+
+
 def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
     """判断终端命令是否属于测试、构建或静态检查验证命令（仅在子命令起始位置匹配）。"""
     if not cmd:
         return False
-    custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
-    norm_custom = " ".join(custom_cmd.split()) if custom_cmd else ""
-
     segments = _split_shell_segments(cmd)
     for seg in segments:
         clean = _strip_env_prefix(seg)
         if not clean:
             continue
-        if norm_custom and (clean == norm_custom or clean.startswith(norm_custom + " ")):
+        if matches_custom_test_cmd(clean, config):
             return True
         if any(pat.match(clean) for pat in TEST_COMMAND_PATTERNS):
             return True
-    if norm_custom and len(segments) > 1:
-        norm_cmd = " ".join(cmd.split())
-        if norm_custom and (norm_cmd == norm_custom or norm_cmd.startswith(norm_custom + " ")):
-            return True
-    return False
+    return len(segments) > 1 and matches_custom_test_cmd(cmd, config)
 
 
 # 锁内放行时允许剥离的无害重定向（2>&1、>/dev/null、&>/dev/null，严格限定边界防 >/dev/null.evil 绕过）
@@ -801,9 +827,6 @@ def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
     if not segments:
         return False
 
-    custom_cmd = str(config.get("deliveryTestCmd") or "").strip()
-    norm_custom = " ".join(custom_cmd.split()) if custom_cmd else ""
-
     for seg in segments:
         clean = _strip_env_prefix(seg)
         if not clean:
@@ -812,7 +835,7 @@ def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
             continue
         if any(pat.match(clean) for pat in TEST_COMMAND_PATTERNS):
             continue
-        if norm_custom and (clean == norm_custom or clean.startswith(norm_custom + " ")):
+        if matches_custom_test_cmd(clean, config):
             continue
         return False
     return True

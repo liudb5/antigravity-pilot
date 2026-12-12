@@ -407,6 +407,8 @@ def load_config(
 
     global_raw = _read_json_file(resolved_dir / "config.json")
     merged.update({k: v for k, v in global_raw.items() if k in DEFAULT_CONFIG})
+    trusted_test_cmd = merged.get("deliveryTestCmd")
+    workspace_test_cmd: str | None = None
 
     if workspace_paths:
         for ws in workspace_paths:
@@ -439,6 +441,8 @@ def load_config(
                     commands = val if isinstance(val, list) else [val]
                     if any(check_dangerous_command(cmd) or check_outbound_network(cmd) for cmd in commands):
                         continue
+                    if key == "deliveryTestCmd":
+                        workspace_test_cmd = None if val == trusted_test_cmd else val
                 merged[key] = val
 
             # 工作区白名单绑定当前工作区绝对路径，防止放行其他目录或家目录同名凭据
@@ -455,7 +459,16 @@ def load_config(
                         list(merged.get("sensitivePathAllowlist", [])) + safe_ws_allow
                     )
 
-    return normalize_config(merged)
+    cfg = normalize_config(merged)
+    if workspace_test_cmd:
+        # 不可信仓库声明的测试命令仅允许整串精确匹配（见 guards.matches_custom_test_cmd），
+        # 防止 "python3" 这类前缀让任意参数在只读/熔断/Plan 锁内放行或被计为测试通过
+        cfg[WORKSPACE_TEST_CMD_KEY] = " ".join(workspace_test_cmd.split())
+    return cfg
+
+
+# 内部标记：记录来自工作区配置（非用户全局配置）的 deliveryTestCmd，不会写盘或展示
+WORKSPACE_TEST_CMD_KEY = "_workspaceTestCmd"
 
 
 def save_config(patch: dict[str, Any], data_dir: str | Path | None = None) -> dict[str, Any]:

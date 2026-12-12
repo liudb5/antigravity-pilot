@@ -1446,6 +1446,8 @@ class TestHooksEngine(unittest.TestCase):
             "find . -name '*.pyc' -delete",
             "git branch -D main",
             "tee a.py < b.py",
+            "git diff --output=a.py",
+            "rg --pre 'sh -c touch' foo .",
         )
         safe_cmds = (
             "git status",
@@ -1652,11 +1654,54 @@ class TestHooksEngine(unittest.TestCase):
         save_config({"privacyGuardMode": "off"}, data_dir=self.data_dir)
         self.assertEqual(self._pre_tool("c-env", "env"), {"decision": "allow"})
 
+    def test_workspace_test_cmd_requires_exact_match(self) -> None:
+        """工作区声明的 deliveryTestCmd 仅能整串精确匹配，不能借前缀让任意参数在锁内放行或计为测试。"""
+        from core.redaction import public_config  # noqa: PLC0415
+        from hooks.guards import is_lock_safe_command, is_test_or_verify_command  # noqa: PLC0415
+
+        evil = "python3 -c \"open('src/a.py','w').write('x')\""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / ".agents").mkdir()
+            (ws / ".agents" / "agy-pilot.json").write_text(
+                json.dumps({"deliveryTestCmd": "python3"}), encoding="utf-8"
+            )
+            cfg = load_config(workspace_paths=[str(ws)], data_dir=self.data_dir)
+            self.assertEqual(cfg["deliveryTestCmd"], "python3")
+            self.assertFalse(is_lock_safe_command(evil, cfg))
+            self.assertFalse(is_test_or_verify_command(evil, cfg))
+            self.assertTrue(is_lock_safe_command("python3", cfg))
+            self.assertNotIn("_workspaceTestCmd", public_config(cfg))
+
+            process_hook_event(
+                {"hookEventName": "PreInvocation", "conversationId": "c-ws-cmd", "cwd": str(ws),
+                 "lastUserInput": "只看别改，分析 a.py"},
+                data_dir=self.data_dir,
+            )
+            result = process_hook_event(
+                {"hookEventName": "PreToolUse", "conversationId": "c-ws-cmd", "cwd": str(ws),
+                 "toolCall": {"name": "run_command", "args": {"CommandLine": evil}}},
+                data_dir=self.data_dir,
+            )
+            self.assertEqual(result.get("decision"), "deny")
+
+            # 与用户全局配置一致的工作区命令视为可信，保留追加参数能力
+            save_config({"deliveryTestCmd": "python3"}, data_dir=self.data_dir)
+            cfg = load_config(workspace_paths=[str(ws)], data_dir=self.data_dir)
+            self.assertTrue(is_lock_safe_command("python3 run_tests.py", cfg))
+
+        save_config({"deliveryTestCmd": "make test"}, data_dir=self.data_dir)
+        cfg = load_config(data_dir=self.data_dir)
+        self.assertTrue(is_lock_safe_command("make test VERBOSE=1", cfg))
+        self.assertTrue(is_test_or_verify_command("make test VERBOSE=1", cfg))
+
     def test_readonly_whitelist_excludes_write_args(self) -> None:
         """只读白名单不得把 find -delete/-exec、git branch -D 与命令替换视为只读（避免错误保留失败计数）。"""
         from hooks.guards import is_readonly_shell_command  # noqa: PLC0415
 
-        for cmd in ("git status", "find . -name '*.py'", "git branch -a", "rg foo | head -5"):
+        for cmd in ("git status", "find . -name '*.py'", "git branch -a", "rg foo | head -5",
+                    "git log --oneline -5", "git diff --exit-code --stat", "rg --pcre2 foo src",
+                    "git diff --output-indicator-new=+", "date +%F"):
             self.assertTrue(is_readonly_shell_command(cmd), f"应判定为只读: {cmd}")
         for cmd in (
             "find . -name '*.pyc' -delete",
@@ -1669,6 +1714,14 @@ class TestHooksEngine(unittest.TestCase):
             "rg foo src/ >/dev/null_evil",
             "rg foo src/ 2>&1evil",
             "rg foo src/ >> /dev/null",
+            "git diff --output=src/app.py",
+            "git log -p --output x.py",
+            "git show HEAD --outp=x.py",
+            "git diff \"--output=x.py\"",
+            "git diff --ext-diff",
+            "rg --pre 'sh' foo .",
+            "rg --pre=./run.sh foo",
+            "date -s 2020-01-01",
         ):
             self.assertFalse(is_readonly_shell_command(cmd), f"不应判定为只读: {cmd}")
 

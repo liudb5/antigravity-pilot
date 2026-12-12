@@ -53,5 +53,6 @@ def safe_path(path: str) -> bool:
 
 def public_config(config: dict) -> dict:
     """Do not echo sensitive options when displaying older user-supplied config."""
-    return {**config, "deliveryTestCmd": redact(config.get("deliveryTestCmd", "")),
+    visible = {k: v for k, v in config.items() if not k.startswith("_")}
+    return {**visible, "deliveryTestCmd": redact(config.get("deliveryTestCmd", "")),
             "requiredChecks": [redact(v) for v in config.get("requiredChecks", [])]}
