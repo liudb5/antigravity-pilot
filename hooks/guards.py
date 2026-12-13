@@ -45,7 +45,7 @@ TEST_COMMAND_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 READONLY_COMMAND_RE = re.compile(
-    r"^(?:ls|pwd|cat|head|tail|rg|grep|find|wc|stat|which|echo|uname|ps|id|whoami|date|dirname|basename"
+    r"^(?:ls|pwd|cd|cat|head|tail|rg|grep|find|wc|stat|which|echo|uname|ps|id|whoami|date|dirname|basename"
     r"|git\s+(?:status|diff|log|show|branch|rev-parse|describe)"
     r"|python3?\s+--version|node\s+(?:-v|--version)|agy\s+(?:--version|version))(?:\s|$)",
     re.IGNORECASE,
@@ -666,6 +666,24 @@ def _option_names(args: list[str], value_flags: tuple[str, ...] = ()) -> set[str
     return options
 
 
+def _cd_query(args: list[str]) -> bool:
+    """仅允许常规切换目录参数（可选 -L/-P 与 --，后跟至多一个目标路径）。"""
+    seen_target = False
+    end_options = False
+    for arg in args:
+        if seen_target:
+            return False
+        if not end_options and arg == "--":
+            end_options = True
+            continue
+        if not end_options and arg.startswith("-") and arg != "-":
+            if not re.fullmatch(r"-[LP]+", arg):
+                return False
+            continue
+        seen_target = True
+    return True
+
+
 def _is_readonly_segment(clean: str) -> bool:
     """判定单个子命令是否为无副作用的只读排查命令（排除 find -delete/-exec、git branch -D 等写入型参数）。"""
     if not READONLY_COMMAND_RE.match(clean):
@@ -675,6 +693,8 @@ def _is_readonly_segment(clean: str) -> bool:
     except ValueError:
         return False
     program = program.lower()
+    if program == "cd":
+        return _cd_query(args)
     if program == "git":
         subcommand = args[0].lower()
         if subcommand == "branch":
