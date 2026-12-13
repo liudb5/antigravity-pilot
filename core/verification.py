@@ -9,6 +9,14 @@ from core.redaction import command_label, fingerprint
 
 MAX_CHECKS = 96
 STATES = frozenset({"passed", "failed", "unknown", "untested", "stale"})
+PENDING_META_KEYS = (
+    "pendingStep",
+    "pendingCallId",
+    "pendingCmdHash",
+    "pendingMinStep",
+    "pendingRevision",
+    "pendingMembers",
+)
 
 
 def split_chain(command: str) -> list[str]:
@@ -79,8 +87,55 @@ def verdict(session: dict) -> bool | None:
     return True
 
 
-def record(session: dict, command: str, status: str, code: int | None, revision: int,
-           config: dict, commands: list[str]) -> None:
+def clear_pending_meta(entry: dict[str, Any]) -> None:
+    """移除单条检查记录上的延迟对账元数据。"""
+    for meta_key in PENDING_META_KEYS:
+        entry.pop(meta_key, None)
+
+
+def has_pending_checks(session: dict[str, Any]) -> bool:
+    """快速判断会话中是否存在待从 transcript.jsonl 延迟回填的检查项。"""
+    for entry in (session.get("checks") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        if (
+            type(entry.get("pendingStep")) is int
+            or bool(entry.get("pendingCallId"))
+            or bool(entry.get("pendingCmdHash"))
+        ):
+            return True
+    return False
+
+
+def _sync_verdict(session: dict[str, Any]) -> bool | None:
+    """根据当前检查快照重算最终验收结论与脏标记。"""
+    result = verdict(session)
+    session["lastTestPassed"] = session["sessionLastTestPassed"] = result
+    if result is True:
+        session["dirtySinceLastTest"] = session["sessionDirtySinceLastTest"] = False
+        session["compactCarryoverDirty"] = False
+    elif session["revision"] or session["editedSourceFiles"] or session["sessionEditedFiles"]:
+        session["sessionDirtySinceLastTest"] = True
+        if session.get("turnSourceEdited") or session["editedSourceFiles"]:
+            session["dirtySinceLastTest"] = True
+    return result
+
+
+def record(
+    session: dict,
+    command: str,
+    status: str,
+    code: int | None,
+    revision: int,
+    config: dict,
+    commands: list[str],
+    *,
+    step: int | None = None,
+    call_id: str = "",
+    cmd_hash: str = "",
+    min_step: int | None = None,
+    reliable: bool = True,
+) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
     # A job started before a write cannot certify the new revision or erase newer evidence.
@@ -88,6 +143,7 @@ def record(session: dict, command: str, status: str, code: int | None, revision:
         return
     if not commands:
         commands = [command]
+    original_commands = list(commands)
     # A failed AND chain does not establish which member failed. Keep one open
     # result for the chain, resolved only by a full successful rerun.
     group = len(commands) > 1
@@ -97,10 +153,34 @@ def record(session: dict, command: str, status: str, code: int | None, revision:
             checks.pop(group_id, None)
         else:
             commands = [" && ".join(commands)]
+
+    # 仅对可靠命令的 unknown 状态记录脱敏定位元数据，供后续日志落盘后回填
+    pending_meta: dict[str, Any] = {}
+    if status == "unknown" and reliable and (
+        type(step) is int or bool(call_id) or bool(cmd_hash)
+    ):
+        if type(step) is int:
+            pending_meta["pendingStep"] = step
+        if call_id:
+            pending_meta["pendingCallId"] = str(call_id)[:128]
+        if cmd_hash:
+            pending_meta["pendingCmdHash"] = str(cmd_hash)[:64]
+        if type(min_step) is int:
+            pending_meta["pendingMinStep"] = min_step
+        pending_meta["pendingRevision"] = revision
+        if group:
+            pending_meta["pendingMembers"] = [
+                [identity(part), command_label(part)] for part in original_commands
+            ]
+
     for part in commands:
         key = identity(part)
         old = checks.get(key, {})
         if status == "unknown" and old.get("status") == "failed":
+            # 保留既有失败状态不被 unknown 覆盖，清理旧定位后仅附加新一次重跑的待回填定位信息
+            if pending_meta:
+                clear_pending_meta(old)
+                old.update(pending_meta)
             continue
         if key not in checks and len(checks) >= MAX_CHECKS:
             discard = next((k for k, row in checks.items() if row["status"] == "passed"
@@ -109,15 +189,79 @@ def record(session: dict, command: str, status: str, code: int | None, revision:
                 session["checksOverflow"] = True
                 break
             del checks[discard]
-        checks[key] = {"name": command_label(part), "revision": revision,
-                       "exitCode": code, "status": status}
-    result = verdict(session)
-    session["lastTestPassed"] = session["sessionLastTestPassed"] = result
+        entry: dict[str, Any] = {
+            "name": command_label(part),
+            "revision": revision,
+            "exitCode": code,
+            "status": status,
+        }
+        if pending_meta:
+            entry.update(pending_meta)
+        checks[key] = entry
     session["lastTestCmd"] = session["sessionLastTestCmd"] = command_label(command)
-    if result is True:
-        session["dirtySinceLastTest"] = session["sessionDirtySinceLastTest"] = False
-        session["compactCarryoverDirty"] = False
-    elif session["revision"] or session["editedSourceFiles"] or session["sessionEditedFiles"]:
-        session["sessionDirtySinceLastTest"] = True
-        if session.get("turnSourceEdited") or session["editedSourceFiles"]:
-            session["dirtySinceLastTest"] = True
+    _sync_verdict(session)
+
+
+def apply_reconciled(
+    session: dict[str, Any],
+    key: str,
+    status: str,
+    code: int | None,
+    config: dict[str, Any] | None = None,
+) -> bool:
+    """将延迟从 transcript.jsonl 确认的真实结果写回对应检查项（不跨版本伪造通过）。"""
+    if status not in ("passed", "failed"):
+        return False
+    checks = session["checks"]
+    entry = checks.get(key)
+    if not isinstance(entry, dict):
+        return False
+    if not (
+        type(entry.get("pendingStep")) is int
+        or bool(entry.get("pendingCallId"))
+        or bool(entry.get("pendingCmdHash"))
+    ):
+        return False
+
+    pending_rev = entry.get("pendingRevision")
+    target_rev = pending_rev if type(pending_rev) is int else entry["revision"]
+    members = entry.get("pendingMembers")
+    clear_pending_meta(entry)
+
+    if config is not None:
+        sync_requirements(session, config)
+
+    # 若期间已有更新版本的记录写入，放弃旧结果回填
+    if entry["revision"] > target_rev:
+        return True
+
+    if status == "passed" and isinstance(members, list) and len(members) > 1:
+        checks.pop(key, None)
+        for member in members:
+            if not (isinstance(member, list) and len(member) == 2
+                    and isinstance(member[0], str) and isinstance(member[1], str)):
+                continue
+            m_key, m_label = member
+            old_m = checks.get(m_key)
+            if isinstance(old_m, dict) and old_m.get("revision", -1) > target_rev:
+                continue
+            if m_key not in checks and len(checks) >= MAX_CHECKS:
+                discard = next((k for k, row in checks.items() if row["status"] == "passed"
+                                and k not in session["requiredChecks"]), None)
+                if not discard:
+                    session["checksOverflow"] = True
+                    break
+                del checks[discard]
+            checks[m_key] = {
+                "name": command_label(m_label),
+                "revision": target_rev,
+                "exitCode": code,
+                "status": "passed",
+            }
+    else:
+        entry["revision"] = target_rev
+        entry["exitCode"] = code
+        entry["status"] = status
+
+    _sync_verdict(session)
+    return True

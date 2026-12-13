@@ -32,7 +32,9 @@ def host_status(payload: dict) -> str:
     return str(payload.get("status") or "").strip().upper()
 
 
-def outcome(payload: dict, path: Path | None, call_id: str) -> tuple[str, int | None, str]:
+def outcome(
+    payload: dict, path: Path | None, call_id: str, cmd: str = ""
+) -> tuple[str, int | None, str]:
     """Host success without a log is valid for legacy synchronous PostToolUse."""
     state = host_status(payload)
     error = str(payload.get("error") or "").strip()
@@ -40,8 +42,12 @@ def outcome(payload: dict, path: Path | None, call_id: str) -> tuple[str, int | 
     if type(code) is not int:
         code = None
     step = payload.get("stepIdx", payload.get("step_idx"))
+    step_int = step if type(step) is int else None
+    cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if not error and code is None and path:
-        error, code = lookup_result(path, step if type(step) is int else None, call_id)
+        # 仅在传入 stepIdx 时尝试用命令指纹对齐 PLANNER_RESPONSE 步号，避免未落盘时误中历史步骤
+        lookup_hash = cmd_hash if step_int is not None else ""
+        error, code = lookup_result(path, step_int, call_id, cmd_hash=lookup_hash)
     if state in ("ERROR", "FAILED", "FAILURE") and not error:
         error = "tool execution failed"
     if code and not error:
@@ -77,15 +83,90 @@ def close_call(session: dict, key: str) -> int:
     return session["pendingChecks"].pop(key, session["revision"])
 
 
-def finish_command(session: dict, config: dict, cmd: str, revision: int,
-                   error: str, code: int | None, status: str, readonly: bool) -> None:
+def finish_command(
+    session: dict,
+    config: dict,
+    cmd: str,
+    revision: int,
+    error: str,
+    code: int | None,
+    status: str,
+    readonly: bool,
+    *,
+    step: int | None = None,
+    call_id: str = "",
+    min_step: int | None = None,
+) -> None:
     parts, reliable = check_parts(cmd, config)
+    cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if parts:
-        verification.record(session, cmd, status if reliable or error else "unknown",
-                            code if reliable else None, revision, config, parts)
+        verification.record(
+            session,
+            cmd,
+            status if reliable or error else "unknown",
+            code if reliable else None,
+            revision,
+            config,
+            parts,
+            step=step,
+            call_id=call_id,
+            cmd_hash=cmd_hash,
+            min_step=min_step,
+            reliable=reliable,
+        )
     if error and not readonly:
         failure_tracker.failed(session, cmd, error, bool(parts))
     elif not error and reliable and status == "passed" and not readonly:
         session["consecutiveCmdFailures"] = 0
         if parts and session["lastTestPassed"] is True:
             failure_tracker.reset(session)
+
+
+def reconcile_pending(
+    session: dict,
+    config: dict | None,
+    path: Path | None,
+    *,
+    update_failures: bool = True,
+) -> bool:
+    """使用已落盘的 transcript.jsonl 回填之前因刷盘延迟或后台执行标记为 unknown 的检查项。"""
+    if not path or not verification.has_pending_checks(session):
+        return False
+    changed = False
+    for key, entry in list((session.get("checks") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        p_step = entry.get("pendingStep")
+        p_step_int = p_step if type(p_step) is int else None
+        p_call = str(entry.get("pendingCallId") or "")
+        p_hash = str(entry.get("pendingCmdHash") or "")
+        p_min = entry.get("pendingMinStep")
+        p_min_int = p_min if type(p_min) is int else None
+        if p_step_int is None and not p_call and not p_hash:
+            continue
+        err, code = lookup_result(
+            path, p_step_int, p_call, cmd_hash=p_hash, min_step=p_min_int
+        )
+        if failure_tracker.cancelled(err):
+            verification.clear_pending_meta(entry)
+            if update_failures:
+                session["pauseRetries"] = True
+            changed = True
+            continue
+        entry_name = str(entry.get("name") or "")
+        p_rev = entry.get("pendingRevision")
+        target_rev = p_rev if type(p_rev) is int else entry.get("revision")
+        if err or (code is not None and code != 0):
+            if verification.apply_reconciled(session, key, "failed", code, config):
+                changed = True
+                if update_failures and target_rev == session.get("revision"):
+                    failure_tracker.failed(
+                        session, entry_name, err or f"exit status {code}", True
+                    )
+        elif code == 0 and not err:
+            if verification.apply_reconciled(session, key, "passed", 0, config):
+                changed = True
+                if update_failures and session.get("lastTestPassed") is True:
+                    session["consecutiveCmdFailures"] = 0
+                    failure_tracker.reset(session)
+    return changed

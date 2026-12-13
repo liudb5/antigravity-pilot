@@ -12,7 +12,13 @@ from typing import Any, Callable
 
 from core.failure_tracker import reset as reset_failures
 from core.redaction import command_label, redact, safe_path
-from core.verification import STATES, snapshot, verdict
+from core.verification import (
+    STATES,
+    clear_pending_meta,
+    has_pending_checks,
+    snapshot,
+    verdict,
+)
 from hooks.config import atomic_write_json, file_lock, load_config, resolve_data_dir
 
 MAX_AUDIT_LINES = 100
@@ -162,6 +168,23 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             session["stateRecovered"] = True
         else:
             check["name"] = command_label(check["name"])
+            # 净化延迟对账可选元数据（类型非法时仅剔除辅助键，避免误判会话损坏）
+            for int_key in ("pendingStep", "pendingMinStep", "pendingRevision"):
+                if int_key in check and type(check[int_key]) is not int:
+                    del check[int_key]
+            for str_key in ("pendingCallId", "pendingCmdHash"):
+                if str_key in check and not isinstance(check[str_key], str):
+                    del check[str_key]
+            if "pendingMembers" in check:
+                raw_members = check["pendingMembers"]
+                if isinstance(raw_members, list) and all(
+                    isinstance(m, list) and len(m) == 2
+                    and isinstance(m[0], str) and isinstance(m[1], str)
+                    for m in raw_members
+                ):
+                    check["pendingMembers"] = [[m[0], command_label(m[1])] for m in raw_members]
+                else:
+                    del check["pendingMembers"]
     if (not all(isinstance(v, str) for v in session["requiredChecks"].values())
             or not all(type(v) is int for v in session["pendingChecks"].values())):
         session["stateRecovered"] = True
@@ -340,9 +363,23 @@ def cleanup_old_sessions(
 def _downgrade_damaged(session: dict[str, Any]) -> None:
     """保留可恢复的信息，但损坏记录不能证明验收通过。"""
     for check in session["checks"].values():
+        clear_pending_meta(check)
         if check["status"] == "passed":
             check["status"] = "unknown"
     session["lastTestPassed"] = session["sessionLastTestPassed"] = None
+
+
+def _reconcile_readonly(session: dict[str, Any]) -> None:
+    """在只读视图（面板/报告/交接卡）中按需用本地已落盘日志补全仍待对账的检查项。"""
+    if session.get("stateRecovered") or not has_pending_checks(session):
+        return
+    # 懒加载避免循环导入与日常读盘开销
+    from hooks import results  # noqa: PLC0415
+    from hooks.transcript_tail import find_conversation_transcript  # noqa: PLC0415
+
+    tpath = find_conversation_transcript(session.get("conversationId"))
+    if tpath:
+        results.reconcile_pending(session, None, tpath, update_failures=False)
 
 
 def list_recent_sessions(
@@ -372,6 +409,8 @@ def list_recent_sessions(
                 continue
             if status == "damaged":
                 _downgrade_damaged(data)
+            else:
+                _reconcile_readonly(data)
             data["verification"] = snapshot(data)
             if data["verification"]:
                 data["lastTestPassed"] = verdict(data)
@@ -542,6 +581,7 @@ def _export_target(conv_id: str | None, directory: Path) -> tuple[dict, bool, st
         if status == "damaged":
             _downgrade_damaged(session)
             return session, True, "会话状态损坏，请核对恢复的记录并重新验证"
+        _reconcile_readonly(session)
     return session, True, "此会话曾出现状态损坏，需人工核对" if session["stateRecovered"] else ""
 
 

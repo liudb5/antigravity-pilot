@@ -669,3 +669,240 @@ class SupplementV141Tests(PilotCase):
                     "git branch --contains -D victim"):
             with self.subTest(blocked=cmd):
                 self.assertFalse(is_lock_safe_command(cmd, {}), cmd)
+
+
+class DelayedReconcileTests(PilotCase):
+    def save(self, **patch):
+        save_config(patch, data_dir=self.data)
+
+    def rows(self) -> dict[str, str]:
+        report = build_verification_report(self.cid, self.data)
+        return {row["name"]: row["status"] for row in report["checks"]}
+
+    def _append_jsonl(self, path: Path, rows: list[dict]) -> None:
+        with path.open("a", encoding="utf-8") as fp:
+            for row in rows:
+                fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def test_delayed_transcript_flush_reconciles_on_stop_without_exit_code(self):
+        """模拟真实宿主 PostToolUse 无 exitCode 且日志延迟落盘：Stop 自动回填翻绿并放行。"""
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        tp = self.root / "real_host.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复接口"},
+            {"step_index": 11, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"pytest -q"'}}]},
+        ])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.py"}})
+        # PostToolUse 触发时 step_index=12 尚未刷盘，且宿主不传 exitCode
+        self.command("pytest -q", "PostToolUse", "c12", transcriptPath=str(tp), stepIdx=12)
+        self.assertEqual(self.rows()["pytest -q"], "unknown")
+        # 宿主随后落盘 GENERIC 结果行（不含 tool_call_id）
+        self._append_jsonl(tp, [
+            {"step_index": 12, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n\n1 passed\n"},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop, {})
+        self.assertEqual(self.rows()["pytest -q"], "passed")
+        self.assertIs(self.state()["lastTestPassed"], True)
+
+    def test_delayed_transcript_reconcile_catches_failure_and_blocks_stop(self):
+        """延迟落盘的真实非零退出码应在 Stop 自动翻红并触发拉回修复。"""
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        tp = self.root / "real_fail.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复接口"},
+        ])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.py"}})
+        self.command("pytest -q", "PostToolUse", "c20", transcriptPath=str(tp), stepIdx=20)
+        self._append_jsonl(tp, [
+            {"step_index": 20, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 1.\n\nAssertionError\n"},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows()["pytest -q"], "failed")
+        self.assertIs(self.state()["lastTestPassed"], False)
+
+    def test_delayed_reconcile_respects_revision_and_masked_commands(self):
+        """旧版本延迟结果不得认证新版本，掩盖退出码的命令绝不得因回填翻绿。"""
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        tp = self.root / "rev_guard.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "迭代"},
+        ])
+        self.event("PreInvocation", lastUserInput="迭代", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.py"}})
+        self.command("pytest -q", "PostToolUse", "c30", transcriptPath=str(tp), stepIdx=30)
+        # 源码继续修改至 r2 后，r1 的测试日志才落盘
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e2", "args": {"Path": "app.py"}})
+        self._append_jsonl(tp, [
+            {"step_index": 30, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows()["pytest -q"], "stale")
+        # 掩盖退出码的命令即便落盘 exit 0 也保持 unknown
+        self.command("pytest -q || true", "PostToolUse", "c31", transcriptPath=str(tp), stepIdx=31)
+        self._append_jsonl(tp, [
+            {"step_index": 31, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+        ])
+        self.event("PreInvocation", lastUserInput="迭代", invocationNum=2, transcriptPath=str(tp))
+        self.assertEqual(self.rows()["pytest -q"], "unknown")
+
+    def test_delayed_reconcile_supports_background_task_completion(self):
+        """超时转为后台任务的测试在 SYSTEM_MESSAGE 落盘完成后应自动回填翻绿。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm test"])
+        tp = self.root / "bg_task.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "跑单测"},
+            {"step_index": 34, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+             "content": "Tool is running as a background task with task id: demo/task-34\n"},
+        ])
+        self.event("PreInvocation", lastUserInput="跑单测", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+        self.command("npm test", "PostToolUse", "c34", transcriptPath=str(tp), stepIdx=34)
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        # 后台任务完成后宿主追加 SYSTEM_MESSAGE
+        self._append_jsonl(tp, [
+            {"step_index": 35, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+             "content": 'Task id "demo/task-34" finished with result:\nDuration: 12s\nCommand exited with code 0.\n'},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop, {})
+        self.assertEqual(self.rows()["npm test"], "passed")
+
+    def test_delayed_reconcile_handles_planner_step_offset_and_missing_step_idx(self):
+        """当 stepIdx 指向 PLANNER_RESPONSE 或缺失时，应按唯一命令指纹精确对应各自结果行且不串号。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"])
+        tp = self.root / "planner_offset.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "并行检查"},
+            {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [
+                 {"name": "run_command", "args": {"CommandLine": '"npm run lint"'}},
+                 {"name": "run_command", "args": {"CommandLine": '"npm test"'}},
+             ]},
+        ])
+        self.event("PreInvocation", lastUserInput="并行检查", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+        # 一条传 PLANNER_RESPONSE 步号 40，另一条省略 stepIdx
+        self.command("npm run lint", "PostToolUse", "c41", transcriptPath=str(tp), stepIdx=40)
+        self.command("npm test", "PostToolUse", "c42", transcriptPath=str(tp))
+        self._append_jsonl(tp, [
+            {"step_index": 41, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+            {"step_index": 42, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 1.\n"},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows()["npm run lint"], "passed")
+        self.assertEqual(self.rows()["npm test"], "failed")
+
+    def test_delayed_reconcile_resolves_prior_failure_and_and_chain(self):
+        """先失败后重跑未落盘期间保留失败状态，落盘成功后再翻绿；AND 链回填后展开为各成员通过。"""
+        self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd="npm run lint && npm test")
+        tp = self.root / "chain_recover.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "复验"},
+        ])
+        self.event("PreInvocation", lastUserInput="复验", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+        # 第一次整链失败
+        self.command("npm run lint && npm test", "PostToolUse", "c50", error="exit status 1", transcriptPath=str(tp), stepIdx=50)
+        self.assertEqual(self.state()["lastTestPassed"], False)
+        # 重跑整链，PostToolUse 瞬间尚未落盘 -> 不得抹除既有失败
+        self.command("npm run lint && npm test", "PostToolUse", "c51", transcriptPath=str(tp), stepIdx=51)
+        self.assertEqual(self.state()["lastTestPassed"], False)
+        # 落盘退出码 0 后，Stop 回填整链为成员各自通过
+        self._append_jsonl(tp, [
+            {"step_index": 51, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop, {})
+        self.assertEqual(self.rows(), {"npm run lint": "passed", "npm test": "passed"})
+        self.assertIs(self.state()["lastTestPassed"], True)
+
+    def test_delayed_reconcile_missing_step_idx_with_faster_parallel_tool_and_retry_meta_reset(self):
+        """省略 stepIdx 且同批其他工具先落盘时仍能回填且不借用旧轮；连续重跑时旧 pendingStep 不得残留。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm test"])
+        tp = self.root / "parallel_min_step.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "并行验证"},
+            {"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"npm test"'}}]},
+            {"step_index": 11, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+        ])
+        self.event("PreInvocation", lastUserInput="并行验证", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+        # 新批次：step 40 并行调用 update_focus(step 41 已先落盘) 与 npm test(step 42 未落盘)
+        self._append_jsonl(tp, [
+            {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [
+                 {"name": "update_focus", "args": {"focus": '"检查中"'}},
+                 {"name": "run_command", "args": {"CommandLine": '"npm test"'}},
+             ]},
+            {"step_index": 41, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "OK"},
+        ])
+        # 先失败一次，再用带 stepIdx=42 的未落盘重跑附加 pendingStep，随后再发起一次省略 stepIdx 的重跑
+        self.command("npm test", "PostToolUse", "c39", error="exit status 1", transcriptPath=str(tp), stepIdx=39)
+        self.command("npm test", "PostToolUse", "c42a", transcriptPath=str(tp), stepIdx=42)
+        self.command("npm test", "PostToolUse", "c42b", transcriptPath=str(tp))
+        entry = next(iter(self.state()["checks"].values()))
+        self.assertNotIn("pendingStep", entry)
+        self.assertEqual(entry.get("pendingMinStep"), 41)
+        # 在 step 42 落盘前，绝不能借用历史 step 11 的通过结果
+        self.assertEqual(self.rows()["npm test"], "failed")
+        # step 42 落盘后，尽管 pidx=40 < min_step=41，target_step=42 > 41 仍应精准回填通过
+        self._append_jsonl(tp, [
+            {"step_index": 42, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+        ])
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop, {})
+        self.assertEqual(self.rows()["npm test"], "passed")
+
+    def test_readonly_report_reconciles_healthy_session_only(self):
+        """面板/CLI 只读视图应对健康会话按需回填日志结果，但损坏会话降级后绝不翻绿。"""
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        fake_home = self.root / "fake_home"
+        tp = fake_home / ".gemini" / "antigravity" / "brain" / self.cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "单测"},
+        ])
+        self.event("PreInvocation", lastUserInput="单测", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.py"}})
+        self.command("pytest -q", "PostToolUse", "c60", transcriptPath=str(tp), stepIdx=60)
+        self._append_jsonl(tp, [
+            {"step_index": 60, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+        ])
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            self.assertEqual(self.rows()["pytest -q"], "passed")
+            # 模拟会话文件损坏（保持 revision 一致，破坏其他标量字段）：只读降级必须清掉待回填元数据，绝不能因日志翻绿
+            sess_path = self.data / "sessions" / f"{self.cid}.json"
+            raw = json.loads(sess_path.read_text(encoding="utf-8"))
+            raw["retryCount"] = "corrupted"
+            sess_path.write_text(json.dumps(raw), encoding="utf-8")
+            report = build_verification_report(self.cid, self.data)
+            self.assertTrue(report["recovered"])
+            self.assertNotEqual(report["passed"], True)
+            self.assertEqual(self.rows()["pytest -q"], "unknown")

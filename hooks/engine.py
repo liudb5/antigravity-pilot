@@ -50,6 +50,7 @@ from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     inspect_stop_brakes,
     is_host_idle_notice,
+    latest_step_index,
     resolve_transcript_path,
 )
 
@@ -360,6 +361,8 @@ def _handle_pre_invocation(
             input_hash != session.get("lastTurnInputHash") or same_input_new_round
         )
         session_dirty = False
+        if results.reconcile_pending(session, config, transcript_path):
+            session_dirty = True
 
         if model_name and model_name != prev_model:
             session["lastModelName"] = model_name
@@ -693,14 +696,21 @@ def _handle_post_tool_use(
     if tool_name == "apply_edits" and args.get("dryRun") is True:
         return {}
     transcript_path = resolve_transcript_path(payload)
-    error, code, status = results.outcome(payload, transcript_path, tool_call_id)
+    cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
+    error, code, status = results.outcome(payload, transcript_path, tool_call_id, cmd_text)
     host_status = results.host_status(payload)
     in_progress = host_status in results.IN_PROGRESS and not error
     if in_progress and tool_name != "run_command":
         return {}
     step = payload.get("stepIdx", payload.get("step_idx"))
+    step_int = step if type(step) is int else None
+    min_step = (
+        latest_step_index(transcript_path)
+        if tool_name == "run_command" and status == "unknown" and step_int is None and transcript_path
+        else None
+    )
     event_key = fingerprint(tool_call_id) if tool_call_id else (
-        fingerprint(f"{step}:{tool_name}") if type(step) is int else ""
+        fingerprint(f"{step_int}:{tool_name}") if step_int is not None else ""
     )
 
     weakening_audit: dict[str, Any] | None = None
@@ -715,19 +725,18 @@ def _handle_post_tool_use(
     breaker_unlocked = False
     weakening_recorded = False
     threshold = int(config.get("circuitBreakerThreshold") or 3)
-    cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
     is_write_action = (tool_name in FILE_WRITE_TOOLS) or (
         tool_name == "run_command" and not is_lock_safe_command(cmd_text, config)
     )
 
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
-        changed = False
+        changed = results.reconcile_pending(session, config, transcript_path)
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
         if event_key:
             if event_key in session["recentCalls"]:
-                return False
+                return changed
             if in_progress:
                 pending = session["pendingChecks"]
                 if event_key not in pending and len(pending) >= 128:
@@ -744,8 +753,19 @@ def _handle_post_tool_use(
                 session["pendingBreakerUnlockCallIds"].remove(tool_call_id)
             return changed
         if in_progress:
-            results.finish_command(session, config, cmd_text, revision, "", None, "unknown",
-                                   is_readonly_shell_command(cmd_text))
+            results.finish_command(
+                session,
+                config,
+                cmd_text,
+                revision,
+                "",
+                None,
+                "unknown",
+                is_readonly_shell_command(cmd_text),
+                step=step_int,
+                call_id=tool_call_id,
+                min_step=min_step,
+            )
             return True
         if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
             session["pauseRetries"] = False
@@ -823,8 +843,19 @@ def _handle_post_tool_use(
                 changed = True
 
         elif tool_name == "run_command":
-            results.finish_command(session, config, cmd_text, revision, error, code, status,
-                                   is_readonly_shell_command(cmd_text))
+            results.finish_command(
+                session,
+                config,
+                cmd_text,
+                revision,
+                error,
+                code,
+                status,
+                is_readonly_shell_command(cmd_text),
+                step=step_int,
+                call_id=tool_call_id,
+                min_step=min_step,
+            )
             changed = True
 
             if (
@@ -916,14 +947,16 @@ def _handle_stop(
         nonlocal decision_payload, audit_reason
         decision_payload = {}
         audit_reason = None
+        # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
+        reconciled = results.reconcile_pending(session, config, transcript_path)
         overrides = session.get("turnOverrides") or {}
 
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。
         has_source_edits = bool(session["turnSourceEdited"] or session["editedSourceFiles"] or session["dirtySinceLastTest"])
         if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not has_source_edits:
-            return False
+            return reconciled
         if session["pauseRetries"] or overrides.get("skipTests") or overrides.get("readOnlyOnly"):
-            return False
+            return reconciled
         total_actions = int(session.get("totalActionCount") or 0)
 
         def pull_back(reason: str, *, audit: bool = True) -> bool:
@@ -938,7 +971,7 @@ def _handle_stop(
         breaker_mode = _breaker_mode(config)
         if session.get("circuitBreakerTripped") and breaker_mode != "off":
             if (breaker_mode == "force_ask" and session.get("breakerAskTriggered")) or session.get("breakerPrompted"):
-                return False
+                return reconciled
             session["breakerPrompted"] = True
             if _plan_locked(session, config):
                 return pull_back(
@@ -962,7 +995,7 @@ def _handle_stop(
         last_stop = session.get("lastStopActionCount")
         last_stop_actions = int(last_stop if last_stop is not None else -1)
         if last_stop_actions >= 0 and total_actions <= last_stop_actions:
-            return False
+            return reconciled
 
         # 2. Hunk 级反削弱断言审计：检测到未豁免的 skip 净增或断言净减 -> 拉回质询一次
         weak_events = list(session.get("testWeakeningEvents") or [])
@@ -984,12 +1017,12 @@ def _handle_stop(
 
         # 仅在当前回合确实修改了源码（或存在跨 /compact 延续的未验证源码修改）时触发测试门禁
         if not has_source_edits and not carryover_dirty:
-            return False
+            return reconciled
 
         effective_max = int(overrides["maxRetries"] if "maxRetries" in overrides else config.get("maxRetries", 3))
         current_retries = int(session.get("retryCount") or 0)
         if current_retries >= effective_max or (continuation_active and effective_max <= 0):
-            return False
+            return reconciled
 
         rows = verification.snapshot(session)
         blocking = [row["name"] for row in rows if row["blocking"]]
@@ -1033,7 +1066,7 @@ def _handle_stop(
                 "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（含跨文件引用方核查），再向用户汇报最终结果。"
             )
 
-        return False
+        return reconciled
 
     update_session(conv_id, _mutate, data_dir=data_dir)
     if audit_reason:

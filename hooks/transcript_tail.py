@@ -8,11 +8,20 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
+from core.redaction import fingerprint
+
 # 限制单次读取体积，确保毫秒级返回、绝不加载超大完整日志
 HEAD_READ_BYTES = 64 * 1024
 TAIL_READ_BYTES = 256 * 1024
 
 _CMD_EXIT_RE = re.compile(r"Command exited with code (-?\d+)")
+_BG_TASK_ID_RE = re.compile(r"background\s+task\s+with\s+task\s+id:\s*([^\s\"'<>]+)", re.IGNORECASE)
+_BG_TASK_DONE_RE = re.compile(r'Task\s+id\s+"([^"]+)"\s+finished\s+with\s+result:', re.IGNORECASE)
+_BRAIN_SUBDIRS: tuple[str, ...] = (
+    "antigravity",
+    "antigravity-cli",
+    "antigravity-ide",
+)
 _RATE_LIMIT_RE = re.compile(
     r"\bRESOURCE_EXHAUSTED\b|\(code 429\)|\bHTTP\s*429\b|No capacity available|would have ended on a model turn",
     re.IGNORECASE,
@@ -178,10 +187,126 @@ def detect_subagent_or_swarm_worker(
     return False
 
 
-def lookup_result(path: Path, step: int | None, call_id: str) -> tuple[str, int | None]:
-    """Match a call ID or an exact step. Never borrow a neighbouring tool's error."""
+def find_conversation_transcript(conv_id: str | None) -> Path | None:
+    """按 Antigravity 标准目录推导指定会话的本地只读 transcript.jsonl 路径。"""
+    raw = str(conv_id or "").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw:
+        return None
+    gemini_dir = Path.home() / ".gemini"
+    for subdir in _BRAIN_SUBDIRS:
+        candidate = gemini_dir / subdir / "brain" / raw / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def latest_step_index(path: Path | None) -> int | None:
+    """快速读取 transcript.jsonl 尾部最新一条带 step_index 记录的步号。"""
     for rec in _iter_tail_records(path):
-        if str(rec.get("type", "")).upper() in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
+        idx = rec.get("step_index")
+        if type(idx) is int:
+            return idx
+    return None
+
+
+def _decode_planner_cmd(raw_val: Any) -> str:
+    """兼容紧凑 transcript（JSON 双引号编码）与原始字符串形式的 CommandLine。"""
+    if not isinstance(raw_val, str):
+        return ""
+    text = raw_val.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            decoded = json.loads(text)
+            if isinstance(decoded, str):
+                return decoded.strip()
+        except ValueError:
+            pass
+    return text
+
+
+def _extract_result_from_record(
+    rec: dict[str, Any], bg_results: dict[str, tuple[int | None, str]]
+) -> tuple[str, int | None]:
+    """从单条工具结果记录（含已完成的异步后台任务通知）提取错误摘要与退出码。"""
+    content = str(rec.get("content") or "")
+    error = str(rec.get("error") or "")
+    status = str(rec.get("status") or "").upper()
+    if status in ("CANCELLED", "CANCELED"):
+        return "User cancelled", None
+    if status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS") and not error:
+        # 若命令因超时转为后台任务，尝试匹配后续已落盘的后台任务完成消息
+        bg_match = _BG_TASK_ID_RE.search(content)
+        if bg_match:
+            done_entry = bg_results.get(bg_match.group(1))
+            if done_entry is not None:
+                done_exit = _CMD_EXIT_RE.search(done_entry[1])
+                if done_exit:
+                    done_code = int(done_exit.group(1))
+                    done_err = f"Command exited with code {done_code}" if done_code else ""
+                    return done_err, done_code
+        return "", None
+    match = _CMD_EXIT_RE.search(content)
+    code = rec.get("exitCode", rec.get("exit_code"))
+    if type(code) is not int:
+        code = int(match[1]) if match else None
+    if status in ("ERROR", "FAILED", "FAILURE") and not error:
+        error = content[:200] or "tool execution failed"
+    if code and not error:
+        error = f"Command exited with code {code}"
+    return error, code
+
+
+def _match_planner_tool_offset(rec: dict[str, Any], cmd_hash: str) -> int | None:
+    """在 PLANNER_RESPONSE 的 tool_calls 中寻找唯一匹配命令指纹的调用偏移量。"""
+    tool_calls = rec.get("tool_calls")
+    if not isinstance(tool_calls, list) or not cmd_hash:
+        return None
+    matches: list[int] = []
+    for offset, tc in enumerate(tool_calls):
+        if not isinstance(tc, dict):
+            continue
+        tname = str(tc.get("name") or "").strip().lower()
+        if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+            continue
+        args = tc.get("args")
+        if not isinstance(args, dict):
+            continue
+        raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+        decoded = _decode_planner_cmd(raw_cmd)
+        if decoded and fingerprint(decoded) == cmd_hash:
+            matches.append(offset)
+    # 仅在唯一命中时返回偏移量，避免同批并发执行相同命令时串号
+    return matches[0] if len(matches) == 1 else None
+
+
+def lookup_result(
+    path: Path,
+    step: int | None,
+    call_id: str,
+    *,
+    cmd_hash: str = "",
+    min_step: int | None = None,
+) -> tuple[str, int | None]:
+    """按 call ID、精确步号或唯一命令指纹偏移定位结果，绝不借用相邻其他工具的结果。"""
+    bg_results: dict[str, tuple[int | None, str]] = {}
+    scanned: list[dict[str, Any]] = []
+    for rec in _iter_tail_records(path):
+        rec_type = str(rec.get("type", "")).upper()
+        if rec_type == "SYSTEM_MESSAGE":
+            sys_content = str(rec.get("content") or "")
+            done_m = _BG_TASK_DONE_RE.search(sys_content)
+            if done_m and done_m.group(1) not in bg_results:
+                rec_idx = rec.get("step_index")
+                bg_results[done_m.group(1)] = (
+                    rec_idx if type(rec_idx) is int else None,
+                    sys_content,
+                )
+        if cmd_hash:
+            scanned.append(rec)
+        if rec_type in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
             continue
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
         if actual_id and call_id:
@@ -189,22 +314,52 @@ def lookup_result(path: Path, step: int | None, call_id: str) -> tuple[str, int 
                 continue
         elif step is None or rec.get("step_index") != step:
             continue
-        content = str(rec.get("content") or "")
-        error = str(rec.get("error") or "")
-        status = str(rec.get("status") or "").upper()
-        match = _CMD_EXIT_RE.search(content)
-        code = rec.get("exitCode", rec.get("exit_code"))
-        if type(code) is not int:
-            code = int(match[1]) if match else None
-        if status in ("ERROR", "FAILED", "FAILURE") and not error:
-            error = content[:200] or "tool execution failed"
-        if status in ("CANCELLED", "CANCELED"):
-            return "User cancelled", None
-        if status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS") and not error:
-            return "", None
-        if code and not error:
-            error = f"Command exited with code {code}"
-        return error, code
+        return _extract_result_from_record(rec, bg_results)
+
+    if not cmd_hash or not scanned:
+        return "", None
+
+    # 回退：当 step 指向 PLANNER_RESPONSE 或宿主省略 stepIdx 时，按唯一命令指纹定位对应 GENERIC 行
+    by_step: dict[int, dict[str, Any]] = {}
+    for rec in scanned:
+        idx = rec.get("step_index")
+        if type(idx) is int and idx not in by_step:
+            by_step[idx] = rec
+    for rec in scanned:
+        if str(rec.get("type", "")).upper() != "PLANNER_RESPONSE":
+            continue
+        pidx = rec.get("step_index")
+        if type(pidx) is not int:
+            continue
+        if step is not None and pidx != step:
+            continue
+        offset = _match_planner_tool_offset(rec, cmd_hash)
+        if offset is None:
+            continue
+        target_step = pidx + 1 + offset
+        target = by_step.get(target_step)
+        if not target:
+            continue
+        if str(target.get("type", "")).upper() in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
+            continue
+        if step is None:
+            if min_step is None:
+                continue
+            if target_step <= min_step:
+                # 仅放行在快照之后收到后台完成通知的 RUNNING 行，避免借用历史已完成步骤
+                t_status = str(target.get("status") or "").upper()
+                bg_m = (
+                    _BG_TASK_ID_RE.search(str(target.get("content") or ""))
+                    if t_status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS")
+                    else None
+                )
+                done_entry = bg_results.get(bg_m.group(1)) if bg_m else None
+                if not (done_entry and type(done_entry[0]) is int and done_entry[0] > min_step):
+                    continue
+        actual_id = target.get("tool_call_id") or target.get("toolCallId")
+        if actual_id and call_id and actual_id != call_id:
+            continue
+        return _extract_result_from_record(target, bg_results)
     return "", None
 
 
