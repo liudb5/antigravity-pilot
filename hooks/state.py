@@ -46,6 +46,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "checksOverflow": False,
     "requiredChecks": {},
     "pendingChecks": {},
+    # 进行中调用的身份表（fingerprint(callId) -> {"rev": int, "seq": int}），确保同一次调用共享版本与序号
+    "calls": {},
     "recentCalls": [],
     "lastFailureKey": "",
     "failureKind": "",
@@ -207,6 +209,19 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     session["requiredChecks"] = {k: command_label(v) for k, v in session["requiredChecks"].items()
                                  if isinstance(v, str)}
     session["pendingChecks"] = {k: v for k, v in session["pendingChecks"].items() if type(v) is int}
+    raw_calls = session.get("calls")
+    if isinstance(raw_calls, dict):
+        clean_calls: dict[str, dict[str, int]] = {}
+        for k, v in list(raw_calls.items())[-128:]:
+            if (isinstance(k, str) and k and isinstance(v, dict)
+                    and type(v.get("rev")) is int and type(v.get("seq")) is int):
+                clean_calls[k] = {"rev": v["rev"], "seq": v["seq"]}
+            else:
+                session["stateRecovered"] = True
+        session["calls"] = clean_calls
+    else:
+        session["calls"] = {}
+        session["stateRecovered"] = True
     for key in ("testWeakeningEvents", "assertionFindings"):
         sanitized = []
         for item in session[key][-10:]:
@@ -377,7 +392,7 @@ def cleanup_old_sessions(
 
 
 _QUEUE_INT_FIELDS = ("step", "minStep", "launchFloor")
-_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64}
+_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64}
 
 
 def _clean_members(raw: Any) -> list[list[str]] | None:

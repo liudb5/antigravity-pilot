@@ -1346,3 +1346,73 @@ class RequiredCheckNormalizationTests(ReconcileCase):
         self.command("npm test", "PostToolUse", "c1", exitCode=0)
         self.assertEqual(self.rows(), {"npm test": "passed"})
         self.assertIs(self.state()["lastTestPassed"], True)
+
+
+class CallLifecycleTests(QueueCase):
+    """调用身份唯一与只结算一次：同一次调用共享首次序号，日志回填与最终回调互斥去重。"""
+
+    def _final(self, call_id, step, code, cmd="npm test"):
+        return self.event(
+            "PostToolUse",
+            transcriptPath=str(self.tp),
+            toolCall={"name": "run_command", "id": call_id, "args": {"CommandLine": cmd}},
+            stepIdx=step,
+            status="DONE",
+            exitCode=code,
+        )
+
+    def test_earlier_running_final_callback_cannot_override_newer_failure(self):
+        """体检 E：c1 先报 RUNNING，c2 后执行明确失败，c1 的最终成功回调不得覆盖 c2 失败。"""
+        for explicit_final in (False, True):
+            with self.subTest(explicit_final=explicit_final):
+                self.cid = f"late-final-{explicit_final}"
+                self.tp = self.root / f"late_final_{explicit_final}.jsonl"
+                self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+                self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+                self._edit("e1")
+                tc1 = {"name": "run_command", "id": "c1", "args": {"CommandLine": "npm test"}}
+                tc2 = {"name": "run_command", "id": "c2", "args": {"CommandLine": "npm test"}}
+                self.event("PreToolUse", toolCall=tc1, transcriptPath=str(self.tp))
+                self.event("PostToolUse", toolCall=tc1, transcriptPath=str(self.tp), stepIdx=1, status="RUNNING")
+                self.event("PreToolUse", toolCall=tc2, transcriptPath=str(self.tp))
+                self.event("PostToolUse", toolCall=tc2, transcriptPath=str(self.tp), stepIdx=2, exitCode=1)
+                if explicit_final:
+                    self._final("c1", 1, 0)
+                self._row(1, 0, "c1")
+                self._row(2, 1, "c2")
+                stop = self._stop()
+                self.assertEqual(stop.get("decision"), "continue")
+                self.assertEqual(self.rows()["npm test"], "failed")
+                self.assertIs(self.state()["lastTestPassed"], False)
+                self.assertEqual(self.state()["consecutiveCmdFailures"], 1)
+
+    def test_transcript_settlement_prevents_duplicate_failure_count(self):
+        """体检 C：RUNNING 之后失败日志先于最终回调落盘时，同一失败只能计一次，不得提前触发熔断。"""
+        for transcript_first in (False, True):
+            with self.subTest(transcript_first=transcript_first):
+                self.cid = f"dup-cb-{transcript_first}"
+                self.tp = self.root / f"dup_cb_{transcript_first}.jsonl"
+                self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+                self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+                self._edit("e1")
+                self._run("c1", stepIdx=1, exitCode=1)
+                tc2 = {"name": "run_command", "id": "c2", "args": {"CommandLine": "npm test"}}
+                self.event("PreToolUse", toolCall=tc2, transcriptPath=str(self.tp))
+                self.event("PostToolUse", toolCall=tc2, transcriptPath=str(self.tp), stepIdx=2, status="RUNNING")
+                if transcript_first:
+                    self._row(2, 1, "c2")
+                self._final("c2", 2, 1)
+                if not transcript_first:
+                    self._row(2, 1, "c2")
+                self._stop()
+                st = self.state()
+                self.assertEqual(st["consecutiveCmdFailures"], 2)
+                self.assertFalse(st["circuitBreakerTripped"])
+                self.assertEqual(self._edit("e2", "PreToolUse")["decision"], "allow")
+
+    def test_non_test_command_failure_counts_after_test_pass(self):
+        """测试通过后紧跟普通非测试命令失败，仍应递增序号并计入连续失败。"""
+        self._run("c1", stepIdx=1, exitCode=0)
+        self.assertIs(self.state()["lastTestPassed"], True)
+        self._run("c2", cmd="python3 scripts/missing.py", stepIdx=2, exitCode=1)
+        self.assertEqual(self.state()["consecutiveCmdFailures"], 1)

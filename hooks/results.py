@@ -69,6 +69,13 @@ def outcome(
     return "", code, "passed"
 
 
+def _calls(session: dict) -> dict[str, dict[str, int]]:
+    calls = session.get("calls")
+    if not isinstance(calls, dict):
+        calls = session["calls"] = {}
+    return calls
+
+
 def begin(session: dict, call_id: str) -> bool:
     key = fingerprint(call_id)
     pending = session["pendingChecks"]
@@ -76,14 +83,71 @@ def begin(session: dict, call_id: str) -> bool:
         return False
     if len(pending) >= 128:
         pending.pop(next(iter(pending)))
-    pending[key] = session["revision"]
+    rev = session["revision"]
+    pending[key] = rev
+    calls = _calls(session)
+    if key not in calls:
+        if len(calls) >= 128:
+            calls.pop(next(iter(calls)))
+        calls[key] = {"rev": rev, "seq": verification.next_seq(session)}
     return True
+
+
+def call_identity(session: dict, key: str) -> tuple[int, int]:
+    """查询或首次分配进行中调用的 (源码版本, 执行序号)，同一次调用的所有回调共享同一身份。"""
+    if not key:
+        return session["revision"], verification.next_seq(session)
+    calls = _calls(session)
+    info = calls.get(key)
+    if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
+        return info["rev"], info["seq"]
+    pending = session["pendingChecks"]
+    if key not in pending and len(pending) >= 128:
+        pending.pop(next(iter(pending)))
+    rev = pending.setdefault(key, session["revision"])
+    seq = verification.next_seq(session)
+    if len(calls) >= 128:
+        calls.pop(next(iter(calls)))
+    calls[key] = {"rev": rev, "seq": seq}
+    return rev, seq
 
 
 def close_call(session: dict, key: str) -> int:
     """Finish or deny a call once. Delayed duplicate completions cannot certify an edit."""
-    session["recentCalls"] = (session["recentCalls"] + [key])[-128:]
-    return session["pendingChecks"].pop(key, session["revision"])
+    if key and key not in session["recentCalls"]:
+        session["recentCalls"] = (session["recentCalls"] + [key])[-128:]
+    info = _calls(session).pop(key, None) if key else None
+    rev = session["pendingChecks"].pop(key, None) if key else None
+    if isinstance(info, dict) and type(info.get("rev")) is int:
+        return info["rev"]
+    return rev if type(rev) is int else session["revision"]
+
+
+def close_call_identity(session: dict, key: str) -> tuple[int, int]:
+    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；若未登记过则即时分配。"""
+    if not key:
+        return session["revision"], verification.next_seq(session)
+    if key not in session["recentCalls"]:
+        session["recentCalls"] = (session["recentCalls"] + [key])[-128:]
+    info = _calls(session).pop(key, None)
+    rev = session["pendingChecks"].pop(key, None)
+    if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
+        return info["rev"], info["seq"]
+    return (rev if type(rev) is int else session["revision"]), verification.next_seq(session)
+
+
+def _item_event_key(item: dict[str, Any]) -> str:
+    """从待对账记录还原其去重事件键（与 PostToolUse 的 event_key 一致）。"""
+    ev = str(item.get("eventKey") or "")
+    if ev:
+        return ev
+    cid = str(item.get("callId") or "")
+    if cid:
+        return fingerprint(cid)
+    step = item.get("step")
+    if type(step) is int:
+        return fingerprint(f"{step}:run_command")
+    return ""
 
 
 def finish_command(
@@ -99,9 +163,13 @@ def finish_command(
     step: int | None = None,
     call_id: str = "",
     min_step: int | None = None,
+    seq: int | None = None,
+    event_key: str = "",
 ) -> None:
     parts, reliable = check_parts(cmd, config)
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
+    if type(seq) is not int or seq <= 0:
+        seq = verification.next_seq(session)
     if parts:
         verification.record(
             session,
@@ -116,15 +184,19 @@ def finish_command(
             cmd_hash=cmd_hash,
             min_step=min_step,
             reliable=reliable,
+            seq=seq,
+            event_key=event_key,
         )
     if error and not readonly:
-        failure_tracker.failed(session, cmd, error, bool(parts))
-        session["lastFailSeq"] = int(session.get("checkSeq") or 0)
+        if seq > int(session.get("lastPassSeq") or 0):
+            failure_tracker.failed(session, cmd, error, bool(parts))
+            session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
     elif not error and reliable and status == "passed" and not readonly:
-        session["consecutiveCmdFailures"] = 0
-        session["lastPassSeq"] = int(session.get("checkSeq") or 0)
-        if parts and session["lastTestPassed"] is True:
-            failure_tracker.reset(session)
+        if seq > int(session.get("lastFailSeq") or 0):
+            session["consecutiveCmdFailures"] = 0
+            session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
+            if parts and session["lastTestPassed"] is True:
+                failure_tracker.reset(session)
 
 
 def breaker_mode(config: dict[str, Any] | None) -> str:
@@ -191,6 +263,7 @@ def reconcile_pending(
         if failure_tracker.cancelled(err):
             queue.remove(item)
             verification.remember_claim(session, item.get("step"))
+            close_call(session, _item_event_key(item))
             if update_failures:
                 session["pauseRetries"] = True
             changed = True
@@ -203,6 +276,8 @@ def reconcile_pending(
             continue
         queue.remove(item)
         verification.remember_claim(session, item.get("step"))
+        # 日志回填结算后立即关闭该调用身份，防止随后到达的最终回调重复计数
+        close_call(session, _item_event_key(item))
         verification.settle(session, item, status, code, config)
         changed = True
         if not update_failures:

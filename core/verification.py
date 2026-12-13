@@ -142,12 +142,23 @@ def _queue(session: dict[str, Any]) -> list[dict[str, Any]]:
     return queue
 
 
-def drop_pending_call(session: dict[str, Any], call_id: str) -> None:
-    """同一调用后续收到即时最终结果时，移除其待对账记录，避免重复计次。"""
-    if not call_id:
+def next_seq(session: dict[str, Any]) -> int:
+    """分配会话内单调递增的调用执行序号。"""
+    seq = int(session.get("checkSeq") or 0) + 1
+    session["checkSeq"] = seq
+    return seq
+
+
+def drop_pending_call(session: dict[str, Any], call_id: str, event_key: str = "") -> None:
+    """同一调用后续收到即时最终结果或被取消时，移除其待对账记录，避免重复计次。"""
+    if not call_id and not event_key:
         return
     queue = _queue(session)
-    queue[:] = [item for item in queue if item.get("callId") != call_id]
+    queue[:] = [
+        item for item in queue
+        if not ((call_id and item.get("callId") == call_id)
+                or (event_key and item.get("eventKey") == event_key))
+    ]
 
 
 def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
@@ -233,14 +244,19 @@ def record(
     cmd_hash: str = "",
     min_step: int | None = None,
     reliable: bool = True,
+    seq: int | None = None,
+    event_key: str = "",
 ) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
     # 同一调用的最终结果到达时，移除其此前的待对账记录（结果以本次为准，避免重复计次）
-    drop_pending_call(session, str(call_id or ""))
-    # 同一会话内按执行先后分配序号，延迟回填时据此拒绝旧结果覆盖新证据
-    seq = int(session.get("checkSeq") or 0) + 1
-    session["checkSeq"] = seq
+    drop_pending_call(session, str(call_id or ""), str(event_key or ""))
+    # 沿用该调用首次分配的序号；若调用方未预分配（如直接调用单测）则即时分配新序号
+    if type(seq) is int and seq > 0:
+        if seq > int(session.get("checkSeq") or 0):
+            session["checkSeq"] = seq
+    else:
+        seq = next_seq(session)
     if not commands:
         commands = [command]
     original_commands = list(commands)
@@ -260,6 +276,8 @@ def record(
             item["step"] = step
         if call_id:
             item["callId"] = str(call_id)[:128]
+        if event_key:
+            item["eventKey"] = str(event_key)[:64]
         if cmd_hash:
             item["cmdHash"] = str(cmd_hash)[:64]
         if type(min_step) is int:
@@ -277,13 +295,18 @@ def record(
             enqueue_pending(session, item)
         return
     if group:
+        group_id = identity(open_command)
         if status == "passed":
-            checks.pop(identity(open_command), None)
+            if not _superseded(session, group_id, revision, seq):
+                checks.pop(group_id, None)
         else:
             commands = [open_command]
 
     for part in commands:
         key = identity(part)
+        # 较早调用的最终回调晚于更新的调用到达时，绝不覆盖更新证据
+        if _superseded(session, key, revision, seq):
+            continue
         old = checks.get(key, {})
         if status == "unknown" and old.get("status") == "failed":
             # 保留既有失败状态不被 unknown 覆盖；新一次重跑由队列记录在落盘后结算

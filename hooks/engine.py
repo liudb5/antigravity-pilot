@@ -756,10 +756,16 @@ def _handle_post_tool_use(
         changed, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
+        call_seq: int | None = None
         if event_key:
             if event_key in session["recentCalls"]:
                 return changed
-            if in_progress:
+            if tool_name == "run_command":
+                if in_progress:
+                    revision, call_seq = results.call_identity(session, event_key)
+                else:
+                    revision, call_seq = results.close_call_identity(session, event_key)
+            elif in_progress:
                 pending = session["pendingChecks"]
                 if event_key not in pending and len(pending) >= 128:
                     pending.pop(next(iter(pending)))
@@ -769,6 +775,7 @@ def _handle_post_tool_use(
             changed = True
         if (failure_tracker.cancelled(error) or failure_tracker.limited(error)
                 or host_status in results.NOT_EXECUTED):
+            verification.drop_pending_call(session, tool_call_id, event_key)
             session["pauseRetries"] = True
             changed = True
             if tool_call_id in session["pendingBreakerUnlockCallIds"]:
@@ -787,6 +794,8 @@ def _handle_post_tool_use(
                 step=step_int,
                 call_id=tool_call_id,
                 min_step=min_step,
+                seq=call_seq,
+                event_key=event_key,
             )
             return True
         if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
@@ -889,6 +898,8 @@ def _handle_post_tool_use(
                 step=step_int,
                 call_id=tool_call_id,
                 min_step=min_step,
+                seq=call_seq,
+                event_key=event_key,
             )
             changed = True
 
