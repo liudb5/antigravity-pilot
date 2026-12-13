@@ -587,6 +587,55 @@ def _resolve_settled_target(
     return open_key, [m[0] for m in member_pairs], open_label
 
 
+def _cascade_settled_priors(
+    session: dict,
+    *,
+    seq: int,
+    check_key: str,
+    label: str,
+    prior: dict[str, dict[str, Any]] | None,
+    prior_chain_pass: dict[str, int] | None,
+    is_cancel: bool,
+    failed_code: int | None = None,
+) -> None:
+    """撤销或改判某次已结算调用后，级联更新其他 settledCalls 指向该 seq 的 prior 快照与 priorChainPass，
+    保证连续多次撤销按任意顺序执行均等价且绝不复活已失效的通过记录。"""
+    settled_map = _settled_calls(session)
+    for entry in settled_map.values():
+        if not isinstance(entry, dict) or entry.get("seq") == seq:
+            continue
+        other_prior = entry.get("prior")
+        if isinstance(other_prior, dict):
+            for k, snap in list(other_prior.items()):
+                if not (isinstance(snap, dict) and snap.get("seq") == seq):
+                    continue
+                if is_cancel:
+                    if isinstance(prior, dict) and k in prior:
+                        other_prior[k] = prior[k]
+                    else:
+                        other_prior.pop(k, None)
+                elif k == check_key:
+                    other_prior[k] = {
+                        "rev": snap["rev"],
+                        "seq": seq,
+                        "status": "failed",
+                        "exitCode": failed_code if failed_code is not None else 1,
+                        "name": command_label(label or str(snap.get("name") or ""))[:120],
+                    }
+                elif isinstance(prior, dict) and k in prior:
+                    other_prior[k] = prior[k]
+                else:
+                    other_prior.pop(k, None)
+            if not other_prior:
+                entry.pop("prior", None)
+        other_cp = entry.get("priorChainPass")
+        if isinstance(other_cp, dict) and other_cp.get("seq") == seq:
+            if isinstance(prior_chain_pass, dict):
+                entry["priorChainPass"] = prior_chain_pass
+            else:
+                entry.pop("priorChainPass", None)
+
+
 def revoke_passed_call(
     session: dict,
     config: dict | None,
@@ -598,7 +647,7 @@ def revoke_passed_call(
     exec_dir: str = "",
     anchor_fp: str = "",
 ) -> tuple[str, list[str], str]:
-    """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销通过并恢复同版本仍有效的先前结果。"""
+    """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销通过并恢复仍有效的先前结果。"""
     revision, seq = settled["rev"], settled["seq"]
     check_key, member_keys, label = _resolve_settled_target(
         settled, cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
@@ -612,13 +661,13 @@ def revoke_passed_call(
     restore_failure: dict[str, Any] | None = None
     if check_key and isinstance(log, list):
         for rec in reversed(log):
-            if rec.get("seq") == seq or rec.get("ckey") != check_key or rec.get("rev") != revision:
+            if rec.get("seq") == seq or rec.get("ckey") != check_key or rec.get("rev", -1) > revision:
                 continue
             if rec.get("ok") is True:
                 if fallback_chain_pass is None and member_keys and bool(rec.get("mkeys")):
                     fallback_chain_pass = {"rev": rec["rev"], "seq": rec["seq"]}
             elif remove_outcome:
-                # 取消撤销后，若该检查在同版本中先前仍有未消除的失败，恢复原失败记录
+                # 取消撤销后，若该检查在同版本或更早版本仍有未消除的失败，恢复原失败记录
                 restore_failure = {"rev": rec["rev"], "seq": rec["seq"], "label": label}
             break
     prior_snapshot = settled.get("prior") if isinstance(settled.get("prior"), dict) else None
@@ -634,6 +683,15 @@ def revoke_passed_call(
         prior_snapshot=prior_snapshot,
     )
     if remove_outcome:
+        _cascade_settled_priors(
+            session,
+            seq=seq,
+            check_key=check_key,
+            label=label,
+            prior=prior_snapshot,
+            prior_chain_pass=fallback_chain_pass,
+            is_cancel=True,
+        )
         _settled_calls(session).pop(event_key, None)
         if isinstance(log, list):
             _replay_outcomes(session, config, log, allow_untrip=False)
@@ -656,6 +714,8 @@ def override_settled_failure(
 ) -> None:
     """已认证通过的调用收到冲突明确失败回调时，撤销原通过并以原 (rev, seq) 改写失败（不依赖 args）。"""
     revision, seq = settled["rev"], settled["seq"]
+    prior_snapshot = settled.get("prior") if isinstance(settled.get("prior"), dict) else None
+    prior_cp = settled.get("priorChainPass") if isinstance(settled.get("priorChainPass"), dict) else None
     check_key, member_keys, label = revoke_passed_call(
         session,
         config,
@@ -677,6 +737,16 @@ def override_settled_failure(
         check_key=check_key,
         member_keys=member_keys,
         label=label,
+    )
+    _cascade_settled_priors(
+        session,
+        seq=seq,
+        check_key=check_key,
+        label=label,
+        prior=prior_snapshot,
+        prior_chain_pass=prior_cp,
+        is_cancel=False,
+        failed_code=code,
     )
     if check_key:
         verification.apply_settled_failure(
@@ -798,7 +868,7 @@ def finish_command(
         prior_cp: dict[str, int] | None = None
         if parts and effective_status == "passed" and event_key:
             prior_snap, prior_cp = verification.capture_prior_evidence(
-                session, key=open_key, revision=revision, member_keys=open_members
+                session, key=open_key, revision=revision, seq=seq, member_keys=open_members
             )
         if effective_status in ("passed", "failed") and event_key:
             remember_settled(
@@ -1103,6 +1173,7 @@ def reconcile_pending(
                 session,
                 key=str(item.get("key") or ""),
                 revision=item["revision"],
+                seq=item["seq"],
                 member_keys=mkeys,
             )
         remember_settled(

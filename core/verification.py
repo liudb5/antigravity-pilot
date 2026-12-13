@@ -637,9 +637,10 @@ def capture_prior_evidence(
     *,
     key: str,
     revision: int,
+    seq: int | None = None,
     member_keys: list[str] | tuple[str, ...] = (),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, int] | None]:
-    """在写入通过认证前，抓拍将被本次通过替换的同版本脱敏证据快照与先前组合通过记录，供跨回合撤销恢复。"""
+    """在写入通过认证前，抓拍将被本次通过替换的既有脱敏证据快照（含跨版本旧失败）与先前通过水位，供撤销恢复。"""
     checks = session.get("checks") or {}
     candidates = [key, *[mk for mk in member_keys if mk != key]] if member_keys else [key]
     prior: dict[str, dict[str, Any]] = {}
@@ -652,8 +653,9 @@ def capture_prior_evidence(
         if len(prior) >= 8:
             break
         entry = checks.get(k)
-        if (isinstance(entry, dict) and entry.get("revision") == revision
-                and type(entry.get("seq")) is int
+        if (isinstance(entry, dict) and type(entry.get("revision")) is int
+                and 0 <= entry["revision"] <= revision
+                and type(entry.get("seq")) is int and entry["seq"] != seq
                 and entry.get("status") in ("passed", "failed", "unknown")):
             prior[k[:64]] = {
                 "rev": entry["revision"],
@@ -663,11 +665,23 @@ def capture_prior_evidence(
                 "name": command_label(entry.get("name") or "")[:120],
             }
     prior_cp: dict[str, int] | None = None
-    if member_keys and key:
+    if key:
         cp = (session.get("chainPasses") or {}).get(key)
-        if isinstance(cp, dict) and type(cp.get("rev")) is int and type(cp.get("seq")) is int:
+        if (isinstance(cp, dict) and type(cp.get("rev")) is int and type(cp.get("seq")) is int
+                and 0 <= cp["rev"] <= revision and cp["seq"] != seq):
             prior_cp = {"rev": cp["rev"], "seq": cp["seq"]}
     return prior, prior_cp
+
+
+def _is_pass_invalidated(session: dict[str, Any], r_rev: int, r_seq: int) -> bool:
+    """核验待恢复的 passed 快照对应调用是否已被改判为失败（第二道防御，避免复活失效绿色）。"""
+    settled = session.get("settledCalls")
+    if not isinstance(settled, dict):
+        return False
+    for entry in settled.values():
+        if isinstance(entry, dict) and entry.get("rev") == r_rev and entry.get("seq") == r_seq:
+            return entry.get("ok") is not True
+    return False
 
 
 def revoke_pass(
@@ -682,24 +696,21 @@ def revoke_pass(
     restore_failure: dict[str, Any] | None = None,
     prior_snapshot: dict[str, dict[str, Any]] | None = None,
 ) -> None:
-    """撤销指定 (revision, seq) 曾认证的通过结果，并在排除刚撤销记录后恢复同版本仍有效的先前证据。"""
+    """撤销指定 (revision, seq) 曾认证的通过结果，并在排除刚撤销记录后恢复仍有效的同版本或跨版本先前证据。"""
     if config is not None:
         sync_requirements(session, config)
     if not check_key:
         return
     checks = session["checks"]
-    if member_keys:
-        passes = session.get("chainPasses")
-        if isinstance(passes, dict):
-            prev = passes.get(check_key)
-            if isinstance(prev, dict) and prev.get("rev") == revision and prev.get("seq") == seq:
-                if fallback_chain_pass is not None:
-                    passes[check_key] = fallback_chain_pass
-                else:
-                    passes.pop(check_key, None)
-        target_keys = list(member_keys)
-    else:
-        target_keys = [check_key]
+    passes = session.get("chainPasses")
+    if isinstance(passes, dict):
+        prev = passes.get(check_key)
+        if isinstance(prev, dict) and prev.get("rev") == revision and prev.get("seq") == seq:
+            if fallback_chain_pass is not None:
+                passes[check_key] = fallback_chain_pass
+            else:
+                passes.pop(check_key, None)
+    target_keys = list(member_keys) if member_keys else [check_key]
     for key in target_keys:
         entry = checks.get(key)
         if (isinstance(entry, dict) and entry.get("revision") == revision
@@ -707,6 +718,7 @@ def revoke_pass(
             entry.update(exitCode=None, status="unknown")
 
     restored_keys: set[str] = set()
+    cur_rev = session["revision"]
     if isinstance(prior_snapshot, dict):
         for p_key, snap in prior_snapshot.items():
             if not (isinstance(p_key, str) and p_key and isinstance(snap, dict)):
@@ -717,9 +729,11 @@ def revoke_pass(
             r_code = snap.get("exitCode")
             r_name = str(snap.get("name") or "")
             if not (type(r_rev) is int and type(r_seq) is int
-                    and r_rev == session["revision"]
+                    and 0 <= r_rev <= cur_rev
                     and r_status in ("passed", "failed", "unknown")
                     and (r_code is None or type(r_code) is int)):
+                continue
+            if r_status == "passed" and _is_pass_invalidated(session, r_rev, r_seq):
                 continue
             if _superseded(session, p_key, r_rev, r_seq, ignore_seq=seq):
                 continue
@@ -742,7 +756,7 @@ def revoke_pass(
         r_seq = restore_failure.get("seq")
         r_label = str(restore_failure.get("label") or "")
         if (type(r_rev) is int and type(r_seq) is int
-                and r_rev == session["revision"]
+                and 0 <= r_rev <= cur_rev
                 and not _superseded(session, check_key, r_rev, r_seq, ignore_seq=seq)):
             cur = checks.get(check_key)
             can_replace = cur is None or (
