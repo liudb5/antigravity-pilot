@@ -50,7 +50,7 @@ from hooks.state import (  # noqa: E402
 from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     inspect_stop_brakes,
-    inspect_wakeup_context,
+    inspect_wakeup_steps,
     is_host_idle_notice,
     latest_step_index,
     resolve_transcript_path,
@@ -359,7 +359,7 @@ def _handle_pre_invocation(
     invocation_num = payload.get("invocationNum")
     model_name = str(payload.get("modelName") or "").strip()
     transcript_path = resolve_transcript_path(payload)
-    latest_user_step, has_system_notice_in_tail = inspect_wakeup_context(transcript_path)
+    latest_user_step, has_system_notice_in_tail, latest_sys_step = inspect_wakeup_steps(transcript_path)
     input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
     breaker_triggered = False
@@ -385,11 +385,26 @@ def _handle_pre_invocation(
             )
         )
         input_changed = bool(user_input) and input_hash != session.get("lastTurnInputHash")
+        # 仅将晚于上次 PreInvocation 步号（或无步号）的系统通知视为本次唤醒信号，避免旧回合残留通知干扰
+        is_system_wakeup_now = has_system_notice_in_tail and (
+            latest_sys_step is None
+            or not isinstance(last_initial_steps, int)
+            or latest_sys_step > last_initial_steps
+        )
+        invocation_restarted = (
+            isinstance(invocation_num, int)
+            and isinstance(last_invocation, int)
+            and invocation_num <= last_invocation
+            and (
+                invocation_num < last_invocation
+                or (isinstance(initial_steps, int) and initial_steps != last_initial_steps)
+            )
+        )
         continuing_same_turn = (
             (isinstance(invocation_num, int) and isinstance(last_invocation, int) and invocation_num > last_invocation)
-            or has_system_notice_in_tail
+            or is_system_wakeup_now
         )
-        # 因新输入文本已启动新回合、但对应显式 USER_INPUT 日志行晚落盘时，后续同回合调用只补齐步号，不二次重置
+        # 因新回合已启动（含新文案或同文案重启）、但对应显式 USER_INPUT 日志行晚落盘时，后续同回合调用只补齐步号，不二次重置
         delayed_user_row_catchup = (
             bool(user_input)
             and not input_changed
@@ -397,22 +412,13 @@ def _handle_pre_invocation(
             and has_new_explicit_user
             and continuing_same_turn
         )
-        # 优先按显式 USER_INPUT 步号是否推进区分“同文案新回合”与“系统唤醒”，不受倒序落盘或后续通知干扰；
-        # 窗口内无用户输入行（如超大截断或无日志）时才退回 invocationNum 重启规则。
+        # 显式 USER_INPUT 步号推进必定是新回合（不受后续系统通知干扰）；
+        # 若步号尚未推进但调用序号已重启且无对应当前步号的系统唤醒通知，说明同文案新回合的用户行晚落盘，同样启动新回合并标待补齐。
         if delayed_user_row_catchup:
             same_input_new_round = False
-        elif latest_user_step is not None and type(last_user_step) is int:
-            same_input_new_round = has_new_explicit_user
         else:
             same_input_new_round = has_new_explicit_user or (
-                isinstance(invocation_num, int)
-                and isinstance(last_invocation, int)
-                and invocation_num <= last_invocation
-                and (
-                    invocation_num < last_invocation
-                    or (isinstance(initial_steps, int) and initial_steps != last_initial_steps)
-                )
-                and not has_system_notice_in_tail
+                invocation_restarted and not is_system_wakeup_now
             )
         is_new_turn = bool(user_input) and (input_changed or same_input_new_round)
         session_dirty, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
@@ -432,7 +438,7 @@ def _handle_pre_invocation(
                 directives["isApproval"] = False
             had_prev_turn = bool(session.get("lastTurnInputHash"))
             user_row_seen = has_new_explicit_user if had_prev_turn else (latest_user_step is not None)
-            session["userRowPending"] = bool(input_changed and not user_row_seen)
+            session["userRowPending"] = bool(not user_row_seen)
             session["lastTurnInputHash"] = input_hash
             if isinstance(initial_steps, int):
                 session["lastTurnInitialSteps"] = initial_steps
@@ -922,6 +928,7 @@ def _handle_post_tool_use(
                             event_key,
                             step=inferred_step,
                             call_id=tool_call_id,
+                            verify_step=step_int,
                             check_key=t_key if t_parts else "",
                             member_keys=[m[0] for m in t_mpairs] if t_parts else (),
                             label=t_label if t_parts else "",
@@ -931,7 +938,7 @@ def _handle_post_tool_use(
                         revision, call_seq = session["revision"], verification.next_seq(session)
                 else:
                     revision, call_seq = results.close_call_identity(
-                        session, event_key, step=inferred_step, call_id=tool_call_id
+                        session, event_key, step=inferred_step, call_id=tool_call_id, verify_step=step_int
                     )
             elif in_progress:
                 pending = session["pendingChecks"]

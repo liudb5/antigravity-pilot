@@ -493,12 +493,39 @@ def begin(session: dict, call_id: str) -> bool:
     return begin_key(session, fingerprint(call_id)) if call_id else False
 
 
+def _resolve_missing_call_revision(
+    session: dict[str, Any], step: int | None, verify_step: int | None
+) -> int:
+    """当调用不在 calls/pendingChecks/pendingReconciles 中时推断版本；发生过调用表淘汰溢出时按步号保守核验。"""
+    if int(session.get("callsOverflows") or 0) <= 0:
+        return verification.revision_for_step(session, step)
+    check_step = step if type(step) is int else verify_step
+    if type(check_step) is not int:
+        # 发生过调用表淘汰且缺少步号，无法证明归属当前源码版本，保守返回 -1
+        return -1
+    cur_rev = int(session.get("revision") or 0)
+    inferred = verification.revision_for_step(session, check_step)
+    if inferred < cur_rev:
+        return inferred
+    if cur_rev > 0:
+        edit_steps = session.get("revisionEditSteps") or {}
+        edit_s = edit_steps.get(str(cur_rev)) if isinstance(edit_steps, dict) else None
+        floor = verification.launch_floor(session, cur_rev)
+        if type(edit_s) is int:
+            return cur_rev if check_step > edit_s else -1
+        if type(floor) is int:
+            return cur_rev if check_step >= floor else -1
+        return -1
+    return cur_rev
+
+
 def call_identity(
     session: dict,
     key: str,
     *,
     step: int | None = None,
     call_id: str = "",
+    verify_step: int | None = None,
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
@@ -530,7 +557,9 @@ def call_identity(
     pending = session["pendingChecks"]
     if key not in pending:
         _evict_call_slot(session, pending, track_eviction=False)
-    default_rev = verification.revision_for_step(session, step)
+    default_rev = _resolve_missing_call_revision(session, step, verify_step)
+    if default_rev < 0:
+        return -1, verification.next_seq(session)
     rev = pending.setdefault(key, default_rev)
     seq = verification.next_seq(session)
     _evict_call_slot(session, calls, track_eviction=True)
@@ -552,9 +581,14 @@ def close_call(session: dict, key: str) -> int:
 
 
 def close_call_identity(
-    session: dict, key: str, *, step: int | None = None, call_id: str = ""
+    session: dict,
+    key: str,
+    *,
+    step: int | None = None,
+    call_id: str = "",
+    verify_step: int | None = None,
 ) -> tuple[int, int]:
-    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；未预先登记时先回查队列与淘汰表再推断版本。"""
+    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；未预先登记时先回查队列与淘汰表再保守推断版本。"""
     if not key:
         return verification.revision_for_step(session, step), verification.next_seq(session)
     if key not in session["recentCalls"]:
@@ -570,7 +604,7 @@ def close_call_identity(
     if isinstance(evicted, list) and key in evicted:
         evicted.remove(key)
         return -1, verification.next_seq(session)
-    resolved_rev = rev if type(rev) is int else verification.revision_for_step(session, step)
+    resolved_rev = rev if type(rev) is int else _resolve_missing_call_revision(session, step, verify_step)
     return resolved_rev, verification.next_seq(session)
 
 
