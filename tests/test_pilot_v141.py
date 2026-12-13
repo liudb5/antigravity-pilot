@@ -975,3 +975,24 @@ class HealthCheckRegressionTests(ReconcileCase):
         self.assertEqual(self._stop(tp), {})
         self.assertEqual(self.rows()["npm test"], "passed")
 
+    def test_late_chain_success_cannot_override_newer_single_failure(self):
+        """组合检查结果延迟落盘，期间单项明确失败：旧组合结果不得覆盖较新的单项失败。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"])
+        tp = self.root / "late_chain.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
+        ])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+        self._edit(tp, "e1")
+        self.command("npm run lint && npm test", "PostToolUse", "c51", transcriptPath=str(tp), stepIdx=51)
+        self.command("npm test", "PostToolUse", "c52", transcriptPath=str(tp), stepIdx=52, exitCode=1)
+        self._append_jsonl(tp, [
+            {"step_index": 51, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n"},
+            {"step_index": 52, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\n"},
+        ])
+        stop = self._stop(tp)
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows(), {"npm run lint": "passed", "npm test": "failed"})
+        self.assertIs(self.state()["lastTestPassed"], False)
+        self.assertEqual(self.state()["consecutiveCmdFailures"], 1)
+

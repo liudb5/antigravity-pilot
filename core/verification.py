@@ -17,6 +17,7 @@ PENDING_META_KEYS = (
     "pendingRevision",
     "pendingMembers",
     "pendingLaunchFloor",
+    "pendingSeq",
 )
 
 
@@ -152,6 +153,9 @@ def record(
     # A job started before a write cannot certify the new revision or erase newer evidence.
     if revision != session["revision"]:
         return
+    # 同一版本内按执行先后分配序号，延迟回填时据此拒绝旧结果覆盖新证据
+    seq = int(session.get("checkSeq") or 0) + 1
+    session["checkSeq"] = seq
     if not commands:
         commands = [command]
     original_commands = list(commands)
@@ -182,6 +186,7 @@ def record(
             if floor is not None:
                 pending_meta["pendingLaunchFloor"] = floor
         pending_meta["pendingRevision"] = revision
+        pending_meta["pendingSeq"] = seq
         if group:
             pending_meta["pendingMembers"] = [
                 [identity(part), command_label(part)] for part in original_commands
@@ -208,6 +213,7 @@ def record(
             "revision": revision,
             "exitCode": code,
             "status": status,
+            "seq": seq,
         }
         if pending_meta:
             entry.update(pending_meta)
@@ -239,6 +245,9 @@ def apply_reconciled(
 
     pending_rev = entry.get("pendingRevision")
     target_rev = pending_rev if type(pending_rev) is int else entry["revision"]
+    pending_seq = entry.get("pendingSeq")
+    # 旧版会话缺少序号时视为最早，任何带序号的新证据都优先
+    target_seq = pending_seq if type(pending_seq) is int else 0
     members = entry.get("pendingMembers")
     clear_pending_meta(entry)
 
@@ -259,6 +268,10 @@ def apply_reconciled(
             old_m = checks.get(m_key)
             if isinstance(old_m, dict) and old_m.get("revision", -1) > target_rev:
                 continue
+            # 同版本内更晚执行的单项证据（如明确失败）不得被早先组合检查的延迟结果覆盖
+            if (isinstance(old_m, dict) and old_m.get("revision") == target_rev
+                    and type(old_m.get("seq")) is int and old_m["seq"] > target_seq):
+                continue
             if m_key not in checks and len(checks) >= MAX_CHECKS:
                 discard = next((k for k, row in checks.items() if row["status"] == "passed"
                                 and k not in session["requiredChecks"]), None)
@@ -271,11 +284,14 @@ def apply_reconciled(
                 "revision": target_rev,
                 "exitCode": code,
                 "status": "passed",
+                "seq": target_seq,
             }
     else:
         entry["revision"] = target_rev
         entry["exitCode"] = code
         entry["status"] = status
+        if type(pending_seq) is int:
+            entry["seq"] = pending_seq
 
     _sync_verdict(session)
     return True
