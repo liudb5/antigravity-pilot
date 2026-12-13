@@ -1611,6 +1611,7 @@ class RandomizedDifferentialTests(unittest.TestCase):
             "delayed_id",
             "delayed_step",
             "planner_step",
+            "deferred_post",
             "running_then_final",
             "missing_step",
             "bg_with_step",
@@ -1745,6 +1746,14 @@ class RandomizedDifferentialTests(unittest.TestCase):
                         if mode == "delayed_id":
                             rec["tool_call_id"] = f"c{idx}"
                         deliveries.append(("log", rec))
+                    elif mode == "deferred_post":
+                        # PostToolUse 回调本身延后且与日志、其他调用交错到达（模拟真实宿主无 exitCode/error 乱序）
+                        deliveries.append(("log", {"step_index": ridx, "type": "GENERIC", "status": "DONE",
+                                                   "tool_call_id": f"c{idx}",
+                                                   "content": f"Command exited with code {code}.\n"}))
+                        deliveries.append(("final", dict(hookEventName="PostToolUse", conversationId="demo",
+                                                         cwd=str(root), transcriptPath=str(alt_tp),
+                                                         toolCall=tc, stepIdx=ridx)))
                     elif mode == "running_then_final":
                         process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
                                                 transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx, status="RUNNING"), alt_data)
@@ -1781,9 +1790,10 @@ class RandomizedDifferentialTests(unittest.TestCase):
             process_hook_event(dict(hookEventName="Stop", conversationId="demo", cwd=str(root),
                                     transcriptPath=str(alt_tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), alt_data)
             alt = capture(alt_data)
-            # 独立业务不变式 I1 / I2（不依赖实现，直接从 ops 计算当前版本各必需检查的最新开始调用）
+            # 独立业务不变式 I1 / I2 / I3（不依赖实现，直接从 ops 推算当前版本各必需检查与组合状态）
             last_edit = max((i for i, op in enumerate(ops) if op[0] == "edit"), default=-1)
             latest_for_req: dict[str, tuple[bool, int]] = {}
+            open_chain_failures: set[str] = set()
             for op in ops[last_edit + 1:]:
                 if op[0] != "run":
                     continue
@@ -1795,6 +1805,12 @@ class RandomizedDifferentialTests(unittest.TestCase):
                         norm = norm[: -len(suffix)]
                 parts = [p.strip() for p in norm.split("&&")]
                 identifiable = mode not in ("missing_step", "bg_missing_step")
+                if len(parts) > 1 and identifiable:
+                    combo = " && ".join(parts)
+                    if code != 0:
+                        open_chain_failures.add(combo)
+                    else:
+                        open_chain_failures.discard(combo)
                 for req in required:
                     if req in parts:
                         latest_for_req[req] = (identifiable, code)
@@ -1803,11 +1819,21 @@ class RandomizedDifferentialTests(unittest.TestCase):
                 for req in required
             )
             if alt["passed"] is True:
-                # I1：判通过时，每个必需检查当前版本最新开始的调用都必须是可确认归属的成功
-                self.assertTrue(all_latest_verified_pass, f"I1 violated: seed={seed} multi={multi} ops={ops} alt={alt}")
+                # I1：判通过时，每个必需检查当前版本最新开始的调用都必须是可确认归属的成功，且无未消除组合失败
+                self.assertTrue(
+                    all_latest_verified_pass and not open_chain_failures,
+                    f"I1 violated: seed={seed} multi={multi} ops={ops} alt={alt}",
+                )
             if not all_latest_verified_pass:
                 # I2：任一必需检查未运行、最新调用失败或无法确认归属时，结论不得为 True
                 self.assertIsNot(alt["passed"], True, f"I2 violated: seed={seed} multi={multi} ops={ops} alt={alt}")
+            if open_chain_failures:
+                # I3：当前版本存在组合失败且没有同一组合更晚的完整通过时，结论绝不得为 True
+                self.assertIsNot(
+                    alt["passed"],
+                    True,
+                    f"I3 violated: open_chain_failures={open_chain_failures} seed={seed} multi={multi} ops={ops} alt={alt}",
+                )
 
             has_unidentifiable = any(op[0] == "run" and op[3] in ("missing_step", "bg_missing_step") for op in ops)
             if not has_unidentifiable:
@@ -2197,3 +2223,256 @@ class FourthRoundAuditRegressionTests(QueueCase):
                 self.assertEqual(st["consecutiveCmdFailures"], 1)
 
 
+class FifthRoundAuditRegressionTests(QueueCase):
+    """第五轮体检定向回归：同组合完整通过判定、无 ID 同批区分与版本核对、冲突终态撤销与后台唤醒保护。"""
+
+    def _reset_case(self, tag: str, required: list[str] | None = None) -> None:
+        self.cid = f"r5-{tag}"
+        self.tp = self.root / f"r5_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            requiredChecks=required if required is not None else ["npm test"],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+        )
+        self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+        self._edit("e1")
+
+    def _tc(self, cmd: str, token: str | None = None) -> dict:
+        call: dict = {"name": "run_command", "args": {"CommandLine": cmd}}
+        if token is not None:
+            call["id"] = token
+        return call
+
+    def _pre(self, call: dict, **kw) -> None:
+        res = self.event("PreToolUse", transcriptPath=str(self.tp), toolCall=call, **kw)
+        self.assertEqual(res.get("decision"), "allow", res)
+
+    def _post(self, call: dict, **kw) -> dict:
+        return self.event("PostToolUse", transcriptPath=str(self.tp), toolCall=call, **kw)
+
+    def _planner(self, step: int, *cmds: str) -> None:
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+              "tool_calls": [self._tc(c) for c in cmds]}],
+        )
+
+    def test_A_chain_failure_vs_separate_and_full_retry_all_orders(self):
+        """A1 + A2：覆盖 fifth.py A 组 4 模式与 host_order.py 全部 8 种时序排列。"""
+        lint, test = "npm run lint", "npm test"
+        chain = f"{lint} && {test}"
+        # 1. fifth.py A 组 4 种模式
+        for mode in ("sync", "running", "late", "late_then_full_retry"):
+            with self.subTest(fifth_a_mode=mode):
+                self._reset_case(f"a-{mode}", required=[lint, test])
+                c1 = self._tc(chain, "c1")
+                self._pre(c1)
+                if mode == "sync":
+                    self._post(c1, stepIdx=1, exitCode=1)
+                elif mode == "running":
+                    self._post(c1, stepIdx=1, status="RUNNING")
+                self._run("c2", cmd=lint, stepIdx=2, exitCode=0)
+                self._run("c3", cmd=test, stepIdx=3, exitCode=0)
+                if mode != "sync":
+                    self._post(c1, stepIdx=1, exitCode=1)
+                if mode == "late_then_full_retry":
+                    self._run("c4", cmd=chain, stepIdx=4, exitCode=0)
+                stop = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                expected = (True, None) if mode == "late_then_full_retry" else (False, "continue")
+                self.assertEqual((rep["passed"], stop.get("decision")), expected)
+
+        # 2. host_order.py 全部 8 种真实宿主风格（有 ID 与 stepIdx，无 payload exitCode/error）排列
+        for full in (False, True):
+            for timing in ("on_time", "log_in_order", "before_post", "after_post"):
+                with self.subTest(full=full, timing=timing):
+                    self._reset_case(f"ho-{full}-{timing}", required=[lint, test])
+                    first = self._tc(chain, "c1")
+                    self._pre(first)
+                    if timing in ("on_time", "log_in_order"):
+                        self._row(1, 1, "c1")
+                    if timing == "on_time":
+                        self._post(first, stepIdx=1)
+                    for i, cmd in enumerate([chain] if full else [lint, test], start=2):
+                        nxt = self._tc(cmd, f"c{i}")
+                        self._pre(nxt)
+                        self._row(i, 0, nxt["id"])
+                        self._post(nxt, stepIdx=i)
+                    if timing != "on_time":
+                        if timing == "before_post":
+                            self._row(1, 1, "c1")
+                        self._post(first, stepIdx=1)
+                        if timing == "after_post":
+                            self._row(1, 1, "c1")
+                    stop = self._stop()
+                    rep = build_verification_report(self.cid, self.data)
+                    expected = (True, None) if full else (False, "continue")
+                    self.assertEqual((rep["passed"], stop.get("decision")), expected)
+
+    def test_B_same_planner_step_different_commands_without_ids(self):
+        """场景 B：无调用 ID 时，同一规划步规划的不同命令不得相互去重，失败必须被捕获。"""
+        lint, test = "npm run lint", "npm test"
+        for mode in ("ids", "noids", "noids-reverse", "noids-direct"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"b-{mode}", required=[lint, test])
+                self._run("c1", cmd=test, stepIdx=1, exitCode=0)
+                self._planner(10, lint, test)
+                calls = [self._tc(cmd, f"x{i}" if mode == "ids" else None) for i, cmd in enumerate((lint, test))]
+                for call in calls:
+                    self._pre(call, stepIdx=10)
+                self._row(11, 0)
+                self._row(12, 1)
+                for i in ((1, 0) if mode == "noids-reverse" else (0, 1)):
+                    extra = {"exitCode": i} if mode == "noids-direct" else {}
+                    self._post(calls[i], stepIdx=10, **extra)
+                stop = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertEqual((rep["passed"], stop.get("decision")), (False, "continue"))
+
+    def test_C_conflicting_terminal_callback_revokes_log_pass(self):
+        """场景 C：日志成功先于明确失败或未执行终态回调结算时，必须撤销通过认证（含组合检查对照）。"""
+        for term_state, code in (("FAILED", 1), ("CANCELLED", 0), ("SKIPPED", 0)):
+            for log_first in (False, True):
+                with self.subTest(term_state=term_state, log_first=log_first):
+                    self._reset_case(f"c-{term_state.lower()}-{log_first}")
+                    self._run("c1", stepIdx=1, status="RUNNING")
+                    if log_first:
+                        self._row(1, 0, "c1")
+                    self._post(self._tc("npm test", "c1"), stepIdx=1, status=term_state, exitCode=code)
+                    if not log_first:
+                        self._row(1, 0, "c1")
+                    stop = self._stop()
+                    rep = build_verification_report(self.cid, self.data)
+                    st = self.state()
+                    self.assertIsNot(rep["passed"], True)
+                    if term_state == "FAILED":
+                        self.assertEqual((rep["passed"], stop.get("decision")), (False, "continue"))
+                        self.assertEqual(st["consecutiveCmdFailures"], 1)
+                    else:
+                        self.assertIsNone(rep["passed"])
+                        self.assertTrue(st["pauseRetries"])
+                        self.assertEqual(st["consecutiveCmdFailures"], 0)
+
+        # 组合检查冲突撤销对照：日志先让组合通过写入 chainPasses 与成员 passed，随后终态回调报 FAILED/CANCELLED
+        chain = "npm run lint && npm test"
+        for term_state, code in (("FAILED", 1), ("CANCELLED", 0)):
+            with self.subTest(chain_conflict=term_state):
+                self._reset_case(f"c-chain-{term_state.lower()}", required=["npm run lint", "npm test"])
+                self._run("c1", cmd=chain, stepIdx=1, status="RUNNING")
+                self._row(1, 0, "c1")
+                self._post(self._tc(chain, "c1"), stepIdx=1, status=term_state, exitCode=code)
+                self._stop()
+                st = self.state()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertIsNot(rep["passed"], True)
+                self.assertEqual(st["chainPasses"], {})
+                for row in rep["checks"]:
+                    self.assertNotEqual(row["status"], "passed")
+
+    def test_D_edit_while_running_without_id_uses_step_watermark(self):
+        """场景 D：无调用 ID 的旧测试跨源码修改后才回调，不得认证新版本；修改后新启动的测试正常通过。"""
+        for mode in ("with_id", "no_id", "no_id_delayed", "no_id_no_pre", "no_id_after_edit"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"d-{mode}")
+                call = self._tc("npm test", "c1" if mode == "with_id" else None)
+                after = mode == "no_id_after_edit"
+                if not after:
+                    self._planner(10, "npm test")
+                    if mode != "no_id_no_pre":
+                        self._pre(call, stepIdx=11)
+                self._append_jsonl(self.tp, [{"step_index": 20, "type": "GENERIC", "status": "DONE", "content": "Edited app.ts"}])
+                self._post({"name": "edit_file", "id": "e2", "args": {"Path": str(self.root / "app.ts")}}, stepIdx=20)
+                if after:
+                    self._planner(21, "npm test")
+                    self._pre(call, stepIdx=22)
+                idx = 22 if after else 11
+                if mode == "no_id_delayed":
+                    self._post(call, stepIdx=idx)
+                    self._row(idx, 0)
+                else:
+                    self._post(call, stepIdx=idx, exitCode=0)
+                stop = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if after:
+                    self.assertEqual((rep["passed"], stop.get("decision")), (True, None))
+                else:
+                    self.assertIsNot(rep["passed"], True)
+                    self.assertEqual(stop.get("decision"), "continue")
+
+    def test_E_background_task_linking_variants(self):
+        """场景 E：后台任务仅凭任务 ID 缺乏关联证据时保持 unknown，带调用 ID 或步号时两种日志顺序均通过。"""
+        for mode in ("unlinked", "id", "step"):
+            for early in (True, False):
+                with self.subTest(mode=mode, early=early):
+                    self._reset_case(f"e-{mode}-{early}")
+                    self._run("c1", status="RUNNING", **({"stepIdx": 1} if mode == "step" else {}))
+                    done_row = {"step_index": 2, "type": "SYSTEM_MESSAGE",
+                                "content": 'Task id "t1" finished with result:\nCommand exited with code 0.'}
+                    run_row = {"step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                               "content": "Tool is running as a background task with task id: t1\n"}
+                    if mode == "id":
+                        run_row["tool_call_id"] = "c1"
+                    if early:
+                        self._append_jsonl(self.tp, [done_row, run_row])
+                    else:
+                        self._append_jsonl(self.tp, [run_row, done_row])
+                    stop = self._stop()
+                    rep = build_verification_report(self.cid, self.data)
+                    expected = (None, "continue") if mode == "unlinked" else (True, None)
+                    self.assertEqual((rep["passed"], stop.get("decision")), expected)
+
+    def test_F_system_wakeup_preserves_turn_state_while_explicit_repeat_starts_new_turn(self):
+        """后台任务完成经 SYSTEM_MESSAGE 唤醒时不得重置本轮状态；用户真实重复发同文本时应开启新回合。"""
+        self._reset_case("f-wakeup")
+        # Turn 1：第 1 次失败 + 启动后台测试（步号 6），invocationNum 推进到 3
+        self.event("PreInvocation", lastUserInput="修复接口", initialNumSteps=0, invocationNum=3, transcriptPath=str(self.tp))
+        self._run("c-fail", cmd="pytest -q", stepIdx=2, exitCode=1)
+        self._run("c-bg", cmd="npm test", stepIdx=6, status="RUNNING")
+        self._append_jsonl(
+            self.tp,
+            [
+                {"step_index": 6, "type": "GENERIC", "status": "RUNNING",
+                 "content": "Tool is running as a background task with task id: demo/task-6\n"},
+                {"step_index": 8, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE",
+                 "content": 'Task id "demo/task-6" finished with result:\nCommand exited with code 0.\n'},
+            ],
+        )
+        # 后台完成唤醒模型：lastUserInput 仍是原用户输入，invocationNum 归 0，initialNumSteps 变为 8
+        self.event("PreInvocation", lastUserInput="修复接口", initialNumSteps=8, invocationNum=0, transcriptPath=str(self.tp))
+        st = self.state()
+        # 单轮源码编辑与历史流水不被洗白，同时后台测试已正常回填通过
+        self.assertTrue(st["editedSourceFiles"])
+        self.assertEqual(len(st["outcomeLog"]), 2)
+        self.assertEqual(self.rows()["npm test"], "passed")
+
+        # 对照：用户真实重复发送同一句话（尾部落盘 USER_EXPLICIT），必须识别为新一轮并重置单轮编辑列表
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 10, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "修复接口"}],
+        )
+        self.event("PreInvocation", lastUserInput="修复接口", initialNumSteps=10, invocationNum=0, transcriptPath=str(self.tp))
+        self.assertEqual(self.state()["editedSourceFiles"], [])
+
+    def test_G_chain_passes_and_settled_calls_sanitization(self):
+        """新增持久化字段 chainPasses 与 settledCalls 兼容旧会话并在损坏时净化降级。"""
+        self._reset_case("g-sanitize")
+        st = self.state()
+        st.pop("chainPasses", None)
+        st.pop("settledCalls", None)
+        path = self.data / "sessions" / f"{self.cid}.json"
+        path.write_text(json.dumps(st), encoding="utf-8")
+        loaded = state.load_session(self.cid, self.data)
+        self.assertFalse(loaded["stateRecovered"])
+        self.assertEqual(loaded["chainPasses"], {})
+        self.assertEqual(loaded["settledCalls"], {})
+
+        # 注入非法字段触发净化与 stateRecovered
+        loaded["chainPasses"] = {"k1": {"rev": "bad", "seq": 1}}
+        loaded["settledCalls"] = {"e1": {"rev": 1, "seq": 1, "ok": "yes"}}
+        path.write_text(json.dumps(loaded), encoding="utf-8")
+        repaired = state.load_session(self.cid, self.data)
+        self.assertTrue(repaired["stateRecovered"])
+        self.assertEqual(repaired["chainPasses"], {})
+        self.assertEqual(repaired["settledCalls"], {})
