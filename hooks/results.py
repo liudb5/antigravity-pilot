@@ -252,6 +252,9 @@ def reconcile_pending(
             cmd_hash=str(item.get("cmdHash") or ""),
             min_step=item.get("minStep"),
             launch_floor=item.get("launchFloor"),
+            max_planner_step=verification.planner_ceiling(
+                session, item["revision"], item.get("launchFloor")
+            ),
             exclude_steps=claimed - {own_step},
         )
         if type(matched) is int:

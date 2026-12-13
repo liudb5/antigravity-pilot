@@ -858,8 +858,7 @@ def _handle_post_tool_use(
                     ) if type(s) is int
                 ]
                 if known_steps:
-                    session["revisionStep"] = max(known_steps)
-                    session["revisionStepRev"] = session["revision"]
+                    verification.record_revision_step(session, session["revision"], max(known_steps))
                 session["postPlanReviewDone"] = False
                 if len(args) > 1:
                     failure_tracker.patch(session, json.dumps(args, sort_keys=True))

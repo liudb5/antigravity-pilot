@@ -793,16 +793,18 @@ class DelayedReconcileTests(ReconcileCase):
         tp = self.root / "planner_offset.jsonl"
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "并行检查"},
+        ])
+        self.event("PreInvocation", lastUserInput="并行检查", transcriptPath=str(tp))
+        self.event("PostToolUse", transcriptPath=str(tp),
+                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+        # 修改源码后下达并行检查规划步 40，再分别回调（一条带规划步 40，另一条省略 stepIdx）
+        self._append_jsonl(tp, [
             {"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
              "tool_calls": [
                  {"name": "run_command", "args": {"CommandLine": '"npm run lint"'}},
                  {"name": "run_command", "args": {"CommandLine": '"npm test"'}},
              ]},
         ])
-        self.event("PreInvocation", lastUserInput="并行检查", transcriptPath=str(tp))
-        self.event("PostToolUse", transcriptPath=str(tp),
-                   toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
-        # 一条传 PLANNER_RESPONSE 步号 40，另一条省略 stepIdx
         self.command("npm run lint", "PostToolUse", "c41", transcriptPath=str(tp), stepIdx=40)
         self.command("npm test", "PostToolUse", "c42", transcriptPath=str(tp))
         self._append_jsonl(tp, [
@@ -1320,6 +1322,62 @@ class StepClaimTests(QueueCase):
         self.assertEqual(self.rows()["npm test"], "passed")
         self.assertIn(11, self.state()["claimedSteps"])
         self.assertIn(21, self.state()["claimedSteps"])
+
+    def test_opposite_outcomes_without_ids_claim_in_chronological_order(self):
+        """体检 A 与对照实验：r1 通过、r2 失败，缺少调用 ID 与步号时必须按时间先后认领 [11, 21]。"""
+        self._planner(10)
+        self._run("c11")
+        self._edit("e2")
+        self._run("c21")
+        self._running(11, "task-11")
+        self._done(12, "task-11", code=0)
+        self._planner(20)
+        self._row(21, 1)
+        stop = self._stop()
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "failed")
+        self.assertIs(self.state()["lastTestPassed"], False)
+        self.assertEqual(self.state()["claimedSteps"], [11, 21])
+
+    def test_unflushed_earlier_candidate_reserves_slot_without_stealing_later_result(self):
+        """先占位原则：较早候选的结果行尚未落盘时先绑定其步号，不跳去抢更晚候选的结果。"""
+        self._planner(10)
+        self._run("c11")
+        self._planner(20)
+        self._run("c21")
+        # 较晚的 step 21 (通过) 先于较早的 step 11 (失败) 落盘
+        self._row(21, 0)
+        self.event("PostToolUse", transcriptPath=str(self.tp),
+                   toolCall={"name": "view_file", "id": "v1", "args": {"Path": "app.ts"}})
+        # c11 占位 step 11 等待落盘，c21 准确拿到 step 21
+        pending = self.state()["pendingReconciles"]
+        self.assertEqual([(it["callId"], it.get("step")) for it in pending], [("c11", 11)])
+        self.assertEqual(self.rows()["npm test"], "passed")
+        self._row(11, 1)
+        self.assertEqual(self._stop(), {})
+        self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertEqual(self.state()["claimedSteps"], [21, 11])
+
+    def test_planner_before_edit_stays_unknown_without_step_idx(self):
+        """下界原则：规划步在修改源码之前落盘、回调省略 stepIdx 时无法确定归属，保持 unknown。"""
+        self._planner(10)
+        self._edit("e2")
+        self._run("c15")
+        self._row(11, 0)
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_old_revision_call_respects_upper_bound_and_leaves_new_result_for_r2(self):
+        """上界原则：r1 未落盘但 r2 水位已推进，r1 不越界抢走 r2 的规划结果。"""
+        self._append_jsonl(self.tp, [{"step_index": 10, "type": "GENERIC", "status": "DONE", "content": "ok"}])
+        self._run("c11")
+        self._edit("e2")
+        self._planner(20)
+        self._run("c21")
+        self._row(21, 0)
+        self.assertEqual(self._stop(), {})
+        self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertEqual(self.state()["claimedSteps"], [21])
 
 
 class RequiredCheckNormalizationTests(ReconcileCase):

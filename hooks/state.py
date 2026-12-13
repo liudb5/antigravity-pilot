@@ -15,6 +15,7 @@ from core.redaction import command_label, redact, safe_path
 from core.verification import (
     MAX_CLAIMED_STEPS,
     MAX_PENDING_RECONCILES,
+    MAX_REVISION_STEPS,
     STATES,
     clear_pending_meta,
     has_pending_checks,
@@ -33,6 +34,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     # 最近一次源码修改时的 transcript 步号水位及其对应版本（-1 表示未知），用于后台任务归属判定
     "revisionStep": -1,
     "revisionStepRev": -1,
+    # 按源码版本号记录的步号水位（str(revision) -> step），用于无步号指纹回填的上下界约束
+    "revisionSteps": {},
     # 会话内单调递增的检查序号，禁止延迟回填的旧结果覆盖更新的同版本证据
     "checkSeq": 0,
     # 调用级待对账队列：每次结果未知的可靠调用独立一条，按 seq 顺序结算
@@ -448,6 +451,19 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     queue.sort(key=lambda it: it["seq"])
     session["pendingReconciles"] = queue[-MAX_PENDING_RECONCILES:]
     session["claimedSteps"] = [s for s in session.get("claimedSteps") or [] if type(s) is int][-MAX_CLAIMED_STEPS:]
+    raw_rev_steps = session.get("revisionSteps")
+    if isinstance(raw_rev_steps, dict):
+        clean_rev_steps: dict[str, int] = {}
+        for k, v in raw_rev_steps.items():
+            if isinstance(k, str) and k.isdigit() and type(v) is int:
+                clean_rev_steps[k] = v
+            else:
+                session["stateRecovered"] = True
+        ordered = sorted(clean_rev_steps.items(), key=lambda kv: int(kv[0]))[-MAX_REVISION_STEPS:]
+        session["revisionSteps"] = dict(ordered)
+    else:
+        session["revisionSteps"] = {}
+        session["stateRecovered"] = True
 
 
 def _downgrade_damaged(session: dict[str, Any]) -> None:

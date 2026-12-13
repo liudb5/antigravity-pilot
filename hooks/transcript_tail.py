@@ -306,14 +306,16 @@ def lookup_evidence(
     cmd_hash: str = "",
     min_step: int | None = None,
     launch_floor: int | None = None,
+    max_planner_step: int | None = None,
     exclude_steps: frozenset[int] | set[int] = frozenset(),
 ) -> tuple[str, int | None, int | None]:
     """按 call ID、精确步号或唯一命令指纹偏移定位结果，绝不借用相邻其他工具的结果。
 
-    返回 (错误摘要, 退出码, 命中的结果行步号)。命中尚未完成的 RUNNING 行时也返回步号，
-    供调用方提前认领。exclude_steps 为已被其他调用认领的步号，指纹回退匹配时一律跳过。
-    launch_floor 为待回填版本最近一次源码修改时的步号水位：快照前启动的后台任务
-    仅当其启动步号严格晚于该水位时才可作为本版本的证据；水位未知时一律不放行。
+    返回 (错误摘要, 退出码, 命中的结果行步号)。命中尚未完成的 RUNNING 行或尚未落盘的
+    合法候选结果行时也返回步号，供调用方先占位认领，避免日志乱序落盘时串号。
+    exclude_steps 为已被其他调用认领的步号，指纹回退匹配时一律跳过。
+    无步号回退按规划步从早到晚查找，要求规划步严格晚于本版本水位 launch_floor，且不超过
+    后续版本水位 max_planner_step；水位未知时不做无步号指纹匹配。
     """
     bg_results: dict[str, tuple[int | None, str]] = {}
     scanned: list[dict[str, Any]] = []
@@ -344,20 +346,29 @@ def lookup_evidence(
     if not cmd_hash or not scanned:
         return "", None, None
 
-    # 回退：当 step 指向 PLANNER_RESPONSE 或宿主省略 stepIdx 时，按唯一命令指纹定位对应 GENERIC 行
+    # 回退：当 step 指向 PLANNER_RESPONSE 或宿主省略 stepIdx 时，按唯一命令指纹从早到晚定位对应结果行
     by_step: dict[int, dict[str, Any]] = {}
+    planners: list[tuple[int, dict[str, Any]]] = []
     for rec in scanned:
         idx = rec.get("step_index")
-        if type(idx) is int and idx not in by_step:
+        if type(idx) is not int:
+            continue
+        if idx not in by_step:
             by_step[idx] = rec
-    for rec in scanned:
-        if str(rec.get("type", "")).upper() != "PLANNER_RESPONSE":
-            continue
-        pidx = rec.get("step_index")
-        if type(pidx) is not int:
-            continue
+        if str(rec.get("type", "")).upper() == "PLANNER_RESPONSE":
+            planners.append((idx, rec))
+    # 按规划步升序（从早到晚）匹配，避免较早的待对账调用倒序抢走较晚版本的结果行
+    planners.sort(key=lambda pair: pair[0])
+
+    for pidx, rec in planners:
         if step is not None and pidx != step:
             continue
+        if step is None:
+            # 无步号指纹匹配必须具备明确的版本水位下界；水位未知或规划步早于修改则拒绝归属
+            if min_step is None or launch_floor is None or pidx <= launch_floor:
+                continue
+            if max_planner_step is not None and pidx > max_planner_step:
+                continue
         offset = _match_planner_tool_offset(rec, cmd_hash)
         if offset is None:
             continue
@@ -367,29 +378,32 @@ def lookup_evidence(
             continue
         target = by_step.get(target_step)
         if not target:
+            # 候选结果行尚未落盘时先占位认领，防止较早调用跳过该槽位误抢更晚候选的结果
+            if step is not None or (min_step is not None and target_step > min_step):
+                return "", None, target_step
             continue
         if str(target.get("type", "")).upper() in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
             continue
-        if step is None:
-            if min_step is None:
-                continue
-            if target_step <= min_step:
-                # 启动于本版本源码修改之前（或无法确定归属）的后台任务不能为新版本作证
-                if launch_floor is None or target_step <= launch_floor:
-                    continue
-                # 仅放行在快照之后收到后台完成通知的 RUNNING 行，避免借用历史已完成步骤
-                t_status = str(target.get("status") or "").upper()
-                bg_m = (
-                    _BG_TASK_ID_RE.search(str(target.get("content") or ""))
-                    if t_status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS")
-                    else None
-                )
-                done_entry = bg_results.get(bg_m.group(1)) if bg_m else None
-                if not (done_entry and type(done_entry[0]) is int and done_entry[0] > min_step):
-                    continue
         actual_id = target.get("tool_call_id") or target.get("toolCallId")
         if actual_id and call_id and actual_id != call_id:
             continue
+        if step is None and min_step is not None and target_step <= min_step:
+            # 快照前已落盘的结果行：仅放行后台任务 RUNNING 行（已完成于快照前的历史任务排除）
+            t_status = str(target.get("status") or "").upper()
+            bg_m = (
+                _BG_TASK_ID_RE.search(str(target.get("content") or ""))
+                if t_status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS")
+                else None
+            )
+            if not bg_m:
+                continue
+            done_entry = bg_results.get(bg_m.group(1))
+            if done_entry is not None:
+                if not (type(done_entry[0]) is int and done_entry[0] > min_step):
+                    continue
+            else:
+                # 仍在运行的合法后台任务行：先占位认领，等待完成通知落盘
+                return "", None, target_step
         return (*_extract_result_from_record(target, bg_results), target_step)
     return "", None, None
 

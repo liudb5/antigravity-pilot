@@ -27,6 +27,8 @@ PENDING_META_KEYS = (
 MAX_PENDING_RECONCILES = 64
 # 已被调用认领的 transcript 结果行步号（仅存数字），防止旧版本结果被新版本复用
 MAX_CLAIMED_STEPS = 128
+# 按源码版本保存的最大水位记录数，供无步号指纹回填计算版本区间上下界
+MAX_REVISION_STEPS = 32
 
 
 def normalize_check_command(command: str) -> str:
@@ -114,13 +116,50 @@ def verdict(session: dict) -> bool | None:
     return True
 
 
+def record_revision_step(session: dict[str, Any], revision: int, step: int) -> None:
+    """记录指定源码版本开始时的日志步号水位，并按版本号保留最近记录。"""
+    session["revisionStep"] = step
+    session["revisionStepRev"] = revision
+    rev_steps = session.get("revisionSteps")
+    if not isinstance(rev_steps, dict):
+        rev_steps = session["revisionSteps"] = {}
+    rev_steps[str(revision)] = step
+    if len(rev_steps) > MAX_REVISION_STEPS:
+        ordered = sorted(
+            ((k, v) for k, v in rev_steps.items() if isinstance(k, str) and k.isdigit() and type(v) is int),
+            key=lambda kv: int(kv[0]),
+        )[-MAX_REVISION_STEPS:]
+        session["revisionSteps"] = dict(ordered)
+
+
 def launch_floor(session: dict[str, Any], revision: int) -> int | None:
-    """返回指定版本可接受的后台任务最早启动步号水位（不含），无法确定时返回 None。"""
+    """返回指定版本可接受的最早规划步号水位（不含），无法确定时返回 None。"""
     if revision == 0:
         return -1
+    rev_steps = session.get("revisionSteps")
+    if isinstance(rev_steps, dict):
+        val = rev_steps.get(str(revision))
+        if type(val) is int:
+            return val
     step = session.get("revisionStep")
     if session.get("revisionStepRev") == revision and type(step) is int:
         return step
+    return None
+
+
+def planner_ceiling(session: dict[str, Any], revision: int, floor: int | None) -> int | None:
+    """返回指定版本在无步号指纹回填时的规划步号上界（含）：取后续最近一次有效推进的版本水位。"""
+    rev_steps = session.get("revisionSteps")
+    if not isinstance(rev_steps, dict):
+        return None
+    next_steps = sorted(
+        (int(k), v) for k, v in rev_steps.items()
+        if isinstance(k, str) and k.isdigit() and int(k) > revision and type(v) is int
+    )
+    for _, step in next_steps:
+        # 仅当新版本开始时水位严格推进才作为上界，避免日志停滞时把旧版本挡在外面反被新版本抢领
+        if floor is None or step > floor:
+            return step
     return None
 
 
