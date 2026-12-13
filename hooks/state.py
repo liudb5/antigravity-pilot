@@ -98,6 +98,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastTurnInputHash": "",
     "lastTurnInitialSteps": None,
     "lastInvocationNum": None,
+    # 最近一次已消费的显式用户输入步号，用于结合 transcript 区分同文案新回合与系统异步唤醒
+    "lastUserInputStep": None,
     "sessionPredictionsOverride": None,
     "sessionQuotaSaverOverride": None,
     "lastInjectedPolicyKey": "",
@@ -191,7 +193,9 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         value = data[key]
         valid = type(value) is type(default)
         if default is None:
-            valid = value is None or type(value) is (int if key in ("lastTurnInitialSteps", "lastInvocationNum") else bool)
+            valid = value is None or type(value) is (
+                int if key in ("lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep") else bool
+            )
         if key == "updatedAt":
             valid = type(value) in (int, float)
         if valid:

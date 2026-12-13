@@ -50,8 +50,8 @@ from hooks.state import (  # noqa: E402
 from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     inspect_stop_brakes,
+    inspect_wakeup_context,
     is_host_idle_notice,
-    is_system_wakeup_tail,
     latest_step_index,
     resolve_transcript_path,
 )
@@ -359,6 +359,7 @@ def _handle_pre_invocation(
     invocation_num = payload.get("invocationNum")
     model_name = str(payload.get("modelName") or "").strip()
     transcript_path = resolve_transcript_path(payload)
+    latest_user_step, has_system_notice_in_tail = inspect_wakeup_context(transcript_path)
     input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
     breaker_triggered = False
@@ -369,20 +370,35 @@ def _handle_pre_invocation(
         breaker_triggered = False
         last_invocation = session.get("lastInvocationNum")
         last_initial_steps = session.get("lastTurnInitialSteps")
+        last_user_step = session.get("lastUserInputStep")
         prev_model = str(session.get("lastModelName") or "").strip()
         model_switched = bool(prev_model and model_name and model_name != prev_model)
-        # 同一用户回合内多次模型调用会递增 invocationNum 与 initialNumSteps；
-        # 仅当输入内容变化，或同一输入下 invocationNum 重启且步数变化（且非后台任务/系统消息唤醒）时才视为新一轮
-        same_input_new_round = (
-            isinstance(invocation_num, int)
-            and isinstance(last_invocation, int)
-            and invocation_num <= last_invocation
+        has_new_explicit_user = (
+            latest_user_step is not None
             and (
-                invocation_num < last_invocation
-                or (isinstance(initial_steps, int) and initial_steps != last_initial_steps)
+                (type(last_user_step) is int and latest_user_step > last_user_step)
+                or (
+                    last_user_step is None
+                    and type(last_initial_steps) is int
+                    and latest_user_step > last_initial_steps
+                )
             )
-            and not is_system_wakeup_tail(transcript_path)
         )
+        # 优先按显式 USER_INPUT 步号是否推进区分“同文案新回合”与“系统唤醒”，不受倒序落盘或后续通知干扰；
+        # 窗口内无用户输入行（如超大截断或无日志）时才退回 invocationNum 重启规则。
+        if latest_user_step is not None and type(last_user_step) is int:
+            same_input_new_round = has_new_explicit_user
+        else:
+            same_input_new_round = has_new_explicit_user or (
+                isinstance(invocation_num, int)
+                and isinstance(last_invocation, int)
+                and invocation_num <= last_invocation
+                and (
+                    invocation_num < last_invocation
+                    or (isinstance(initial_steps, int) and initial_steps != last_initial_steps)
+                )
+                and not has_system_notice_in_tail
+            )
         is_new_turn = bool(user_input) and (
             input_hash != session.get("lastTurnInputHash") or same_input_new_round
         )
@@ -404,6 +420,8 @@ def _handle_pre_invocation(
                 session["lastTurnInitialSteps"] = initial_steps
             if isinstance(invocation_num, int):
                 session["lastInvocationNum"] = invocation_num
+            if latest_user_step is not None:
+                session["lastUserInputStep"] = latest_user_step
             verification.sync_requirements(session, config)
             session.update(retryCount=0, turnOverrides=directives, pendingBreakerUnlockCallIds=[])
             if "nextPromptPredictions" in directives:
@@ -475,6 +493,9 @@ def _handle_pre_invocation(
                 session_dirty = True
             if isinstance(initial_steps, int) and initial_steps != last_initial_steps:
                 session["lastTurnInitialSteps"] = initial_steps
+                session_dirty = True
+            if latest_user_step is not None and session.get("lastUserInputStep") is None:
+                session["lastUserInputStep"] = latest_user_step
                 session_dirty = True
             if model_switched and config.get("hookNoticeMode", "all") != "off":
                 inject_steps.append(

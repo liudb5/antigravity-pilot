@@ -479,16 +479,20 @@ def is_host_idle_notice(user_input: str | None) -> bool:
     return bool(_HOST_IDLE_NOTICE_RE.search(text))
 
 
-def is_system_wakeup_tail(path: Path | None) -> bool:
-    """判定 transcript.jsonl 当前最新一条记录是否为系统异步唤醒消息（如后台任务完成或 Stop 重试）。"""
+def inspect_wakeup_context(path: Path | None) -> tuple[int | None, bool]:
+    """扫描 transcript.jsonl 尾部窗口，返回 (最新显式用户输入步号, 尾部窗口是否存在系统通知)。"""
     if not path:
-        return False
+        return None, False
+    latest_user_step: int | None = None
+    has_system_msg = False
     for rec in _iter_tail_records(path):
         rec_type = str(rec.get("type") or "").upper()
         if rec_type == "SYSTEM_MESSAGE":
-            return True
-        if rec_type == "USER_INPUT":
+            has_system_msg = True
+        elif rec_type == "USER_INPUT":
             source = str(rec.get("source") or "").upper()
-            return bool(source and source != "USER_EXPLICIT")
-        return False
-    return False
+            idx = rec.get("step_index")
+            if source in ("", "USER_EXPLICIT") and type(idx) is int:
+                if latest_user_step is None or idx > latest_user_step:
+                    latest_user_step = idx
+    return latest_user_step, has_system_msg
