@@ -45,9 +45,11 @@ _SKIP_PLAN_REVIEW_RE = re.compile(r"(?:这次)?跳过计划(?:冷)?审(?:查)?|�
 _ALLOW_TEST_WEAKENING_RE = re.compile(r"允许删改(?:测试)?断言|允许跳过测试|\ballow\s+test\s+weakening\b")
 _READONLY_RE = re.compile(
     r"只看别改|只分析(?:不修改)?|仅分析|只读排查|只给建议|(?:本轮|本次|这轮|这次|暂时|^)(?:仅)?只读(?:$|检查|分析|审核)"
-    r"|^(?:请)?只看$|(?:不要|先别|暂时别|不能|禁止)(?:修改|改动?|动)(?:代码|文件|源码|项目|手|$)"
-    r"|(?:暂不|暂缓|先不|先别|不要|拒绝)(?:批准|同意|执行|实施|开始|修改|动手)"
-    r"|\b(?:read[\s-]?only|review only|(?:do not|don't|do not yet) (?:edit|modify|write|proceed|approve))\b"
+    r"|^(?:请)?只看$"
+    r"|(?:暂不|暂缓|先不|先别|暂时(?:不要|别)|不要|不能|禁止|拒绝)"
+    r"(?:(?:修改|改动?|动)(?:(?:任何)?(?:代码|文件|源码|项目|东西)|手)?|(?:批准|同意|执行|实施|开始|动手)(?:(?:该|此|这个|该份)?(?:计划|方案))?)$"
+    r"|\b(?:read[\s-]?only|review only)\b"
+    r"|\b(?:do not|don't|do not yet)\s+(?:(?:edit|modify|write)(?:\s+(?:any\s+)?(?:files?|code|anything))?|(?:proceed|approve)(?:\s+(?:the\s+)?plan)?)\s*$"
 )
 _SKIP_APPROVAL_RE = re.compile(r"跳过审批|直接改|^直接执行$|\bskip\s+approval\b")
 _UNLOCK_BREAKER_RE = re.compile(r"解除熔断|解锁熔断|\bunlock\s+(?:the\s+)?(?:circuit\s+)?breaker\b")
@@ -60,9 +62,15 @@ _APPROVAL_EXPLICIT_RE = re.compile(
     r"|开始按计划|确认执行"
     r"|\bapprove\s+(?:the\s+)?plan\b|\bimplement\s+the\s+plan\b"
 )
-_AUTH_QUESTION_RE = re.compile(
-    r"[?？]|(?:是否|能否|可否|要不要|能不能|可以吗|行吗)|(?:吗|么)[。!！\s]*$"
+_SENTENCE_SPLIT_RE = re.compile(r"([。；;！!？?\n]+)")
+_SUBCLAUSE_SPLIT_RE = re.compile(r"(?:[，,]+|(?<!\w)\.(?!\w)|\.(?=\s|$))")
+_CLAUSE_QUESTION_RE = re.compile(
+    r"(?:是否|能否|可否|要不要|能不能|可以吗|行吗|好吗|对吗)|(?:吗|么)\s*$"
+    r"|^(?:如果|要是|假如|\bif\b)"
     r"|\b(?:can|could|should|may)\s+(?:i|we|you)\b"
+)
+_CONFIRM_TAG_RE = re.compile(
+    r"^(?:可以吗|行吗|好吗|对吗|是吗|安全吗|这样可以吗|这样行吗|这样安全吗|is that ok(?:ay)?|right|ok(?:ay)?)$"
 )
 
 
@@ -74,6 +82,26 @@ def _is_quoted_match(clause: str, match: re.Match[str]) -> bool:
     if left == "`" or right == "`":
         return True
     return bool(left and right and left in "\"'“‘「『" and right in "\"'”’」』")
+
+
+def _clause_records(lower: str) -> list[tuple[str, bool]]:
+    """按句末标点与逗号切分子句，并标记每个子句是否属于提问/条件假设。"""
+    parts = _SENTENCE_SPLIT_RE.split(lower)
+    records: list[tuple[str, bool]] = []
+    for idx in range(0, len(parts), 2):
+        body = parts[idx]
+        delim = parts[idx + 1] if idx + 1 < len(parts) else ""
+        sent_q = "?" in delim or "？" in delim
+        subs = [c.strip() for c in _SUBCLAUSE_SPLIT_RE.split(body) if c.strip()]
+        for pos, clause in enumerate(subs):
+            next_clause = subs[pos + 1] if pos + 1 < len(subs) else ""
+            is_q = bool(
+                _CLAUSE_QUESTION_RE.search(clause)
+                or (sent_q and pos == len(subs) - 1)
+                or (next_clause and _CONFIRM_TAG_RE.match(next_clause))
+            )
+            records.append((clause, is_q))
+    return records
 
 
 def _clauses(lower: str) -> list[str]:
@@ -104,9 +132,11 @@ def _parse_bool_clause_directive(lower: str, on_re: re.Pattern[str], off_re: re.
     return None
 
 
-def _match_safe_clause(lower: str, pattern: re.Pattern[str]) -> bool:
-    """在子句级别安全匹配指令。"""
-    for clause in _clauses(lower):
+def _match_safe_clause(lower: str, pattern: re.Pattern[str], *, reject_questions: bool = False) -> bool:
+    """在子句级别安全匹配指令；授权类指令开启 reject_questions 后跳过问句与条件假设子句。"""
+    for clause, is_q in _clause_records(lower):
+        if reject_questions and is_q:
+            continue
         match = pattern.search(clause)
         if match and _is_real_directive(clause, match):
             return True
@@ -116,12 +146,15 @@ def _match_safe_clause(lower: str, pattern: re.Pattern[str]) -> bool:
 def _match_plan_approval(lower: str) -> str | None:
     """匹配批准计划的表达，杜绝“通过策略模式重构”误解锁。
 
-    返回 "explicit"（如“同意，按计划执行”）、"short"（仅“ok/确认/lgtm”等单词）或 None。
+    返回 "explicit"（如“同意，按计划执行”）、"short"（整条消息仅由短确认组成）或 None。
     """
-    # 短确认必须独占消息，不能把其他问题中的一个子句当成授权。
-    if _APPROVAL_STANDALONE_RE.fullmatch(lower):
-        return "short"
-    return "explicit" if _match_safe_clause(lower, _APPROVAL_EXPLICIT_RE) else None
+    records = _clause_records(lower)
+    if records and not any(is_q for _, is_q in records):
+        if (
+            not re.search(r"[?？]", lower) and _APPROVAL_STANDALONE_RE.fullmatch(lower)
+        ) or all(_APPROVAL_STANDALONE_RE.fullmatch(clause) for clause, _ in records):
+            return "short"
+    return "explicit" if _match_safe_clause(lower, _APPROVAL_EXPLICIT_RE, reject_questions=True) else None
 
 
 # Strip quoted examples before splitting on punctuation within a quotation.
@@ -154,19 +187,15 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
         "skipPlanReview": _match_safe_clause(lower, _SKIP_PLAN_REVIEW_RE),
         "allowTestWeakening": _match_safe_clause(lower, _ALLOW_TEST_WEAKENING_RE),
         "readOnlyOnly": _match_safe_clause(lower, _READONLY_RE),
-        "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE),
-        "unlockBreaker": _match_safe_clause(lower, _UNLOCK_BREAKER_RE),
+        "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE, reject_questions=True),
+        "unlockBreaker": _match_safe_clause(lower, _UNLOCK_BREAKER_RE, reject_questions=True),
         "isApproval": approval is not None,
         # 仅单词确认：只有存在待批准的 Plan 时才算批准（由 engine 结合会话状态判定）
         "shortApproval": approval == "short",
         "isReadOnlyPrompt": False,
     }
 
-    # 问句或讨论不能提供授权，即使某个子句本身恰好是肯定语句。
-    asking = bool(_AUTH_QUESTION_RE.search(lower))
-    if asking:
-        directives["unlockBreaker"] = False
-    if asking or directives["readOnlyOnly"] or directives["planRequested"]:
+    if directives["readOnlyOnly"] or directives["planRequested"]:
         directives["isApproval"] = directives["skipApproval"] = directives["shortApproval"] = False
 
     if re.search(r"(?:这次)?(?:不用|不要|关闭)重试|\bno\s+retry\b", lower):

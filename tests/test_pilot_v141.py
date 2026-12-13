@@ -564,6 +564,58 @@ class SupplementV141Tests(PilotCase):
                 self.assertTrue(is_lock_safe_command(cmd, {}), f"锁内应放行: {cmd}")
                 self.assertEqual(self.command(cmd)["decision"], "allow", cmd)
 
+    def test_specific_negative_constraints_do_not_trigger_read_only(self):
+        for i, text in enumerate((
+            "不要修改原有接口，帮我新增一个 v2 接口",
+            "修复登录校验：当用户拒绝批准时返回 403",
+            "先不要修改测试，只改实现",
+            "不要修改原有测试文件，帮我修复 parser 的 bug",
+            "do not modify the legacy API, add a v2 handler",
+        )):
+            with self.subTest(text=text):
+                self.cid = f"spec-neg-{i}"
+                self.turn(text)
+                self.assertFalse(self.state()["turnOverrides"]["readOnlyOnly"], text)
+                self.assertEqual(self.write_decision(), "allow", text)
+
+    def test_follow_up_question_does_not_cancel_explicit_authorization(self):
+        for text in (
+            "同意，按计划执行。顺便问下这个版本要不要打 tag？",
+            "approve the plan, can you also update README?",
+            "按计划执行，改完后可以顺便测一下性能吗？",
+        ):
+            with self.subTest(text=text):
+                self.locks(breaker=False)
+                self.turn(text)
+                self.assertTrue(self.state()["planApproved"], text)
+                self.assertEqual(self.write_decision(), "allow", text)
+        self.locks(plan=False)
+        self.turn("解除熔断，你能顺便看一下为什么刚才挂了吗？")
+        self.assertFalse(self.state()["circuitBreakerTripped"])
+        self.assertEqual(self.write_decision(), "allow")
+        # 紧跟的确认式追问或直接质疑该子句仍不得授权
+        for text in ("按计划执行，可以吗？", "解除熔断，行吗？", "同意，按计划执行？", "如果确认执行，会不会出问题？"):
+            with self.subTest(question=text):
+                self.locks()
+                self.turn(text)
+                self.assertTrue(self.state()["planLockActive"], text)
+                self.assertTrue(self.state()["circuitBreakerTripped"], text)
+
+    def test_multi_clause_short_confirmations_approve_pending_plan(self):
+        for text in ("OK，可以执行", "确认，开始吧", "同意，可以执行", "ok, proceed"):
+            with self.subTest(text=text):
+                self.locks(breaker=False)
+                self.turn(text)
+                self.assertTrue(self.state()["planApproved"], text)
+                self.assertEqual(self.write_decision(), "allow", text)
+        # 混合非确认子句仍不得视为批准
+        for text in ("OK，可以执行？", "确认，先别执行", "OK，帮我解释下"):
+            with self.subTest(blocked=text):
+                self.locks(breaker=False)
+                self.turn(text)
+                self.assertFalse(self.state()["planApproved"], text)
+                self.assertEqual(self.write_decision(), "deny", text)
+
     def test_whitespace_command_is_never_a_test(self):
         self.assertFalse(is_test_or_verify_command("   ", {"deliveryTestCmd": ""}))
         self.assertFalse(is_test_or_verify_command("\t\n", {}))
