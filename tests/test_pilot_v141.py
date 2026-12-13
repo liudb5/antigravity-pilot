@@ -996,3 +996,34 @@ class HealthCheckRegressionTests(ReconcileCase):
         self.assertIs(self.state()["lastTestPassed"], False)
         self.assertEqual(self.state()["consecutiveCmdFailures"], 1)
 
+    def test_delayed_third_failure_trips_breaker_like_immediate_result(self):
+        """第三次失败由 Stop 延迟回填确认时，熔断状态与下一次写入决策须与即时退出码一致。"""
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.cid = f"breaker-{late}"
+                self.save(deliveryTestGate=True, requiredChecks=["npm test"],
+                          circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
+                tp = self.root / f"breaker_{late}.jsonl"
+                self._append_jsonl(tp, [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
+                ])
+                self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+                self._edit(tp, "e1")
+                for i in (1, 2, 3):
+                    extra = {} if (late and i == 3) else {"exitCode": 1}
+                    self.command("npm test", "PostToolUse", f"c{i}", transcriptPath=str(tp), stepIdx=i, **extra)
+                    self._append_jsonl(tp, [
+                        {"step_index": i, "type": "GENERIC", "status": "DONE",
+                         "content": "Command exited with code 1.\n"},
+                    ])
+                stop = self._stop(tp)
+                state = self.state()
+                self.assertEqual(state["consecutiveCmdFailures"], 3)
+                self.assertTrue(state["circuitBreakerTripped"])
+                self.assertIn("熔断", stop.get("reason", ""))
+                self.assertEqual(self._edit(tp, "e2", "PreToolUse")["decision"], "force_ask")
+                trip_event = "Stop" if late else "PostToolUse"
+                self.assertTrue(any(row.get("action") == "circuit_breaker" and row.get("event") == trip_event
+                                    and row.get("conversationId") == self.cid
+                                    for row in read_audit(self.data)))
+

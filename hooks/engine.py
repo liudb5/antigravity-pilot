@@ -91,6 +91,37 @@ def _breaker_mode(config: dict[str, Any]) -> str:
     return mode if mode in ("force_ask", "deny", "off") else "force_ask"
 
 
+def _trip_breaker_if_needed(session: dict[str, Any], config: dict[str, Any]) -> bool:
+    """统一的熔断判定：即时结果与延迟回填结果共用，返回本次是否新触发熔断。"""
+    if _breaker_mode(config) == "off" or session.get("circuitBreakerTripped"):
+        return False
+    threshold = int(config.get("circuitBreakerThreshold") or 3)
+    if not (
+        int(session.get("consecutiveCmdFailures") or 0) >= threshold
+        or int(session.get("editFailCycles") or 0) >= threshold
+        or int(session.get("repeatedFailures") or 0) >= threshold
+    ):
+        return False
+    session["circuitBreakerTripped"] = True
+    session["breakerAskTriggered"] = False
+    session["breakerPrompted"] = False
+    session["pendingBreakerUnlockCallIds"] = []
+    return True
+
+
+def _audit_breaker_trip(
+    event: str, config: dict[str, Any], conv_id: Any, tool_name: str, data_dir: Path
+) -> None:
+    """记录熔断触发审计（即时与延迟回填路径共用同一文案）。"""
+    threshold = int(config.get("circuitBreakerThreshold") or 3)
+    trigger_msg = (
+        f"连续失败达到阈值 ({threshold})，已触发熔断（下次写操作将弹窗确认解锁）"
+        if _breaker_mode(config) == "force_ask"
+        else f"连续失败达到阈值 ({threshold})，已触发只读熔断锁"
+    )
+    append_audit(event, "circuit_breaker", trigger_msg, conv_id, tool_name, data_dir)
+
+
 def _plan_locked(session: dict[str, Any], config: dict[str, Any]) -> bool:
     return bool(config.get("planApprovalGuard", True) and session.get("planLockActive")
                 and not session.get("planApproved"))
@@ -338,10 +369,12 @@ def _handle_pre_invocation(
     transcript_path = resolve_transcript_path(payload)
     input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
+    breaker_triggered = False
 
     def _mutate(session: dict[str, Any]) -> bool:
-        nonlocal inject_steps
+        nonlocal inject_steps, breaker_triggered
         inject_steps = []
+        breaker_triggered = False
         last_invocation = session.get("lastInvocationNum")
         last_initial_steps = session.get("lastTurnInitialSteps")
         prev_model = str(session.get("lastModelName") or "").strip()
@@ -363,6 +396,8 @@ def _handle_pre_invocation(
         session_dirty = False
         if results.reconcile_pending(session, config, transcript_path):
             session_dirty = True
+            # 延迟回填的失败与即时失败一致参与熔断判定，避免新回合重置带走未结算的失败
+            breaker_triggered = _trip_breaker_if_needed(session, config)
 
         if model_name and model_name != prev_model:
             session["lastModelName"] = model_name
@@ -512,6 +547,8 @@ def _handle_pre_invocation(
         return session_dirty
 
     update_session(conv_id, _mutate, data_dir=data_dir)
+    if breaker_triggered:
+        _audit_breaker_trip("PreInvocation", config, conv_id, "", data_dir)
     return {"injectSteps": inject_steps, "terminationBehavior": ""} if inject_steps else {}
 
 
@@ -724,7 +761,6 @@ def _handle_post_tool_use(
     breaker_triggered = False
     breaker_unlocked = False
     weakening_recorded = False
-    threshold = int(config.get("circuitBreakerThreshold") or 3)
     is_write_action = (tool_name in FILE_WRITE_TOOLS) or (
         tool_name == "run_command" and not is_lock_safe_command(cmd_text, config)
     )
@@ -732,6 +768,8 @@ def _handle_post_tool_use(
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
         changed = results.reconcile_pending(session, config, transcript_path)
+        if changed and _trip_breaker_if_needed(session, config):
+            breaker_triggered = True
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
         if event_key:
@@ -868,19 +906,7 @@ def _handle_post_tool_use(
             )
             changed = True
 
-            if (
-                breaker_mode != "off"
-                and (
-                    session["consecutiveCmdFailures"] >= threshold
-                    or session["editFailCycles"] >= threshold
-                    or session["repeatedFailures"] >= threshold
-                )
-                and not session.get("circuitBreakerTripped")
-            ):
-                session["circuitBreakerTripped"] = True
-                session["breakerAskTriggered"] = False
-                session["breakerPrompted"] = False
-                session["pendingBreakerUnlockCallIds"] = []
+            if _trip_breaker_if_needed(session, config):
                 breaker_triggered = True
                 changed = True
 
@@ -907,19 +933,7 @@ def _handle_post_tool_use(
             data_dir,
         )
     if breaker_triggered:
-        trigger_msg = (
-            f"连续失败达到阈值 ({threshold})，已触发熔断（下次写操作将弹窗确认解锁）"
-            if breaker_mode == "force_ask"
-            else f"连续失败达到阈值 ({threshold})，已触发只读熔断锁"
-        )
-        append_audit(
-            "PostToolUse",
-            "circuit_breaker",
-            trigger_msg,
-            conv_id,
-            tool_name,
-            data_dir,
-        )
+        _audit_breaker_trip("PostToolUse", config, conv_id, tool_name, data_dir)
     return {}
 
 
@@ -952,13 +966,18 @@ def _handle_stop(
     )
     decision_payload: dict[str, Any] = {}
     audit_reason: str | None = None
+    breaker_triggered = False
 
     def _mutate(session: dict[str, Any]) -> bool:
-        nonlocal decision_payload, audit_reason
+        nonlocal decision_payload, audit_reason, breaker_triggered
         decision_payload = {}
         audit_reason = None
+        breaker_triggered = False
         # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
         reconciled = results.reconcile_pending(session, config, transcript_path)
+        # 回填出的失败与即时失败共用熔断判定，确保随后的熔断拉回与写锁生效
+        if reconciled and _trip_breaker_if_needed(session, config):
+            breaker_triggered = True
         overrides = session.get("turnOverrides") or {}
 
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。
@@ -1079,6 +1098,8 @@ def _handle_stop(
         return reconciled
 
     update_session(conv_id, _mutate, data_dir=data_dir)
+    if breaker_triggered:
+        _audit_breaker_trip("Stop", config, conv_id, "", data_dir)
     if audit_reason:
         append_audit("Stop", "continue", audit_reason, conv_id, "", data_dir)
     return decision_payload
