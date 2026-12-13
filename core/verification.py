@@ -201,12 +201,35 @@ def drop_pending_call(session: dict[str, Any], call_id: str, event_key: str = ""
 
 
 def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
-    """按调用独立入队；超出上限时淘汰最早的记录，其已绑定的步号仍保留为认领。"""
+    """按调用独立入队；超出上限时淘汰最早的记录，认领其步号并对当前版本未覆盖检查项保守置 unknown。"""
     queue = _queue(session)
     queue.append(item)
     queue.sort(key=lambda it: it["seq"])
     while len(queue) > MAX_PENDING_RECONCILES:
-        remember_claim(session, queue.pop(0).get("step"))
+        evicted = queue.pop(0)
+        remember_claim(session, evicted.get("step"))
+        session["pendingQueueOverflows"] = int(session.get("pendingQueueOverflows") or 0) + 1
+        if evicted.get("revision") != session["revision"]:
+            continue
+        # 当前版本被淘汰的调用若仍为对应检查项最新证据，宁可保守保持 unknown 要求重跑，绝不误放行
+        checks = session["checks"]
+        ev_rev, ev_seq = evicted["revision"], evicted["seq"]
+        ev_key = evicted["key"]
+        for k in item_keys(evicted):
+            if _superseded(session, k, ev_rev, ev_seq):
+                continue
+            entry = checks.get(k)
+            if isinstance(entry, dict):
+                if entry.get("status") == "passed":
+                    entry.update(revision=ev_rev, exitCode=None, status="unknown", seq=ev_seq)
+            elif k == ev_key and _reserve_slot(session, k):
+                checks[k] = {
+                    "name": evicted.get("label") or "",
+                    "revision": ev_rev,
+                    "exitCode": None,
+                    "status": "unknown",
+                    "seq": ev_seq,
+                }
 
 
 def remember_claim(session: dict[str, Any], step: Any) -> None:
@@ -308,6 +331,7 @@ def record(
     # result for the chain, resolved only by a full successful rerun.
     group = len(commands) > 1
     open_command = " && ".join(commands) if group else commands[0]
+    members_pairs = [[identity(part), command_label(part)] for part in original_commands] if group else []
 
     # 仅对可靠命令的 unknown 状态按调用独立入队，供后续日志落盘后逐条回填
     item: dict[str, Any] | None = None
@@ -330,7 +354,7 @@ def record(
             if floor is not None:
                 item["launchFloor"] = floor
         if group:
-            item["members"] = [[identity(part), command_label(part)] for part in original_commands]
+            item["members"] = members_pairs
 
     # A job started before a write cannot certify the new revision or erase newer evidence.
     if revision != session["revision"]:
@@ -338,32 +362,37 @@ def record(
         if item is not None:
             enqueue_pending(session, item)
         return
-    if group:
-        group_id = identity(open_command)
-        if status == "passed":
-            if not _superseded(session, group_id, revision, seq):
-                checks.pop(group_id, None)
-        else:
-            commands = [open_command]
-
-    for part in commands:
-        key = identity(part)
-        # 较早调用的最终回调晚于更新的调用到达时，绝不覆盖更新证据
-        if _superseded(session, key, revision, seq):
-            continue
-        old = checks.get(key, {})
-        if status == "unknown" and old.get("status") == "failed":
-            # 保留既有失败状态（含跨版本先前的失败提示）不被 unknown 覆盖；新一次重跑由队列在落盘后通过 settle 覆盖
-            continue
-        if not _reserve_slot(session, key):
-            break
-        checks[key] = {
-            "name": command_label(part),
-            "revision": revision,
-            "exitCode": code,
-            "status": status,
-            "seq": seq,
-        }
+    if status in ("passed", "failed"):
+        _apply_result(
+            session,
+            key=identity(open_command),
+            label=command_label(open_command),
+            revision=revision,
+            seq=seq,
+            status=status,
+            code=code,
+            members=members_pairs,
+        )
+    else:
+        target_parts = [open_command] if group else commands
+        for part in target_parts:
+            key = identity(part)
+            # 较早调用的回调晚于更新的调用到达时，绝不覆盖更新证据
+            if _superseded(session, key, revision, seq):
+                continue
+            old = checks.get(key, {})
+            if old.get("status") == "failed":
+                # 保留既有失败状态（含跨版本先前的失败提示）不被 unknown 覆盖；新一次重跑由队列在落盘后通过 settle 覆盖
+                continue
+            if not _reserve_slot(session, key):
+                break
+            checks[key] = {
+                "name": command_label(part),
+                "revision": revision,
+                "exitCode": code,
+                "status": status,
+                "seq": seq,
+            }
     if item is not None:
         enqueue_pending(session, item)
     session["lastTestCmd"] = session["sessionLastTestCmd"] = command_label(command)
@@ -382,19 +411,19 @@ def _superseded(session: dict[str, Any], key: str, revision: int, seq: int) -> b
     return newer_pending_covers(session, key, seq)
 
 
-def settle(
+def _apply_result(
     session: dict[str, Any],
-    item: dict[str, Any],
+    *,
+    key: str,
+    label: str,
+    revision: int,
+    seq: int,
     status: str,
     code: int | None,
-    config: dict[str, Any] | None = None,
+    members: list[list[str]] | tuple[list[str], ...] = (),
 ) -> None:
-    """把单条已从 transcript.jsonl 确认的调用结果写回检查项，遵守新证据优先规则（不跨版本伪造通过）。"""
-    if config is not None:
-        sync_requirements(session, config)
+    """即时回调与日志延迟回填共用的确定结果写回逻辑，统一遵守新证据优先与组合防复活规则。"""
     checks = session["checks"]
-    key, revision, seq = item["key"], item["revision"], item["seq"]
-    members = item.get("members") or []
     if status == "passed" and len(members) > 1:
         # 组合检查通过：占位记录仅在没有更新证据时移除，各成员逐一按新证据优先规则展开
         if not _superseded(session, key, revision, seq):
@@ -416,7 +445,7 @@ def settle(
         if isinstance(entry, dict) and entry.get("revision", -1) <= revision:
             # 同版本更新或新版本覆盖旧版本残留（旧版本调用不跨版本改写其他版本记录）
             if revision == session["revision"] or entry.get("revision") == revision:
-                entry.update(name=item.get("label") or entry.get("name") or "",
+                entry.update(name=label or entry.get("name") or "",
                              revision=revision, exitCode=code, status=status, seq=seq)
         elif entry is None and revision == session["revision"]:
             # 已被更晚组合通过弹出的占位记录：若全部成员均已有更新证据，不再复活过时的组合失败
@@ -424,6 +453,28 @@ def settle(
                 _superseded(session, m_key, revision, seq) for m_key, _ in members
             )) and _reserve_slot(session, key):
                 # 占位记录已被淘汰时仅为当前版本补建；旧版本调用的结果只用于认领与计数
-                checks[key] = {"name": item.get("label") or "", "revision": revision,
+                checks[key] = {"name": label, "revision": revision,
                                "exitCode": code, "status": status, "seq": seq}
+
+
+def settle(
+    session: dict[str, Any],
+    item: dict[str, Any],
+    status: str,
+    code: int | None,
+    config: dict[str, Any] | None = None,
+) -> None:
+    """把单条已从 transcript.jsonl 确认的调用结果写回检查项，遵守新证据优先规则（不跨版本伪造通过）。"""
+    if config is not None:
+        sync_requirements(session, config)
+    _apply_result(
+        session,
+        key=item["key"],
+        label=item.get("label") or "",
+        revision=item["revision"],
+        seq=item["seq"],
+        status=status,
+        code=code,
+        members=item.get("members") or (),
+    )
     _sync_verdict(session)

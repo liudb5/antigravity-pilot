@@ -23,10 +23,15 @@ def limited(error: str) -> bool:
     return bool(re.search(r"(?i)RESOURCE_EXHAUSTED|HTTP\s*429|rate limit|限流", error))
 
 
-def reset(session: dict) -> None:
+def reset_failures(session: dict) -> None:
+    """仅重置命令失败与循环计数，不清空重复修改跟踪状态（供历史结算流水重放使用）。"""
     session.update(lastFailureKey="", failureKind="", repeatedFailures=0,
-                   lastPatchKey="", repeatedPatches=0, editFailCycles=0,
-                   consecutiveCmdFailures=0)
+                   editFailCycles=0, consecutiveCmdFailures=0)
+
+
+def reset(session: dict) -> None:
+    reset_failures(session)
+    session.update(lastPatchKey="", repeatedPatches=0)
 
 
 def patch(session: dict, change: str) -> None:

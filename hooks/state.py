@@ -49,6 +49,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "checkSeq": 0,
     # 调用级待对账队列：每次结果未知的可靠调用独立一条，按 seq 顺序结算
     "pendingReconciles": [],
+    # 待对账队列超上限发生淘汰的次数（只读诊断计数，溢出时对应检查项保守保持 unknown）
+    "pendingQueueOverflows": 0,
     # 已被调用认领的 transcript 结果行步号，防止旧版本结果被新版本重跑复用
     "claimedSteps": [],
     # 最近一次计入失败计数 / 清零计数的调用序号，保证延迟回填按执行顺序计数
@@ -237,6 +239,9 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["calls"] = clean_calls
     else:
         session["calls"] = {}
+        session["stateRecovered"] = True
+    if session.get("pendingQueueOverflows", 0) < 0:
+        session["pendingQueueOverflows"] = 0
         session["stateRecovered"] = True
     raw_stats = session.get("hostPayloadStats")
     if isinstance(raw_stats, dict):

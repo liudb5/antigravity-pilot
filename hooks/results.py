@@ -271,8 +271,11 @@ def _replay_outcomes(
     log: list[dict[str, Any]],
     *,
     allow_untrip: bool,
-) -> None:
-    """按执行序号 seq 从头重放脱敏结算流水，精确还原每一步的验收结论、失败历史与熔断状态。"""
+) -> bool:
+    """按执行序号 seq 从头重放脱敏结算流水，精确还原失败历史与熔断状态，且不抹除重复修改计数。
+
+    返回流水最后一条是否达成整体验收通过（供调用方决定是否顺带清零 repeatedPatches）。
+    """
     was_tripped = bool(session.get("circuitBreakerTripped"))
     session.update(
         lastFailureKey="", failureKind="", repeatedFailures=0,
@@ -283,13 +286,17 @@ def _replay_outcomes(
     virtual_checks: dict[str, dict[str, Any]] = {}
     required = session.get("requiredChecks") or {}
     overflow = bool(session.get("checksOverflow"))
-    for rec in log:
+    latest_full_pass = False
+    for idx, rec in enumerate(log):
         _apply_virtual_check(virtual_checks, rec)
         seq = rec["seq"]
+        is_last = idx == len(log) - 1
         if not rec["ok"]:
             failure_tracker.apply_failed(session, rec["key"], rec["kind"], rec["test"], rec["dirty"])
             session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
             trip_breaker_if_needed(session, config)
+            if is_last:
+                latest_full_pass = False
         else:
             session["consecutiveCmdFailures"] = 0
             session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
@@ -299,9 +306,13 @@ def _replay_outcomes(
                     "checks": virtual_checks, "checksOverflow": overflow,
                 })
                 if v is True:
-                    failure_tracker.reset(session)
+                    # 历史重放仅清零失败计数，避免擦除其后发生的重复修改跟踪状态
+                    failure_tracker.reset_failures(session)
+                    if is_last:
+                        latest_full_pass = True
     if not allow_untrip and was_tripped:
         session["circuitBreakerTripped"] = True
+    return latest_full_pass
 
 
 def account_outcome(
@@ -366,7 +377,11 @@ def account_outcome(
     if trimmed:
         del log[:-64]
     # 乱序插入且未裁剪流水时允许纠正因中间通过迟到造成的假阳性误熔断
-    _replay_outcomes(session, config, log, allow_untrip=(not in_order and not trimmed))
+    latest_full_pass = _replay_outcomes(session, config, log, allow_untrip=(not in_order and not trimmed))
+    # 仅当本次新到达的结果本身是当前版本的最新通过且整体验收通过时，才顺带清零重复修改计数
+    if (latest_full_pass and entry["ok"] and log and log[-1]["seq"] == seq
+            and revision == session.get("revision")):
+        failure_tracker.reset(session)
 
 
 def breaker_mode(config: dict[str, Any] | None) -> str:
