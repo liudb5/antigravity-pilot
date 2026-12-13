@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-pilot",
   "displayName": "AGY Pilot",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Track tests per revision, review weakened assertions and recover from repeated failures. Local routing, privacy checks and a built-in delivery panel.",
   "logo": "assets/logo.svg",
   "author": {

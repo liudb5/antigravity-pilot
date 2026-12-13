@@ -74,6 +74,6 @@ python scripts\pilot_cli.py --privacy-audit
 
 ## 更新、卸载与验证
 
-在源码根目录运行 `python3 scripts/package.py` 打包，再运行 `python3 scripts/verify_package.py` 验证散列和解压后的入口。已安装 `agy` 时，可在分发包所在目录运行 `agy plugin validate --strict ./agy-pilot-v1.4.0.zip`。详细步骤见[验收指南](docs/validation.md)。
+在源码根目录运行 `python3 scripts/package.py` 打包，再运行 `python3 scripts/verify_package.py` 验证散列和解压后的入口。已安装 `agy` 时，可在分发包所在目录运行 `agy plugin validate --strict ./agy-pilot-v1.4.1.zip`。详细步骤见[验收指南](docs/validation.md)。
 
 通过安装脚本安装的副本，可从原始源码或解压目录运行 `bash scripts/install.sh --uninstall` 或 `.\scripts\install.ps1 -Uninstall` 卸载。单个会话的 Pilot 数据可在卸载前从面板清理。卸载时保留全局配置和会话数据。
