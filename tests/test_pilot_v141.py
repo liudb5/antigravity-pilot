@@ -1572,3 +1572,249 @@ class AccountingAndRecoveryTests(QueueCase):
             self.assertTrue(report["recovered"])
             self.assertEqual(report["checks"][0]["status"], "unknown")
             self.assertEqual(self.state()["pendingReconciles"], [])
+
+
+class RandomizedDifferentialTests(unittest.TestCase):
+    """固定随机种子的差分测试门禁：同步即时基准 vs 延迟/乱序/集中回填/双回调/后台任务。"""
+
+    def _run_trial(self, seed: int, multi: bool) -> None:
+        import random  # noqa: PLC0415
+
+        rng = random.Random(seed)
+        required = ["npm run lint", "npm test"] if multi else ["npm test"]
+        cmds = ["npm run lint", "npm test", "npm run lint && npm test"] if multi else ["npm test"]
+        modes = (
+            "immediate",
+            "delayed_id",
+            "delayed_step",
+            "running_then_final",
+            "missing_step",
+            "bg_with_step",
+            "bg_missing_step",
+        )
+        ops: list[tuple] = [("edit",)]
+        for _ in range(rng.randint(4, 6)):
+            if rng.random() < 0.22:
+                ops.append(("edit",))
+            else:
+                cmd = rng.choice(cmds)
+                actual = cmd + rng.choice(["", " >/dev/null", " 2>&1"]) if "&&" not in cmd else cmd
+                ops.append(("run", actual, rng.choice([0, 1]), rng.choice(modes)))
+
+        def capture(data_dir: Path) -> dict:
+            st = load_session("demo", data_dir)
+            rep = build_verification_report("demo", data_dir)
+            active = {
+                r["name"]: (r["status"], r["exitCode"])
+                for r in rep["checks"]
+                if r["status"] in ("passed", "failed", "unknown")
+            }
+            return {
+                "passed": rep["passed"],
+                "active_checks": active,
+                "consecutive": st["consecutiveCmdFailures"],
+                "cycles": st["editFailCycles"],
+                "repeated": st["repeatedFailures"],
+                "tripped": st["circuitBreakerTripped"],
+                "pending": len(st["pendingReconciles"]),
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = dict(deliveryTestGate=True, requiredChecks=required,
+                       circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
+            # 1. 同步即时基准
+            ref_data, ref_tp = root / "ref_data", root / "ref.jsonl"
+            save_config(cfg, ref_data)
+            ref_tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "fix"}) + "\n", encoding="utf-8")
+            process_hook_event(dict(hookEventName="PreInvocation", conversationId="demo",
+                                    cwd=str(root), transcriptPath=str(ref_tp), lastUserInput="fix"), ref_data)
+            step = 0
+            for idx, op in enumerate(ops, 1):
+                step += 2
+                if op[0] == "edit":
+                    process_hook_event(dict(
+                        hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                        transcriptPath=str(ref_tp), stepIdx=step,
+                        toolCall={"name": "edit_file", "id": f"e{idx}", "args": {"Path": str(root / "app.ts")}},
+                    ), ref_data)
+                else:
+                    _, actual, code, _ = op
+                    tc = {"name": "run_command", "id": f"c{idx}", "args": {"CommandLine": actual}}
+                    process_hook_event(dict(hookEventName="PreToolUse", conversationId="demo", cwd=str(root),
+                                            transcriptPath=str(ref_tp), toolCall=tc), ref_data)
+                    process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                            transcriptPath=str(ref_tp), toolCall=tc, stepIdx=step, exitCode=code), ref_data)
+            process_hook_event(dict(hookEventName="Stop", conversationId="demo", cwd=str(root),
+                                    transcriptPath=str(ref_tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), ref_data)
+            ref = capture(ref_data)
+
+            # 2. 异步、乱序、混合回调与后台任务扰动运行
+            alt_data, alt_tp = root / "alt_data", root / "alt.jsonl"
+            save_config(cfg, alt_data)
+
+            def append(rec: dict) -> None:
+                with alt_tp.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps(rec) + "\n")
+
+            append({"step_index": 0, "type": "USER_INPUT", "content": "fix"})
+            process_hook_event(dict(hookEventName="PreInvocation", conversationId="demo",
+                                    cwd=str(root), transcriptPath=str(alt_tp), lastUserInput="fix"), alt_data)
+            deliveries: list[tuple[str, dict]] = []
+            step = 0
+
+            def flush(all_now: bool) -> None:
+                nonlocal step
+                if not deliveries:
+                    return
+                if all_now:
+                    rng.shuffle(deliveries)
+                    batch, deliveries[:] = list(deliveries), []
+                else:
+                    batch = [deliveries.pop(rng.randrange(len(deliveries)))
+                             for _ in range(rng.randint(0, min(2, len(deliveries))))]
+                for kind, item in batch:
+                    if kind == "log":
+                        if item.get("type") == "SYSTEM_MESSAGE":
+                            step += 1
+                            item = {**item, "step_index": step}
+                        append(item)
+                    else:
+                        process_hook_event(item, alt_data)
+                if batch and not all_now and rng.random() < 0.5:
+                    process_hook_event(dict(
+                        hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                        transcriptPath=str(alt_tp),
+                        toolCall={"name": "view_file", "id": f"v{rng.randrange(10**9)}",
+                                  "args": {"Path": str(root / "app.ts")}},
+                    ), alt_data)
+
+            for idx, op in enumerate(ops, 1):
+                if op[0] == "edit":
+                    step += 2
+                    process_hook_event(dict(
+                        hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                        transcriptPath=str(alt_tp), stepIdx=step,
+                        toolCall={"name": "edit_file", "id": f"e{idx}", "args": {"Path": str(root / "app.ts")}},
+                    ), alt_data)
+                    append({"step_index": step, "type": "GENERIC", "status": "DONE", "content": "Edited."})
+                else:
+                    _, actual, code, mode = op
+                    pidx, ridx = step + 1, step + 2
+                    step = ridx
+                    tc = {"name": "run_command", "id": f"c{idx}", "args": {"CommandLine": actual}}
+                    process_hook_event(dict(hookEventName="PreToolUse", conversationId="demo", cwd=str(root),
+                                            transcriptPath=str(alt_tp), toolCall=tc), alt_data)
+                    append({"step_index": pidx, "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(actual)}}]})
+                    if mode == "immediate":
+                        process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx, exitCode=code), alt_data)
+                        append({"step_index": ridx, "type": "GENERIC", "status": "DONE",
+                                "tool_call_id": f"c{idx}", "content": f"Command exited with code {code}.\n"})
+                    elif mode in ("delayed_id", "delayed_step"):
+                        process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx), alt_data)
+                        rec = {"step_index": ridx, "type": "GENERIC", "status": "DONE",
+                               "content": f"Command exited with code {code}.\n"}
+                        if mode == "delayed_id":
+                            rec["tool_call_id"] = f"c{idx}"
+                        deliveries.append(("log", rec))
+                    elif mode == "running_then_final":
+                        process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx, status="RUNNING"), alt_data)
+                        deliveries.append(("log", {"step_index": ridx, "type": "GENERIC", "status": "DONE",
+                                                   "tool_call_id": f"c{idx}", "content": f"Command exited with code {code}.\n"}))
+                        deliveries.append(("final", dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                         transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx,
+                                                         status="DONE", exitCode=code)))
+                    elif mode in ("bg_with_step", "bg_missing_step"):
+                        task_id = f"demo/task-{idx}"
+                        run_row = {"step_index": ridx, "type": "GENERIC", "status": "RUNNING",
+                                   "content": f"Tool is running as a background task with task id: {task_id}\n"}
+                        if mode == "bg_with_step":
+                            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                    transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx, status="RUNNING"), alt_data)
+                        if rng.random() < 0.5:
+                            append(run_row)
+                        else:
+                            deliveries.append(("log", run_row))
+                        if mode == "bg_missing_step":
+                            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                    transcriptPath=str(alt_tp), toolCall=tc), alt_data)
+                        deliveries.append(("log", {"type": "SYSTEM_MESSAGE",
+                                                   "content": f'Task id "{task_id}" finished with result:\n'
+                                                              f'Command exited with code {code}.\n'}))
+                    else:  # missing_step
+                        process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                                transcriptPath=str(alt_tp), toolCall=tc), alt_data)
+                        deliveries.append(("log", {"step_index": ridx, "type": "GENERIC", "status": "DONE",
+                                                   "content": f"Command exited with code {code}.\n"}))
+                flush(False)
+
+            flush(True)
+            process_hook_event(dict(hookEventName="Stop", conversationId="demo", cwd=str(root),
+                                    transcriptPath=str(alt_tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), alt_data)
+            alt = capture(alt_data)
+            self.assertEqual(alt, ref, f"seed={seed} multi={multi} ops={ops}")
+
+    def test_differential_async_and_out_of_order_matches_immediate_reference(self):
+        """固定种子运行 120 组随机单/多检查序列，断言延迟与乱序结果和即时基准严格一致。"""
+        for seed in range(60):
+            for multi in (False, True):
+                with self.subTest(seed=seed, multi=multi):
+                    self._run_trial(seed, multi)
+
+    def test_stale_chain_failure_does_not_revive_after_newer_chain_pass(self):
+        """差分测试发现：较晚组合检查通过弹出占位后，较早组合失败迟到不得复活占位导致误判失败。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, tp = root / "data", root / "t.jsonl"
+            save_config(dict(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"],
+                             circuitBreakerThreshold=3, circuitBreakerMode="force_ask"), data)
+            tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "fix"}) + "\n", encoding="utf-8")
+            process_hook_event(dict(hookEventName="PreInvocation", conversationId="demo",
+                                    cwd=str(root), transcriptPath=str(tp), lastUserInput="fix"), data)
+            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                    transcriptPath=str(tp), stepIdx=2,
+                                    toolCall={"name": "edit_file", "id": "e1", "args": {"Path": str(root / "app.ts")}}), data)
+            tc1 = {"name": "run_command", "id": "c1", "args": {"CommandLine": "npm run lint && npm test"}}
+            tc2 = {"name": "run_command", "id": "c2", "args": {"CommandLine": "npm run lint && npm test"}}
+            process_hook_event(dict(hookEventName="PreToolUse", conversationId="demo", cwd=str(root), transcriptPath=str(tp), toolCall=tc1), data)
+            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root), transcriptPath=str(tp), toolCall=tc1, stepIdx=4), data)
+            process_hook_event(dict(hookEventName="PreToolUse", conversationId="demo", cwd=str(root), transcriptPath=str(tp), toolCall=tc2), data)
+            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root), transcriptPath=str(tp), toolCall=tc2, stepIdx=6, exitCode=0), data)
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"step_index": 4, "type": "GENERIC", "status": "DONE",
+                                     "tool_call_id": "c1", "content": "Command exited with code 1.\n"}) + "\n")
+            stop = process_hook_event(dict(hookEventName="Stop", conversationId="demo", cwd=str(root),
+                                           transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), data)
+            self.assertEqual(stop, {})
+            self.assertIs(build_verification_report("demo", data)["passed"], True)
+
+    def test_background_completion_flushed_before_running_row_still_reconciles(self):
+        """差分测试发现：后台任务完成通知先于 RUNNING 行写入日志时，倒序扫描仍应完整匹配退出码。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, tp = root / "data", root / "t.jsonl"
+            save_config(dict(deliveryTestGate=True, requiredChecks=["npm test"],
+                             circuitBreakerThreshold=3, circuitBreakerMode="force_ask"), data)
+            tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "fix"}) + "\n", encoding="utf-8")
+            process_hook_event(dict(hookEventName="PreInvocation", conversationId="demo",
+                                    cwd=str(root), transcriptPath=str(tp), lastUserInput="fix"), data)
+            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
+                                    transcriptPath=str(tp), stepIdx=2,
+                                    toolCall={"name": "edit_file", "id": "e1", "args": {"Path": str(root / "app.ts")}}), data)
+            tc = {"name": "run_command", "id": "c4", "args": {"CommandLine": "npm test"}}
+            process_hook_event(dict(hookEventName="PreToolUse", conversationId="demo", cwd=str(root), transcriptPath=str(tp), toolCall=tc), data)
+            process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root), transcriptPath=str(tp), toolCall=tc, stepIdx=4, status="RUNNING"), data)
+            # 先写 SYSTEM_MESSAGE，后写 RUNNING 行
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"step_index": 5, "type": "SYSTEM_MESSAGE",
+                                     "content": 'Task id "demo/task-4" finished with result:\nCommand exited with code 0.\n'}) + "\n")
+                fp.write(json.dumps({"step_index": 4, "type": "GENERIC", "status": "RUNNING",
+                                     "content": "Tool is running as a background task with task id: demo/task-4\n"}) + "\n")
+            stop = process_hook_event(dict(hookEventName="Stop", conversationId="demo", cwd=str(root),
+                                           transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), data)
+            self.assertEqual(stop, {})
+            self.assertIs(build_verification_report("demo", data)["passed"], True)

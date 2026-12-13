@@ -189,6 +189,7 @@ def finish_command(
         )
     if error and not readonly:
         label = command_label(" && ".join(parts)) if parts else command_label(cmd)
+        open_cmd = " && ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
         dirty = bool(
             session.get("dirtySinceLastTest")
             or session.get("turnSourceEdited")
@@ -198,46 +199,90 @@ def finish_command(
             session,
             config,
             seq=seq,
+            revision=revision,
             ok=False,
             command=label,
             error=error,
             test=bool(parts),
-            all_passed=False,
             dirty=dirty,
+            check_key=verification.identity(open_cmd) if open_cmd else "",
+            member_keys=[verification.identity(p) for p in parts] if len(parts) > 1 else [],
         )
     elif not error and reliable and status == "passed" and not readonly:
         label = command_label(" && ".join(parts)) if parts else command_label(cmd)
-        all_passed = False
-        if parts:
-            passed_keys = [verification.identity(p) for p in parts]
-            clear_keys = [verification.identity(" && ".join(parts))] if len(parts) > 1 else ()
-            all_passed = verification.verdict_as_of(
-                session, revision, seq, passed_keys, clear_keys=clear_keys
-            ) is True
+        open_cmd = " && ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
         account_outcome(
             session,
             config,
             seq=seq,
+            revision=revision,
             ok=True,
             command=label,
             test=bool(parts),
-            all_passed=all_passed,
             dirty=False,
+            check_key=verification.identity(open_cmd) if open_cmd else "",
+            member_keys=[verification.identity(p) for p in parts] if len(parts) > 1 else [],
         )
 
 
-def _apply_outcome_step(session: dict[str, Any], config: dict[str, Any] | None, entry: dict[str, Any]) -> None:
-    """按单条脱敏结算记录推进失败统计与熔断判定。"""
-    seq = entry["seq"]
-    if not entry["ok"]:
-        failure_tracker.apply_failed(session, entry["key"], entry["kind"], entry["test"], entry["dirty"])
-        session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
-        trip_breaker_if_needed(session, config)
+def _apply_virtual_check(virtual_checks: dict[str, dict[str, Any]], rec: dict[str, Any]) -> None:
+    """在重放虚拟快照上应用单条脱敏结算结果，与 record() 规则同构。"""
+    ckey = rec.get("ckey") or ""
+    if not rec["test"] or not ckey:
+        return
+    mkeys = rec.get("mkeys") or []
+    rev, seq = rec["rev"], rec["seq"]
+    if rec["ok"] and len(mkeys) > 1:
+        virtual_checks.pop(ckey, None)
+        for mk in mkeys:
+            virtual_checks[mk] = {"name": mk, "revision": rev, "exitCode": 0, "status": "passed", "seq": seq}
     else:
-        session["consecutiveCmdFailures"] = 0
-        session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
-        if entry["test"] and entry["allPassed"]:
-            failure_tracker.reset(session)
+        virtual_checks[ckey] = {
+            "name": ckey,
+            "revision": rev,
+            "exitCode": 0 if rec["ok"] else 1,
+            "status": "passed" if rec["ok"] else "failed",
+            "seq": seq,
+        }
+
+
+def _replay_outcomes(
+    session: dict[str, Any],
+    config: dict[str, Any] | None,
+    log: list[dict[str, Any]],
+    *,
+    allow_untrip: bool,
+) -> None:
+    """按执行序号 seq 从头重放脱敏结算流水，精确还原每一步的验收结论、失败历史与熔断状态。"""
+    was_tripped = bool(session.get("circuitBreakerTripped"))
+    session.update(
+        lastFailureKey="", failureKind="", repeatedFailures=0,
+        editFailCycles=0, consecutiveCmdFailures=0, lastFailSeq=0, lastPassSeq=0,
+    )
+    if allow_untrip and not session.get("breakerAskTriggered"):
+        session["circuitBreakerTripped"] = False
+    virtual_checks: dict[str, dict[str, Any]] = {}
+    required = session.get("requiredChecks") or {}
+    overflow = bool(session.get("checksOverflow"))
+    for rec in log:
+        _apply_virtual_check(virtual_checks, rec)
+        seq = rec["seq"]
+        if not rec["ok"]:
+            failure_tracker.apply_failed(session, rec["key"], rec["kind"], rec["test"], rec["dirty"])
+            session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
+            trip_breaker_if_needed(session, config)
+        else:
+            session["consecutiveCmdFailures"] = 0
+            session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
+            if rec["test"]:
+                v = verification.verdict({
+                    "revision": rec["rev"], "requiredChecks": required,
+                    "checks": virtual_checks, "checksOverflow": overflow,
+                })
+                if v is True:
+                    failure_tracker.reset(session)
+    if not allow_untrip and was_tripped:
+        session["circuitBreakerTripped"] = True
 
 
 def account_outcome(
@@ -245,44 +290,64 @@ def account_outcome(
     config: dict[str, Any] | None,
     *,
     seq: int,
+    revision: int,
     ok: bool,
     command: str,
     error: str = "",
     test: bool = False,
-    all_passed: bool = False,
     dirty: bool = False,
+    check_key: str = "",
+    member_keys: list[str] | tuple[str, ...] = (),
 ) -> None:
     """即时结果与延迟回填共用的失败/通过统计入口。
 
-    顺序到达时直接增量更新（兼容旧会话与单测预置计数）；乱序迟到时按 seq 升序重放
-    outcomeLog，确保任意到达顺序得到与逐条即时返回一致的失败计数与熔断结论。
+    记录脱敏结算流水 outcomeLog 并按 seq 顺序重放，使任意到达顺序、集中回填或
+    混合回调都得到与逐条即时返回一致的失败计数与熔断结论；若会话存在无流水的
+    外部预置计数（兼容旧会话与单测手动预置），则退回顺序增量更新。
     """
     if ok:
-        entry = {"seq": seq, "ok": True, "key": "", "kind": "",
-                 "test": bool(test), "allPassed": bool(all_passed), "dirty": False}
+        entry = {
+            "seq": seq, "rev": revision, "ok": True, "key": "", "kind": "",
+            "test": bool(test), "dirty": False,
+            "ckey": check_key[:64], "mkeys": [mk[:64] for mk in member_keys],
+        }
     else:
         key, kind = failure_tracker.signature(command, error, bool(test))
-        entry = {"seq": seq, "ok": False, "key": key, "kind": kind,
-                 "test": bool(test), "allPassed": False, "dirty": bool(dirty)}
+        entry = {
+            "seq": seq, "rev": revision, "ok": False, "key": key, "kind": kind,
+            "test": bool(test), "dirty": bool(dirty),
+            "ckey": check_key[:64], "mkeys": [mk[:64] for mk in member_keys],
+        }
     log = session.get("outcomeLog")
     if not isinstance(log, list):
         log = session["outcomeLog"] = []
-    # 同 seq 去重；判断是否为严格顺序追加
+    # 若旧会话或单测在无流水时手动预置了失败计数/熔断锁，走增量分支避免抹掉预置状态
+    if not log and (
+        int(session.get("consecutiveCmdFailures") or 0) > 0
+        or int(session.get("editFailCycles") or 0) > 0
+        or int(session.get("repeatedFailures") or 0) > 0
+        or bool(session.get("circuitBreakerTripped"))
+    ):
+        if not entry["ok"]:
+            failure_tracker.apply_failed(session, entry["key"], entry["kind"], entry["test"], entry["dirty"])
+            session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
+            trip_breaker_if_needed(session, config)
+        else:
+            session["consecutiveCmdFailures"] = 0
+            session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
+            if entry["test"] and session.get("lastTestPassed") is True:
+                failure_tracker.reset(session)
+        return
     log[:] = [rec for rec in log if rec.get("seq") != seq]
     in_order = not log or seq > log[-1]["seq"]
     log.append(entry)
     if not in_order:
         log.sort(key=lambda rec: rec["seq"])
-    if len(log) > 64:
+    trimmed = len(log) > 64
+    if trimmed:
         del log[:-64]
-    if in_order:
-        _apply_outcome_step(session, config, entry)
-        return
-    # 乱序迟到：按执行顺序从头重放失败计数与熔断判定
-    session.update(lastFailureKey="", failureKind="", repeatedFailures=0,
-                   editFailCycles=0, consecutiveCmdFailures=0, lastFailSeq=0, lastPassSeq=0)
-    for rec in log:
-        _apply_outcome_step(session, config, rec)
+    # 乱序插入且未裁剪流水时允许纠正因中间通过迟到造成的假阳性误熔断
+    _replay_outcomes(session, config, log, allow_untrip=(not in_order and not trimmed))
 
 
 def breaker_mode(config: dict[str, Any] | None) -> str:
@@ -371,6 +436,8 @@ def reconcile_pending(
         changed = True
         if not update_failures:
             continue
+        members = item.get("members") or []
+        mkeys = [m[0] for m in members] if len(members) > 1 else []
         if status == "failed":
             dirty = bool(
                 session.get("dirtySinceLastTest")
@@ -381,28 +448,26 @@ def reconcile_pending(
                 session,
                 config,
                 seq=item["seq"],
+                revision=item["revision"],
                 ok=False,
                 command=str(item.get("label") or ""),
                 error=err or f"exit status {code}",
                 test=True,
-                all_passed=False,
                 dirty=dirty,
+                check_key=item["key"],
+                member_keys=mkeys,
             )
         else:
-            members = item.get("members") or []
-            passed_keys = [m[0] for m in members] if len(members) > 1 else [item["key"]]
-            clear_keys = [item["key"]] if len(members) > 1 else ()
-            all_passed = verification.verdict_as_of(
-                session, item["revision"], item["seq"], passed_keys, clear_keys=clear_keys
-            ) is True
             account_outcome(
                 session,
                 config,
                 seq=item["seq"],
+                revision=item["revision"],
                 ok=True,
                 command=str(item.get("label") or ""),
                 test=True,
-                all_passed=all_passed,
                 dirty=False,
+                check_key=item["key"],
+                member_keys=mkeys,
             )
     return changed

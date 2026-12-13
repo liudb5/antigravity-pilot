@@ -319,6 +319,7 @@ def lookup_evidence(
     """
     bg_results: dict[str, tuple[int | None, str]] = {}
     scanned: list[dict[str, Any]] = []
+    deferred_hit: tuple[dict[str, Any], int | None] | None = None
     for rec in _iter_tail_records(path):
         rec_type = str(rec.get("type", "")).upper()
         if rec_type == "SYSTEM_MESSAGE":
@@ -330,9 +331,9 @@ def lookup_evidence(
                     rec_idx if type(rec_idx) is int else None,
                     sys_content,
                 )
-        if cmd_hash:
+        if cmd_hash and deferred_hit is None:
             scanned.append(rec)
-        if rec_type in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
+        if deferred_hit is not None or rec_type in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
             continue
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
         if actual_id and call_id:
@@ -341,7 +342,18 @@ def lookup_evidence(
         elif step is None or rec.get("step_index") != step:
             continue
         rec_step = rec.get("step_index")
-        return (*_extract_result_from_record(rec, bg_results), rec_step if type(rec_step) is int else None)
+        matched_step = rec_step if type(rec_step) is int else None
+        err, code = _extract_result_from_record(rec, bg_results)
+        # 若命中后台任务 RUNNING 行但暂未在更晚位置见到完成通知，继续扫完尾部以防完成通知先于 RUNNING 落盘
+        if not err and code is None and str(rec.get("status") or "").upper() in (
+            "RUNNING", "PENDING", "QUEUED", "IN_PROGRESS"
+        ):
+            deferred_hit = (rec, matched_step)
+            continue
+        return err, code, matched_step
+
+    if deferred_hit is not None:
+        return (*_extract_result_from_record(deferred_hit[0], bg_results), deferred_hit[1])
 
     if not cmd_hash or not scanned:
         return "", None, None

@@ -237,8 +237,13 @@ def item_keys(item: dict[str, Any]) -> list[str]:
 
 
 def newer_pending_covers(session: dict[str, Any], key: str, seq: int) -> bool:
-    """是否存在覆盖该检查项且执行更晚的未结算调用。"""
-    return any(item["seq"] > seq and key in item_keys(item) for item in _queue(session))
+    """是否存在直接指向该检查项且执行更晚的未结算调用。
+
+    仅比较 item["key"]（不拿组合检查的 members 去阻塞较早单项写入自身键）：
+    组合检查若后续通过会按更大 seq 覆盖成员，若后续失败则只更新组合占位键，
+    不应让更早的单项结果永久卡在 unknown。
+    """
+    return any(item["seq"] > seq and item["key"] == key for item in _queue(session))
 
 
 def _sync_verdict(session: dict[str, Any]) -> bool | None:
@@ -413,40 +418,12 @@ def settle(
             if revision == session["revision"] or entry.get("revision") == revision:
                 entry.update(name=item.get("label") or entry.get("name") or "",
                              revision=revision, exitCode=code, status=status, seq=seq)
-        elif entry is None and revision == session["revision"] and _reserve_slot(session, key):
-            # 占位记录已被淘汰时仅为当前版本补建；旧版本调用的结果只用于认领与计数
-            checks[key] = {"name": item.get("label") or "", "revision": revision,
-                           "exitCode": code, "status": status, "seq": seq}
+        elif entry is None and revision == session["revision"]:
+            # 已被更晚组合通过弹出的占位记录：若全部成员均已有更新证据，不再复活过时的组合失败
+            if not (status == "failed" and len(members) > 1 and all(
+                _superseded(session, m_key, revision, seq) for m_key, _ in members
+            )) and _reserve_slot(session, key):
+                # 占位记录已被淘汰时仅为当前版本补建；旧版本调用的结果只用于认领与计数
+                checks[key] = {"name": item.get("label") or "", "revision": revision,
+                               "exitCode": code, "status": status, "seq": seq}
     _sync_verdict(session)
-
-
-def verdict_as_of(
-    session: dict[str, Any],
-    revision: int,
-    seq: int,
-    passed_keys: list[str],
-    clear_keys: list[str] | tuple[str, ...] = (),
-) -> bool | None:
-    """计算“在调用 seq 通过那一刻”版本 revision 的验收结论，不受更晚未结算调用压制展示表的影响。"""
-    virtual_checks: dict[str, dict[str, Any]] = {}
-    clear_set = set(clear_keys)
-    for k, entry in (session.get("checks") or {}).items():
-        if k in clear_set or not isinstance(entry, dict):
-            continue
-        e_rev = entry.get("revision", -1)
-        e_seq = entry.get("seq")
-        # 跳过更晚版本，或同版本内更晚尚未落盘的 unknown 占位（在 seq 那一刻尚未发生）
-        if e_rev > revision:
-            continue
-        if e_rev == revision and entry.get("status") == "unknown" and type(e_seq) is int and e_seq > seq:
-            continue
-        virtual_checks[k] = dict(entry)
-    for k in passed_keys:
-        virtual_checks[k] = {"name": k, "revision": revision, "exitCode": 0, "status": "passed", "seq": seq}
-    virtual_session = {
-        "revision": revision,
-        "requiredChecks": session.get("requiredChecks") or {},
-        "checks": virtual_checks,
-        "checksOverflow": bool(session.get("checksOverflow")),
-    }
-    return verdict(virtual_session)

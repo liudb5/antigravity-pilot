@@ -472,14 +472,17 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     raw_outcomes = session.get("outcomeLog") or []
     clean_outcomes: list[dict[str, Any]] = []
     for rec in raw_outcomes:
-        if (isinstance(rec, dict) and type(rec.get("seq")) is int and type(rec.get("ok")) is bool
-                and isinstance(rec.get("key"), str) and isinstance(rec.get("kind"), str)
-                and type(rec.get("test")) is bool and type(rec.get("allPassed")) is bool
-                and type(rec.get("dirty")) is bool):
+        if (isinstance(rec, dict) and type(rec.get("seq")) is int and type(rec.get("rev")) is int
+                and type(rec.get("ok")) is bool and isinstance(rec.get("key"), str)
+                and isinstance(rec.get("kind"), str) and type(rec.get("test")) is bool
+                and type(rec.get("dirty")) is bool and isinstance(rec.get("ckey"), str)
+                and isinstance(rec.get("mkeys"), list)
+                and all(isinstance(mk, str) for mk in rec["mkeys"])):
             clean_outcomes.append({
-                "seq": rec["seq"], "ok": rec["ok"], "key": rec["key"][:64],
-                "kind": rec["kind"][:32], "test": rec["test"],
-                "allPassed": rec["allPassed"], "dirty": rec["dirty"],
+                "seq": rec["seq"], "rev": rec["rev"], "ok": rec["ok"],
+                "key": rec["key"][:64], "kind": rec["kind"][:32], "test": rec["test"],
+                "dirty": rec["dirty"], "ckey": rec["ckey"][:64],
+                "mkeys": [mk[:64] for mk in rec["mkeys"][:32]],
             })
         else:
             session["stateRecovered"] = True
