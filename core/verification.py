@@ -533,39 +533,82 @@ def settle(
     _sync_verdict(session)
 
 
+def apply_settled_failure(
+    session: dict[str, Any],
+    *,
+    key: str,
+    label: str,
+    revision: int,
+    seq: int,
+    code: int | None,
+    config: dict[str, Any] | None = None,
+) -> None:
+    """按已脱敏检查键写入冲突终态的失败结果，不依赖终态回调重复携带原始命令参数。"""
+    if config is not None:
+        sync_requirements(session, config)
+    if not key:
+        return
+    _apply_result(
+        session,
+        key=key,
+        label=command_label(label),
+        revision=revision,
+        seq=seq,
+        status="failed",
+        code=code,
+        members=(),
+    )
+    _sync_verdict(session)
+
+
 def revoke_pass(
     session: dict[str, Any],
-    commands: list[str],
+    *,
+    check_key: str,
+    member_keys: list[str] | tuple[str, ...] = (),
     revision: int,
     seq: int,
     config: dict[str, Any] | None = None,
-    *,
     fallback_chain_pass: dict[str, int] | None = None,
-    scope_commands: list[str] | None = None,
+    restore_failure: dict[str, Any] | None = None,
 ) -> None:
-    """撤销指定 (revision, seq) 曾认证的通过结果（仅影响同版本同序号条目，不覆盖更新证据）。"""
+    """撤销指定 (revision, seq) 曾认证的通过结果，并在需要时恢复同版本仍有效的先前失败。"""
     if config is not None:
         sync_requirements(session, config)
-    if not commands:
+    if not check_key:
         return
     checks = session["checks"]
-    scope = list(scope_commands) if scope_commands else list(commands)
-    if len(scope) > 1:
-        combo_key = identity(" && ".join(scope))
+    if member_keys:
         passes = session.get("chainPasses")
         if isinstance(passes, dict):
-            prev = passes.get(combo_key)
+            prev = passes.get(check_key)
             if isinstance(prev, dict) and prev.get("rev") == revision and prev.get("seq") == seq:
                 if fallback_chain_pass is not None:
-                    passes[combo_key] = fallback_chain_pass
+                    passes[check_key] = fallback_chain_pass
                 else:
-                    passes.pop(combo_key, None)
-        target_keys = [identity(part) for part in commands]
+                    passes.pop(check_key, None)
+        target_keys = list(member_keys)
     else:
-        target_keys = [identity(commands[0])]
+        target_keys = [check_key]
     for key in target_keys:
         entry = checks.get(key)
         if (isinstance(entry, dict) and entry.get("revision") == revision
                 and entry.get("seq") == seq and entry.get("status") == "passed"):
             entry.update(exitCode=None, status="unknown")
+    if isinstance(restore_failure, dict):
+        r_rev = restore_failure.get("rev")
+        r_seq = restore_failure.get("seq")
+        r_label = str(restore_failure.get("label") or "")
+        if (type(r_rev) is int and type(r_seq) is int
+                and r_rev == session["revision"]
+                and not _superseded(session, check_key, r_rev, r_seq)):
+            cur = checks.get(check_key)
+            if (cur is None or (isinstance(cur, dict) and cur.get("seq") == seq)) and _reserve_slot(session, check_key):
+                checks[check_key] = {
+                    "name": command_label(r_label),
+                    "revision": r_rev,
+                    "exitCode": 1,
+                    "status": "failed",
+                    "seq": r_seq,
+                }
     _sync_verdict(session)

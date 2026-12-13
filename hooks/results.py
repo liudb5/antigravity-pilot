@@ -64,8 +64,12 @@ def outcome_with_step(
         error, code, found_step = lookup_evidence(path, step_int, call_id, cmd_hash=lookup_hash)
         if type(found_step) is int:
             matched_step = found_step
-    if state in ("ERROR", "FAILED", "FAILURE") and not error:
-        error = "tool execution failed"
+    if state in ("ERROR", "FAILED", "FAILURE"):
+        if not error:
+            error = "tool execution failed"
+        # 明确失败态下不采纳来自日志的矛盾退出码 0
+        if code == 0 and "exitCode" not in payload and "exit_code" not in payload:
+            code = None
     if code and not error:
         error = f"exit status {code}"
     if error:
@@ -172,14 +176,52 @@ def _settled_calls(session: dict) -> dict[str, dict[str, Any]]:
     return settled
 
 
-def remember_settled(session: dict, event_key: str, revision: int, seq: int, ok: bool) -> None:
-    """登记已结算调用的脱敏结论摘要，供冲突终态回调撤销此前误认证的通过。"""
+def remember_settled(
+    session: dict,
+    event_key: str,
+    revision: int,
+    seq: int,
+    ok: bool,
+    *,
+    check_key: str = "",
+    member_keys: list[str] | tuple[str, ...] = (),
+    label: str = "",
+) -> None:
+    """登记已结算调用的脱敏结论摘要与检查键，供冲突终态回调（即使省略 args）撤销认证。"""
     if not event_key:
         return
     settled = _settled_calls(session)
     if event_key not in settled and len(settled) >= 128:
         settled.pop(next(iter(settled)))
-    settled[event_key] = {"rev": revision, "seq": seq, "ok": bool(ok)}
+    settled[event_key] = {
+        "rev": revision,
+        "seq": seq,
+        "ok": bool(ok),
+        "key": str(check_key)[:64],
+        "members": [str(mk)[:64] for mk in member_keys[:32]],
+        "label": command_label(label)[:120],
+    }
+
+
+def _resolve_settled_target(
+    settled: dict[str, Any], cmd: str, config: dict | None
+) -> tuple[str, list[str], str]:
+    """优先取 settledCalls 已存脱敏检查目标，旧会话缺省时回退解析当前命令参数。"""
+    key = str(settled.get("key") or "")
+    members = [str(mk) for mk in (settled.get("members") or []) if isinstance(mk, str) and mk]
+    label = str(settled.get("label") or "")
+    if key:
+        return key, members, label or (command_label(cmd) if cmd else "")
+    scope, parts, _ = command_scope(cmd, config or {})
+    if not parts:
+        return "", [], command_label(cmd) if cmd else ""
+    is_group = len(scope) > 1
+    open_cmd = " && ".join(scope) if is_group else parts[0]
+    return (
+        verification.identity(open_cmd),
+        [verification.identity(p) for p in parts] if is_group else [],
+        command_label(open_cmd),
+    )
 
 
 def revoke_passed_call(
@@ -187,31 +229,104 @@ def revoke_passed_call(
     config: dict | None,
     *,
     event_key: str,
-    revision: int,
-    seq: int,
+    settled: dict[str, Any],
     cmd: str,
     remove_outcome: bool,
-) -> None:
-    """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销该次通过认证并同步结算流水。"""
-    scope, parts, _ = command_scope(cmd, config or {})
+) -> tuple[str, list[str], str]:
+    """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销通过并恢复同版本仍有效的先前结果。"""
+    revision, seq = settled["rev"], settled["seq"]
+    check_key, member_keys, label = _resolve_settled_target(settled, cmd, config)
     log = session.get("outcomeLog")
     if isinstance(log, list) and remove_outcome:
         log[:] = [rec for rec in log if rec.get("seq") != seq]
     fallback_chain_pass: dict[str, int] | None = None
-    if len(scope) > 1 and isinstance(log, list):
-        combo_key = verification.identity(" && ".join(scope))
+    restore_failure: dict[str, Any] | None = None
+    if check_key and isinstance(log, list):
         for rec in reversed(log):
-            if (rec.get("ok") is True and rec.get("ckey") == combo_key
-                    and bool(rec.get("mkeys")) and rec.get("seq") != seq):
-                fallback_chain_pass = {"rev": rec["rev"], "seq": rec["seq"]}
-                break
+            if rec.get("seq") == seq or rec.get("ckey") != check_key or rec.get("rev") != revision:
+                continue
+            if rec.get("ok") is True:
+                if member_keys and bool(rec.get("mkeys")):
+                    fallback_chain_pass = {"rev": rec["rev"], "seq": rec["seq"]}
+            elif remove_outcome:
+                # 取消撤销后，若该检查在同版本中先前仍有未消除的失败，恢复原失败记录
+                restore_failure = {"rev": rec["rev"], "seq": rec["seq"], "label": label}
+            break
     verification.revoke_pass(
-        session, parts, revision, seq, config, fallback_chain_pass=fallback_chain_pass, scope_commands=scope
+        session,
+        check_key=check_key,
+        member_keys=member_keys,
+        revision=revision,
+        seq=seq,
+        config=config,
+        fallback_chain_pass=fallback_chain_pass,
+        restore_failure=restore_failure,
     )
     if remove_outcome:
         _settled_calls(session).pop(event_key, None)
         if isinstance(log, list):
             _replay_outcomes(session, config, log, allow_untrip=False)
+    return check_key, member_keys, label
+
+
+def override_settled_failure(
+    session: dict,
+    config: dict | None,
+    *,
+    event_key: str,
+    settled: dict[str, Any],
+    cmd: str,
+    error: str,
+    code: int | None,
+    readonly: bool,
+    claimed_step: int | None = None,
+) -> None:
+    """已认证通过的调用收到冲突明确失败回调时，撤销原通过并以原 (rev, seq) 改写失败（不依赖 args）。"""
+    revision, seq = settled["rev"], settled["seq"]
+    check_key, member_keys, label = revoke_passed_call(
+        session, config, event_key=event_key, settled=settled, cmd=cmd, remove_outcome=False
+    )
+    if type(claimed_step) is int:
+        verification.remember_claim(session, claimed_step)
+    remember_settled(
+        session,
+        event_key,
+        revision,
+        seq,
+        ok=False,
+        check_key=check_key,
+        member_keys=member_keys,
+        label=label,
+    )
+    if check_key:
+        verification.apply_settled_failure(
+            session,
+            key=check_key,
+            label=label,
+            revision=revision,
+            seq=seq,
+            code=code,
+            config=config,
+        )
+    if check_key or not readonly:
+        dirty = bool(
+            session.get("dirtySinceLastTest")
+            or session.get("turnSourceEdited")
+            or session.get("editedSourceFiles")
+        )
+        account_outcome(
+            session,
+            config,
+            seq=seq,
+            revision=revision,
+            ok=False,
+            command=label or command_label(cmd),
+            error=error or (f"exit status {code}" if code is not None else "tool execution failed"),
+            test=bool(check_key),
+            dirty=dirty,
+            check_key=check_key,
+            member_keys=member_keys,
+        )
 
 
 def _item_event_key(item: dict[str, Any]) -> str:
@@ -260,8 +375,20 @@ def finish_command(
         if type(used_step) is int:
             verification.remember_claim(session, used_step)
     effective_status = status if reliable or error else "unknown"
+    open_key = verification.identity(open_cmd) if open_cmd else ""
+    open_members = [verification.identity(p) for p in parts] if is_group else []
+    open_label = command_label(open_cmd) if parts else command_label(cmd)
     if effective_status in ("passed", "failed") and event_key:
-        remember_settled(session, event_key, revision, seq, ok=(effective_status == "passed"))
+        remember_settled(
+            session,
+            event_key,
+            revision,
+            seq,
+            ok=(effective_status == "passed"),
+            check_key=open_key,
+            member_keys=open_members,
+            label=open_label,
+        )
     if parts:
         verification.record(
             session,
@@ -536,16 +663,25 @@ def reconcile_pending(
             continue
         queue.remove(item)
         verification.remember_claim(session, item.get("step"))
-        # 日志回填结算后立即关闭该调用身份并登记结论摘要，供冲突终态回调核对
+        # 日志回填结算后立即关闭该调用身份并登记结论摘要与检查键，供冲突终态回调核对
         ev_key = _item_event_key(item)
         close_call(session, ev_key)
-        remember_settled(session, ev_key, item["revision"], item["seq"], ok=(status == "passed"))
+        members = item.get("members") or []
+        mkeys = [m[0] for m in members] if members else []
+        remember_settled(
+            session,
+            ev_key,
+            item["revision"],
+            item["seq"],
+            ok=(status == "passed"),
+            check_key=str(item.get("key") or ""),
+            member_keys=mkeys,
+            label=str(item.get("label") or ""),
+        )
         verification.settle(session, item, status, code, config)
         changed = True
         if not update_failures:
             continue
-        members = item.get("members") or []
-        mkeys = [m[0] for m in members] if members else []
         if status == "failed":
             dirty = bool(
                 session.get("dirtySinceLastTest")

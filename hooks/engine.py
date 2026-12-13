@@ -807,24 +807,23 @@ def _handle_post_tool_use(
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
         call_seq: int | None = None
+        is_not_exec = (
+            failure_tracker.cancelled(error)
+            or failure_tracker.limited(error)
+            or host_status in results.NOT_EXECUTED
+        )
         if event_key:
             if event_key in session["recentCalls"]:
                 # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
                 settled = (session.get("settledCalls") or {}).get(event_key) if tool_name == "run_command" else None
                 if not (isinstance(settled, dict) and settled.get("ok") is True):
                     return changed
-                is_not_exec = (
-                    failure_tracker.cancelled(error)
-                    or failure_tracker.limited(error)
-                    or host_status in results.NOT_EXECUTED
-                )
                 if is_not_exec:
                     results.revoke_passed_call(
                         session,
                         config,
                         event_key=event_key,
-                        revision=settled["rev"],
-                        seq=settled["seq"],
+                        settled=settled,
                         cmd=cmd_text,
                         remove_outcome=True,
                     )
@@ -834,28 +833,15 @@ def _handle_post_tool_use(
                     return True
                 if not in_progress and (status == "failed" or error):
                     was_tripped = bool(session.get("circuitBreakerTripped"))
-                    results.revoke_passed_call(
+                    results.override_settled_failure(
                         session,
                         config,
                         event_key=event_key,
-                        revision=settled["rev"],
-                        seq=settled["seq"],
+                        settled=settled,
                         cmd=cmd_text,
-                        remove_outcome=False,
-                    )
-                    results.finish_command(
-                        session,
-                        config,
-                        cmd_text,
-                        settled["rev"],
-                        error or f"exit status {code}",
-                        code,
-                        "failed",
-                        is_readonly_shell_command(cmd_text),
-                        step=step_int,
-                        call_id=tool_call_id,
-                        seq=settled["seq"],
-                        event_key=event_key,
+                        error=error,
+                        code=code,
+                        readonly=is_readonly_shell_command(cmd_text),
                         claimed_step=matched_step,
                     )
                     if not was_tripped and session.get("circuitBreakerTripped"):
@@ -863,9 +849,10 @@ def _handle_post_tool_use(
                     return True
                 return changed
             if tool_name == "run_command":
-                # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本
+                # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本；
+                # 首次结果未确认（RUNNING 或无状态无日志）时保持调用开放，允许后续明确终态正常结算
                 inferred_step = None if tool_call_id else step_int
-                if in_progress:
+                if in_progress or (status == "unknown" and not is_not_exec):
                     revision, call_seq = results.call_identity(session, event_key, step=inferred_step)
                 else:
                     revision, call_seq = results.close_call_identity(session, event_key, step=inferred_step)
@@ -877,8 +864,7 @@ def _handle_post_tool_use(
             else:
                 revision = results.close_call(session, event_key)
             changed = True
-        if (failure_tracker.cancelled(error) or failure_tracker.limited(error)
-                or host_status in results.NOT_EXECUTED):
+        if is_not_exec:
             verification.drop_pending_call(session, tool_call_id, event_key)
             if type(matched_step) is int:
                 verification.remember_claim(session, matched_step)

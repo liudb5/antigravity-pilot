@@ -256,7 +256,26 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             if (isinstance(k, str) and k and isinstance(v, dict)
                     and type(v.get("rev")) is int and type(v.get("seq")) is int
                     and type(v.get("ok")) is bool):
-                clean_settled[k] = {"rev": v["rev"], "seq": v["seq"], "ok": v["ok"]}
+                entry: dict[str, Any] = {"rev": v["rev"], "seq": v["seq"], "ok": v["ok"]}
+                raw_key = v.get("key", "")
+                raw_label = v.get("label", "")
+                raw_members = v.get("members", [])
+                if isinstance(raw_key, str):
+                    entry["key"] = raw_key[:64]
+                else:
+                    entry["key"] = ""
+                    session["stateRecovered"] = True
+                if isinstance(raw_label, str):
+                    entry["label"] = command_label(raw_label)[:120]
+                else:
+                    entry["label"] = ""
+                    session["stateRecovered"] = True
+                if isinstance(raw_members, list) and all(isinstance(mk, str) for mk in raw_members):
+                    entry["members"] = [mk[:64] for mk in raw_members[:32]]
+                else:
+                    entry["members"] = []
+                    session["stateRecovered"] = True
+                clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True
         session["settledCalls"] = clean_settled
