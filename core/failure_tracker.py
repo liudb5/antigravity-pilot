@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import re
 
-from core.redaction import fingerprint
+from core.redaction import command_label, fingerprint
+
+# 统一即时路径 ("exit status N") 与日志回填 ("Command exited with code N") 的退出码文案
+_EXIT_PHRASE_RE = re.compile(
+    r"(?i)(?:\bcommand\s+)?(?:exited\s+with\s+code|exit\s+status|exit\s+code)\s+(-?\d+)\.?"
+)
 
 
 def cancelled(error: str) -> bool:
@@ -28,18 +33,32 @@ def patch(session: dict, change: str) -> None:
     session["lastPatchKey"] = key
 
 
-def failed(session: dict, command: str, error: str, test: bool) -> None:
+def signature(command: str, error: str, test: bool) -> tuple[str, str]:
+    """计算脱敏的失败指纹与分类，使即时回调与日志回填对同一次失败产生一致签名。"""
     normalized = re.sub(r"\b\d+(?:\.\d+)?\s*(?:ms|seconds?|sec)\b", "", error[:1000])
-    key = fingerprint(command + "\n" + normalized.strip())
+    normalized = _EXIT_PHRASE_RE.sub(r"exit status \1", normalized).strip()
+    label = command_label(command) or command.strip()
+    key = fingerprint(label + "\n" + normalized)
+    kind = ("environment" if re.search(
+        r"(?i)command not found|no such file|not installed|module.*not found|no module named|EADDRINUSE|permission denied",
+        error) else "test" if test else "command")
+    return key, kind
+
+
+def apply_failed(session: dict, key: str, kind: str, test: bool, dirty: bool) -> None:
+    """按已脱敏的失败签名推进连续失败、重复失败与编辑-失败循环计数。"""
     same = key == session["lastFailureKey"]
     session["repeatedFailures"] = session["repeatedFailures"] + 1 if same else 1
     session["lastFailureKey"] = key
-    session["failureKind"] = ("environment" if re.search(
-        r"(?i)command not found|no such file|not installed|module.*not found|no module named|EADDRINUSE|permission denied",
-        error) else "test" if test else "command")
+    session["failureKind"] = kind
     session["consecutiveCmdFailures"] += 1
-    if test and session["dirtySinceLastTest"]:
+    if test and dirty:
         session["editFailCycles"] += 1
+
+
+def failed(session: dict, command: str, error: str, test: bool) -> None:
+    key, kind = signature(command, error, test)
+    apply_failed(session, key, kind, test, bool(session["dirtySinceLastTest"]))
 
 
 def guidance(session: dict) -> str:

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from core import failure_tracker, verification
-from core.redaction import fingerprint
+from core.redaction import command_label, fingerprint
 from hooks.guards import is_test_or_verify_command, has_masked_exit_code
 from hooks.transcript_tail import lookup_evidence, lookup_result
 
@@ -188,15 +188,101 @@ def finish_command(
             event_key=event_key,
         )
     if error and not readonly:
-        if seq > int(session.get("lastPassSeq") or 0):
-            failure_tracker.failed(session, cmd, error, bool(parts))
-            session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
+        label = command_label(" && ".join(parts)) if parts else command_label(cmd)
+        dirty = bool(
+            session.get("dirtySinceLastTest")
+            or session.get("turnSourceEdited")
+            or session.get("editedSourceFiles")
+        )
+        account_outcome(
+            session,
+            config,
+            seq=seq,
+            ok=False,
+            command=label,
+            error=error,
+            test=bool(parts),
+            all_passed=False,
+            dirty=dirty,
+        )
     elif not error and reliable and status == "passed" and not readonly:
-        if seq > int(session.get("lastFailSeq") or 0):
-            session["consecutiveCmdFailures"] = 0
-            session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
-            if parts and session["lastTestPassed"] is True:
-                failure_tracker.reset(session)
+        label = command_label(" && ".join(parts)) if parts else command_label(cmd)
+        all_passed = False
+        if parts:
+            passed_keys = [verification.identity(p) for p in parts]
+            clear_keys = [verification.identity(" && ".join(parts))] if len(parts) > 1 else ()
+            all_passed = verification.verdict_as_of(
+                session, revision, seq, passed_keys, clear_keys=clear_keys
+            ) is True
+        account_outcome(
+            session,
+            config,
+            seq=seq,
+            ok=True,
+            command=label,
+            test=bool(parts),
+            all_passed=all_passed,
+            dirty=False,
+        )
+
+
+def _apply_outcome_step(session: dict[str, Any], config: dict[str, Any] | None, entry: dict[str, Any]) -> None:
+    """按单条脱敏结算记录推进失败统计与熔断判定。"""
+    seq = entry["seq"]
+    if not entry["ok"]:
+        failure_tracker.apply_failed(session, entry["key"], entry["kind"], entry["test"], entry["dirty"])
+        session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
+        trip_breaker_if_needed(session, config)
+    else:
+        session["consecutiveCmdFailures"] = 0
+        session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
+        if entry["test"] and entry["allPassed"]:
+            failure_tracker.reset(session)
+
+
+def account_outcome(
+    session: dict[str, Any],
+    config: dict[str, Any] | None,
+    *,
+    seq: int,
+    ok: bool,
+    command: str,
+    error: str = "",
+    test: bool = False,
+    all_passed: bool = False,
+    dirty: bool = False,
+) -> None:
+    """即时结果与延迟回填共用的失败/通过统计入口。
+
+    顺序到达时直接增量更新（兼容旧会话与单测预置计数）；乱序迟到时按 seq 升序重放
+    outcomeLog，确保任意到达顺序得到与逐条即时返回一致的失败计数与熔断结论。
+    """
+    if ok:
+        entry = {"seq": seq, "ok": True, "key": "", "kind": "",
+                 "test": bool(test), "allPassed": bool(all_passed), "dirty": False}
+    else:
+        key, kind = failure_tracker.signature(command, error, bool(test))
+        entry = {"seq": seq, "ok": False, "key": key, "kind": kind,
+                 "test": bool(test), "allPassed": False, "dirty": bool(dirty)}
+    log = session.get("outcomeLog")
+    if not isinstance(log, list):
+        log = session["outcomeLog"] = []
+    # 同 seq 去重；判断是否为严格顺序追加
+    log[:] = [rec for rec in log if rec.get("seq") != seq]
+    in_order = not log or seq > log[-1]["seq"]
+    log.append(entry)
+    if not in_order:
+        log.sort(key=lambda rec: rec["seq"])
+    if len(log) > 64:
+        del log[:-64]
+    if in_order:
+        _apply_outcome_step(session, config, entry)
+        return
+    # 乱序迟到：按执行顺序从头重放失败计数与熔断判定
+    session.update(lastFailureKey="", failureKind="", repeatedFailures=0,
+                   editFailCycles=0, consecutiveCmdFailures=0, lastFailSeq=0, lastPassSeq=0)
+    for rec in log:
+        _apply_outcome_step(session, config, rec)
 
 
 def breaker_mode(config: dict[str, Any] | None) -> str:
@@ -285,16 +371,38 @@ def reconcile_pending(
         changed = True
         if not update_failures:
             continue
-        # 按执行顺序计数：早于最近一次通过的失败不再计入，早于最近一次失败的通过不清零
-        seq = item["seq"]
         if status == "failed":
-            if seq > int(session.get("lastPassSeq") or 0):
-                failure_tracker.failed(session, str(item.get("label") or ""), err or f"exit status {code}", True)
-                session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
-        elif seq > int(session.get("lastFailSeq") or 0):
-            session["consecutiveCmdFailures"] = 0
-            session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
-            if session.get("lastTestPassed") is True:
-                failure_tracker.reset(session)
-        trip_breaker_if_needed(session, config)
+            dirty = bool(
+                session.get("dirtySinceLastTest")
+                or session.get("turnSourceEdited")
+                or session.get("editedSourceFiles")
+            )
+            account_outcome(
+                session,
+                config,
+                seq=item["seq"],
+                ok=False,
+                command=str(item.get("label") or ""),
+                error=err or f"exit status {code}",
+                test=True,
+                all_passed=False,
+                dirty=dirty,
+            )
+        else:
+            members = item.get("members") or []
+            passed_keys = [m[0] for m in members] if len(members) > 1 else [item["key"]]
+            clear_keys = [item["key"]] if len(members) > 1 else ()
+            all_passed = verification.verdict_as_of(
+                session, item["revision"], item["seq"], passed_keys, clear_keys=clear_keys
+            ) is True
+            account_outcome(
+                session,
+                config,
+                seq=item["seq"],
+                ok=True,
+                command=str(item.get("label") or ""),
+                test=True,
+                all_passed=all_passed,
+                dirty=False,
+            )
     return changed

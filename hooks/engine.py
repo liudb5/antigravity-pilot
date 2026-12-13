@@ -885,6 +885,7 @@ def _handle_post_tool_use(
                 changed = True
 
         elif tool_name == "run_command":
+            was_tripped = bool(session.get("circuitBreakerTripped"))
             results.finish_command(
                 session,
                 config,
@@ -902,7 +903,8 @@ def _handle_post_tool_use(
             )
             changed = True
 
-            if results.trip_breaker_if_needed(session, config):
+            results.trip_breaker_if_needed(session, config)
+            if not was_tripped and session.get("circuitBreakerTripped"):
                 breaker_triggered = True
                 changed = True
 

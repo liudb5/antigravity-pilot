@@ -348,7 +348,7 @@ def record(
             continue
         old = checks.get(key, {})
         if status == "unknown" and old.get("status") == "failed":
-            # 保留既有失败状态不被 unknown 覆盖；新一次重跑由队列记录在落盘后结算
+            # 保留既有失败状态（含跨版本先前的失败提示）不被 unknown 覆盖；新一次重跑由队列在落盘后通过 settle 覆盖
             continue
         if not _reserve_slot(session, key):
             break
@@ -408,10 +408,45 @@ def settle(
                              "exitCode": code, "status": "passed", "seq": seq}
     elif not _superseded(session, key, revision, seq):
         entry = checks.get(key)
-        if isinstance(entry, dict) and entry.get("revision") == revision:
-            entry.update(exitCode=code, status=status, seq=seq)
+        if isinstance(entry, dict) and entry.get("revision", -1) <= revision:
+            # 同版本更新或新版本覆盖旧版本残留（旧版本调用不跨版本改写其他版本记录）
+            if revision == session["revision"] or entry.get("revision") == revision:
+                entry.update(name=item.get("label") or entry.get("name") or "",
+                             revision=revision, exitCode=code, status=status, seq=seq)
         elif entry is None and revision == session["revision"] and _reserve_slot(session, key):
             # 占位记录已被淘汰时仅为当前版本补建；旧版本调用的结果只用于认领与计数
             checks[key] = {"name": item.get("label") or "", "revision": revision,
                            "exitCode": code, "status": status, "seq": seq}
     _sync_verdict(session)
+
+
+def verdict_as_of(
+    session: dict[str, Any],
+    revision: int,
+    seq: int,
+    passed_keys: list[str],
+    clear_keys: list[str] | tuple[str, ...] = (),
+) -> bool | None:
+    """计算“在调用 seq 通过那一刻”版本 revision 的验收结论，不受更晚未结算调用压制展示表的影响。"""
+    virtual_checks: dict[str, dict[str, Any]] = {}
+    clear_set = set(clear_keys)
+    for k, entry in (session.get("checks") or {}).items():
+        if k in clear_set or not isinstance(entry, dict):
+            continue
+        e_rev = entry.get("revision", -1)
+        e_seq = entry.get("seq")
+        # 跳过更晚版本，或同版本内更晚尚未落盘的 unknown 占位（在 seq 那一刻尚未发生）
+        if e_rev > revision:
+            continue
+        if e_rev == revision and entry.get("status") == "unknown" and type(e_seq) is int and e_seq > seq:
+            continue
+        virtual_checks[k] = dict(entry)
+    for k in passed_keys:
+        virtual_checks[k] = {"name": k, "revision": revision, "exitCode": 0, "status": "passed", "seq": seq}
+    virtual_session = {
+        "revision": revision,
+        "requiredChecks": session.get("requiredChecks") or {},
+        "checks": virtual_checks,
+        "checksOverflow": bool(session.get("checksOverflow")),
+    }
+    return verdict(virtual_session)

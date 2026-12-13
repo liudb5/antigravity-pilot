@@ -45,6 +45,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     # 最近一次计入失败计数 / 清零计数的调用序号，保证延迟回填按执行顺序计数
     "lastFailSeq": 0,
     "lastPassSeq": 0,
+    # 脱敏结算流水（最多 64 条），供乱序回填时按 seq 顺序重放失败与熔断计数
+    "outcomeLog": [],
     "checks": {},
     "checksOverflow": False,
     "requiredChecks": {},
@@ -288,7 +290,7 @@ def update_session(
 def clear_breaker_state(session: dict[str, Any]) -> None:
     """统一重置熔断锁状态与失败计数。"""
     session.update(circuitBreakerTripped=False, breakerPrompted=False, breakerAskTriggered=False,
-                   pendingBreakerUnlockCallIds=[])
+                   pendingBreakerUnlockCallIds=[], outcomeLog=[], lastFailSeq=0, lastPassSeq=0)
     reset_failures(session)
 
 
@@ -412,20 +414,32 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     for raw in session.get("pendingReconciles") or []:
         if not (isinstance(raw, dict) and type(raw.get("seq")) is int and type(raw.get("revision")) is int
                 and isinstance(raw.get("key"), str) and raw["key"]):
+            session["stateRecovered"] = True
             continue
         item: dict[str, Any] = {"seq": raw["seq"], "revision": raw["revision"], "key": raw["key"],
                                 "label": command_label(str(raw.get("label") or ""))}
         for field in _QUEUE_INT_FIELDS:
-            if type(raw.get(field)) is int:
-                item[field] = raw[field]
+            if field in raw:
+                if type(raw.get(field)) is int:
+                    item[field] = raw[field]
+                else:
+                    session["stateRecovered"] = True
         for field, limit in _QUEUE_STR_FIELDS.items():
-            if isinstance(raw.get(field), str) and raw[field]:
-                item[field] = raw[field][:limit]
-        members = _clean_members(raw.get("members"))
-        if members:
-            item["members"] = members
+            if field in raw:
+                if isinstance(raw.get(field), str) and raw[field]:
+                    item[field] = raw[field][:limit]
+                else:
+                    session["stateRecovered"] = True
+        if "members" in raw:
+            members = _clean_members(raw.get("members"))
+            if members:
+                item["members"] = members
+            else:
+                session["stateRecovered"] = True
         if "step" in item or "callId" in item or "cmdHash" in item:
             queue.append(item)
+        else:
+            session["stateRecovered"] = True
     # 旧版会话迁移：缺少序号的旧记录视为最早，任何带序号的新证据都优先
     for key, check in session["checks"].items():
         step, call_id, cmd_hash = check.get("pendingStep"), check.get("pendingCallId"), check.get("pendingCmdHash")
@@ -450,7 +464,27 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
         clear_pending_meta(check)
     queue.sort(key=lambda it: it["seq"])
     session["pendingReconciles"] = queue[-MAX_PENDING_RECONCILES:]
-    session["claimedSteps"] = [s for s in session.get("claimedSteps") or [] if type(s) is int][-MAX_CLAIMED_STEPS:]
+    raw_claimed = session.get("claimedSteps") or []
+    clean_claimed = [s for s in raw_claimed if type(s) is int]
+    if len(clean_claimed) != len(raw_claimed):
+        session["stateRecovered"] = True
+    session["claimedSteps"] = clean_claimed[-MAX_CLAIMED_STEPS:]
+    raw_outcomes = session.get("outcomeLog") or []
+    clean_outcomes: list[dict[str, Any]] = []
+    for rec in raw_outcomes:
+        if (isinstance(rec, dict) and type(rec.get("seq")) is int and type(rec.get("ok")) is bool
+                and isinstance(rec.get("key"), str) and isinstance(rec.get("kind"), str)
+                and type(rec.get("test")) is bool and type(rec.get("allPassed")) is bool
+                and type(rec.get("dirty")) is bool):
+            clean_outcomes.append({
+                "seq": rec["seq"], "ok": rec["ok"], "key": rec["key"][:64],
+                "kind": rec["kind"][:32], "test": rec["test"],
+                "allPassed": rec["allPassed"], "dirty": rec["dirty"],
+            })
+        else:
+            session["stateRecovered"] = True
+    clean_outcomes.sort(key=lambda it: it["seq"])
+    session["outcomeLog"] = clean_outcomes[-64:]
     raw_rev_steps = session.get("revisionSteps")
     if isinstance(raw_rev_steps, dict):
         clean_rev_steps: dict[str, int] = {}

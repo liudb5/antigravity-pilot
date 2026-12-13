@@ -1474,3 +1474,101 @@ class CallLifecycleTests(QueueCase):
         self.assertIs(self.state()["lastTestPassed"], True)
         self._run("c2", cmd="python3 scripts/missing.py", stepIdx=2, exitCode=1)
         self.assertEqual(self.state()["consecutiveCmdFailures"], 1)
+
+
+class AccountingAndRecoveryTests(QueueCase):
+    """统计与展示独立、跨版本复验覆盖旧失败、失败指纹统一与局部队列损坏提示。"""
+
+    def test_delayed_pass_after_edit_replaces_stale_failure(self):
+        """体检 B：r1 失败后修改源码进入 r2，r2 延迟复验通过应覆盖旧版本 stale 失败并放行。"""
+        for delay in (False, True):
+            with self.subTest(delay=delay):
+                self.cid = f"retry-after-edit-{delay}"
+                self.tp = self.root / f"retry_after_edit_{delay}.jsonl"
+                self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+                self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+                self._edit("e1")
+                self._run("c1", stepIdx=1, exitCode=1)
+                self._row(1, 1, "c1")
+                self._edit("e2")
+                extra = {} if delay else {"exitCode": 0}
+                self._run("c2", stepIdx=2, **extra)
+                if delay:
+                    # 未落盘期间保留旧版本失败提示，不提前放行
+                    self.assertEqual(self.rows()["npm test"], "stale")
+                self._row(2, 0, "c2")
+                stop = self._stop()
+                self.assertEqual(stop, {})
+                self.assertEqual(self.rows()["npm test"], "passed")
+                self.assertIs(self.state()["lastTestPassed"], True)
+
+    def test_batched_mixed_outcomes_reset_failure_history_on_middle_pass(self):
+        """体检 D：退出码 [1, 0, 1, 1] 集中回填时，中间通过须完整重置失败历史，不得误触发熔断。"""
+        for batched in (False, True):
+            with self.subTest(batched=batched):
+                self.cid = f"mixed-{batched}"
+                self.tp = self.root / f"mixed_{batched}.jsonl"
+                self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+                self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+                self._edit("e1")
+                outcomes = [1, 0, 1, 1]
+                for idx, code in enumerate(outcomes, 1):
+                    self._run(f"c{idx}", stepIdx=idx)
+                    if not batched:
+                        self._row(idx, code, f"c{idx}")
+                if batched:
+                    for idx, code in enumerate(outcomes, 1):
+                        self._row(idx, code, f"c{idx}")
+                self._stop()
+                st = self.state()
+                self.assertEqual(st["consecutiveCmdFailures"], 2)
+                self.assertEqual(st["editFailCycles"], 2)
+                self.assertEqual(st["repeatedFailures"], 2)
+                self.assertFalse(st["circuitBreakerTripped"])
+                self.assertEqual(self._edit("e2", "PreToolUse")["decision"], "allow")
+
+    def test_out_of_order_pass_between_failures_replays_exact_counts(self):
+        """乱序到达：seq=3 先即时失败，seq=1(失败) 与 seq=2(通过) 随后落盘，重放后仅计 1 次失败。"""
+        self._run("c1", stepIdx=1)
+        self._run("c2", stepIdx=2)
+        self._run("c3", stepIdx=3, exitCode=1)
+        self._row(3, 1, "c3")
+        self._row(1, 1, "c1")
+        self._row(2, 0, "c2")
+        self._stop()
+        st = self.state()
+        self.assertEqual(st["consecutiveCmdFailures"], 1)
+        self.assertEqual(st["editFailCycles"], 1)
+        self.assertEqual(st["repeatedFailures"], 1)
+        self.assertFalse(st["circuitBreakerTripped"])
+
+    def test_failure_signature_matches_across_immediate_and_delayed_paths(self):
+        """H1：同一命令一次即时失败、一次日志回填失败，应算出相同失败指纹并累计 repeatedFailures。"""
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"],
+                  circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
+        self._run("c1", cmd="pytest -q", stepIdx=1, exitCode=1)
+        self._row(1, 1, "c1")
+        self._run("c2", cmd="pytest -q", stepIdx=2)
+        self._row(2, 1, "c2")
+        self._stop()
+        st = self.state()
+        self.assertEqual(st["consecutiveCmdFailures"], 2)
+        self.assertEqual(st["repeatedFailures"], 2)
+
+    def test_corrupted_pending_queue_item_sets_recovered_flag(self):
+        """体检 P3：队列中单条记录字段损坏时必须标记 stateRecovered，并在报告中降级提示。"""
+        fake_home = self.root / "fake_home"
+        log = fake_home / ".gemini" / "antigravity" / "brain" / self.cid / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        self._run("c1", stepIdx=1)
+        self._row(1, 0, "c1")
+        log.write_text(self.tp.read_text(encoding="utf-8"), encoding="utf-8")
+        sess_path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(sess_path.read_text(encoding="utf-8"))
+        raw["pendingReconciles"][0]["seq"] = "invalid"
+        sess_path.write_text(json.dumps(raw), encoding="utf-8")
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            report = build_verification_report(self.cid, self.data)
+            self.assertTrue(report["recovered"])
+            self.assertEqual(report["checks"][0]["status"], "unknown")
+            self.assertEqual(self.state()["pendingReconciles"], [])
