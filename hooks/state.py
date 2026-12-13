@@ -109,6 +109,10 @@ def _sanitize_state(session: dict) -> None:
             session["hasHiddenEdits"] = True
             if key == "editedSourceFiles":
                 session["turnSourceEdited"] = True
+    for key in ("testWeakeningEvents", "assertionFindings"):
+        for finding in session.get(key, []):
+            if isinstance(finding, dict) and isinstance(finding.get("files"), list):
+                finding["files"] = [f for f in finding["files"] if isinstance(f, str) and safe_path(f)]
 
 
 def _load(path: Path, safe_id: str) -> dict:
@@ -154,7 +158,7 @@ def _load(path: Path, safe_id: str) -> dict:
             if not isinstance(item, dict) or not isinstance(item.get("files"), list):
                 session["stateRecovered"] = True
                 continue
-            clean = {"files": [f for f in item["files"] if isinstance(f, str) and safe_path(f)],
+            clean = {"files": item["files"],
                      "level": "unknown" if item.get("level") == "unknown" else "review"}
             for field in ("addedSkip", "droppedAssert", "removedTests", "changedExpectations"):
                 count = item.get(field, 0)

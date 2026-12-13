@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,14 +11,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.redaction import command_label, public_config
+from core.redaction import command_label, public_config, safe_path
 from core.verification import verdict
 from hooks.config import load_config, save_config
 from hooks.engine import process_hook_event
 from hooks.guards import is_lock_safe_command, is_readonly_shell_command, is_test_or_verify_command
 from hooks.routing import parse_turn_directives
 from hooks import state
-from hooks.state import build_session_handoff_markdown, build_verification_report, load_session, save_session
+from hooks.state import append_audit, build_session_handoff_markdown, build_verification_report, load_session, read_audit, save_session
+from mcp.server import PilotMcpServer
 
 
 class PilotCase(unittest.TestCase):
@@ -302,6 +304,17 @@ class EditPrivacyTests(PilotCase):
         self.event("PostToolUse", exitCode=0, toolCall={
             "name": "edit_file", "id": uid, "args": {"Path": path, "Target": "a", "Replacement": "b"}})
 
+    def test_language_extensions_and_template_paths(self):
+        for ext in ("ts", "mts", "cts", "dart", "lua", "sql", "gd", "sh", "ps1", "kt", "scala", "swift"):
+            self.assertTrue(safe_path(f"src/tokenizer.{ext}"), ext)
+        for path in (".env.example", ".env.sample", "config/.env.template", "ui/credentials_form.tsx"):
+            self.assertTrue(safe_path(path), path)
+
+    def test_backup_and_environment_names_stay_hidden(self):
+        for path in ("settings/.npmrc.backup", "prod.env.local", "keys/server.pem.bak", "staging.env.production",
+                     r"C:\repo\private.KEY.OLD", "certs/db.p12~", "config/.netrc.bak.1", ".ssh/.env.example"):
+            self.assertFalse(safe_path(path), path)
+
     def test_hidden_edit_still_requires_verification_on_question_turn(self):
         self.edit("config/secrets.json")
         self.assertEqual(self.state()["editedSourceFiles"], [])
@@ -310,6 +323,11 @@ class EditPrivacyTests(PilotCase):
         self.command("pytest", "PostToolUse", exitCode=0)
         self.assertEqual(self.event("Stop"), {})
         self.assertTrue(verdict(self.state()))
+
+    def test_public_source_triggers_gate_and_survives_handoff(self):
+        self.edit("src/tokenizer.dart")
+        self.assertEqual(self.event("Stop")["decision"], "continue")
+        self.assertIn("src/tokenizer.dart", build_session_handoff_markdown(self.cid, self.data)["markdown"])
 
     def test_new_private_edit_invalidates_previous_success(self):
         self.edit("source.ts")
@@ -341,3 +359,28 @@ class EditPrivacyTests(PilotCase):
         self.edit("config/secrets.json", "edit-2")
         self.turn("查看验收报告")
         self.assertEqual(self.event("Stop"), {})
+
+    def test_history_is_filtered_across_outputs_without_rewriting(self):
+        path = self.data / "sessions/review.json"
+        old = self.state()
+        private = "settings/.npmrc.backup"
+        old.update(editedSourceFiles=[private], sessionEditedFiles=[private],
+                   assertionFindings=[{"files": [private], "level": "review"}])
+        path.write_text(json.dumps(old), encoding="utf-8")
+        original = path.read_bytes()
+        dashboard = PilotMcpServer(data_dir=self.data).build_dashboard()
+        cli = subprocess.check_output([sys.executable, "-B", str(ROOT / "scripts/pilot_cli.py"),
+                                       "--data-dir", str(self.data), "--status"])
+        for result in (cli.decode(), json.dumps(self.state()), json.dumps(dashboard),
+                       build_verification_report(self.cid, self.data)["markdown"],
+                       build_session_handoff_markdown(self.cid, self.data)["markdown"]):
+            self.assertNotIn(private, result)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_audit_and_state_hide_paths_before_writing(self):
+        private = "keys/server.pem.bak"
+        self.edit(private)
+        append_audit("Stop", "continue", f"复核 ({private})", self.cid, data_dir=self.data)
+        self.assertNotIn(private, (self.data / "audit.jsonl").read_text(encoding="utf-8"))
+        self.assertNotIn(private, (self.data / "sessions/review.json").read_text(encoding="utf-8"))
+        self.assertNotIn(private, read_audit(self.data)[0]["reason"])

@@ -4,13 +4,15 @@ from __future__ import annotations
 import hashlib
 import re
 
-_ASSIGN = re.compile(
+# 多数 Hook 只需要 fingerprint。由 re 在首次实际脱敏或生成标签时编译并缓存规则。
+_ASSIGN = (
     r"""(?ix)(?:\b(?:[a-z][\w.-]*?(?:password|passphrase|secret|token|cookie|api[_-]?key|authorization)|"""
     r"""password|passphrase|secret|token|cookie|api[_-]?key|authorization|bearer|[a-z_]\w*(?==))\b"""
     r"""[\s"']*(?:[:=]\s*|\s+)(?:bearer\s+|basic\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
 )
-_SECRET = re.compile(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|AKIA|eyJ)[a-z0-9./_=-]{12,}|[a-z]+://[^\s]+")
-_SAFE_COMMAND = re.compile(
+_SECRET = r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|AKIA|eyJ)[a-z0-9./_=-]{12,}|[a-z]+://[^\s]+"
+_TEXT_TOKEN = r"""[^\s,;:(){}\[\]<>"'\x60，。；：（）【】、]+"""
+_SAFE_COMMAND = (
     r"^(?:(?:python3? -m )?(?:pytest|unittest)(?: -[qvx]+)?"
     r"|(?:npm|pnpm|yarn|bun) (?:run )?(?:test|lint|typecheck|check)(?::(?:e2e|unit|integration|ci|all|smoke))?"
     r"|(?:go|gradle|mvn) test|cargo (?:test|clippy|check)|(?:npx )?(?:jest|vitest|tsc)"
@@ -25,7 +27,16 @@ def fingerprint(value: str) -> str:
 def redact(text: str) -> str:
     def hide(match: re.Match) -> str:
         return match[0] if re.fullmatch(r"skip=\d+", match[0]) else "[已隐藏]"
-    return _SECRET.sub("[已隐藏]", _ASSIGN.sub(hide, text)).replace("\n", " ").replace("\r", " ")
+    text = re.sub(_SECRET, "[已隐藏]", re.sub(_ASSIGN, hide, text)).replace("\n", " ").replace("\r", " ")
+    if "." in text or "/" in text or "\\" in text:
+        def hide_path(match: re.Match) -> str:
+            token = match.group()
+            path = token.rsplit("=", 1)[-1].rstrip(".")
+            if ("." in path or "/" in path or "\\" in path) and not safe_path(path):
+                return "[已隐藏]"
+            return token
+        text = re.sub(_TEXT_TOKEN, hide_path, text)
+    return text
 
 
 def command_label(command: str) -> str:
@@ -33,22 +44,24 @@ def command_label(command: str) -> str:
     command = command.strip()
     if not command:
         return ""
-    match = _SAFE_COMMAND.match(command)
+    match = re.match(_SAFE_COMMAND, command)
     prefix = match.group() if match else "项目检查"
     if prefix == command or re.fullmatch(re.escape(prefix) + r" … #[0-9a-f]{6}", command):
         return command
     return prefix + " … #" + fingerprint(command)[:6]
 
 
-_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema", "env.example"})
 _SECRET_DIRS = frozenset({".ssh", ".aws", ".kube", ".docker", ".gnupg"})
 _SECRET_FILES = frozenset({".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials"})
 _SECRET_EXTS = (".pem", ".key", ".p12", ".pfx")
 _SECRET_WORDS = ("credential", "secret", "token")
+_BACKUP_SUFFIX = r"(?:\.(?:bak|backup|old|orig|save|copy|tmp)(?:\.\d+)?|~)+$"
 # 源码/文档文件名含关键词（tokenizer.py、secret_manager.py）本身不是凭据，路径可以记录
 CODE_AND_DOC_EXTENSIONS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h",
     ".hpp", ".cs", ".rb", ".php", ".swift", ".vue", ".svelte", ".md", ".rst", ".html", ".css", ".scss",
+    ".mts", ".cts", ".dart", ".lua", ".gd", ".kts", ".scala", ".sql", ".sh", ".bash", ".zsh", ".ps1",
 })
 
 
@@ -60,9 +73,12 @@ def safe_path(path: str) -> bool:
     if not parts:
         return False
     name = parts[-1]
-    if name in _ENV_TEMPLATES:
-        return not any(p in _SECRET_DIRS for p in parts)
-    if (any(p in _SECRET_DIRS for p in parts) or name in _SECRET_FILES
+    if any(p in _SECRET_DIRS for p in parts):
+        return False
+    if name in ENV_TEMPLATES:
+        return True
+    name = re.sub(_BACKUP_SUFFIX, "", name)
+    if (name in _SECRET_FILES or ".env." in name
             or name.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
             or name.endswith((".env",) + _SECRET_EXTS)):
         return False

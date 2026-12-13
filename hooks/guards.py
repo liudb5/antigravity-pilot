@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 # 宽泛关键词黑名单不误杀的常规源码/文档扩展名（与路径脱敏共用同一份定义）
-from core.redaction import CODE_AND_DOC_EXTENSIONS
+from core.redaction import CODE_AND_DOC_EXTENSIONS, ENV_TEMPLATES
 
 FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file", "view_file"})
 FILE_SEARCH_TOOLS: frozenset[str] = frozenset({"grep_search", "find_by_name"})
@@ -19,11 +19,6 @@ FILE_WRITE_TOOLS: frozenset[str] = frozenset({
     "edit_file", "write_file", "apply_edits", "replace_file_content", "multi_replace_file_content"
 })
 SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
-
-# 明确放行的示例环境变量文件（不包含真实密钥）
-SAFE_ENV_BASENAMES: frozenset[str] = frozenset({
-    ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema", "env.example"
-})
 
 # 文档或纯说明文件扩展名（不触发源码交付测试门禁）
 NON_SOURCE_EXTENSIONS: frozenset[str] = frozenset({
@@ -263,7 +258,7 @@ def is_sensitive_path(
         return False
     path_norm = _expand_norm(path_str)
     basename = os.path.basename(path_norm.rstrip("/"))
-    if basename.lower() in SAFE_ENV_BASENAMES:
+    if basename.lower() in ENV_TEMPLATES:
         return False
 
     for allow_pat in config.get("sensitivePathAllowlist", []):
@@ -404,8 +399,7 @@ def check_command_sensitive_read(cmd: str, config: dict[str, Any]) -> str | None
     for tok in _extract_candidate_tokens(cmd):
         if is_sensitive_path(tok, config, is_command_token=True):
             # 返回脱敏提示，避免记录完整路径或内容
-            safe_name = os.path.basename(tok.rstrip("/\\")) or "sensitive-file"
-            return f"终端命令引用了受保护的敏感路径 ({safe_name})"
+            return "终端命令引用了受保护的敏感路径"
     return None
 
 
