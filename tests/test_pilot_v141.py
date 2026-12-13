@@ -671,7 +671,9 @@ class SupplementV141Tests(PilotCase):
                 self.assertFalse(is_lock_safe_command(cmd, {}), cmd)
 
 
-class DelayedReconcileTests(PilotCase):
+class ReconcileCase(PilotCase):
+    """延迟对账类用例的公共辅助方法（不含用例，避免子类重复执行）。"""
+
     def save(self, **patch):
         save_config(patch, data_dir=self.data)
 
@@ -683,6 +685,9 @@ class DelayedReconcileTests(PilotCase):
         with path.open("a", encoding="utf-8") as fp:
             for row in rows:
                 fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+class DelayedReconcileTests(ReconcileCase):
 
     def test_delayed_transcript_flush_reconciles_on_stop_without_exit_code(self):
         """模拟真实宿主 PostToolUse 无 exitCode 且日志延迟落盘：Stop 自动回填翻绿并放行。"""
@@ -906,3 +911,67 @@ class DelayedReconcileTests(PilotCase):
             self.assertTrue(report["recovered"])
             self.assertNotEqual(report["passed"], True)
             self.assertEqual(self.rows()["pytest -q"], "unknown")
+
+
+class HealthCheckRegressionTests(ReconcileCase):
+    """v1.4.1 体检复现场景：事件乱序、延迟回填与面板并发更新。"""
+
+    def _stop(self, tp: Path) -> dict:
+        return self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+
+    def _edit(self, tp: Path, call_id: str, phase: str = "PostToolUse") -> dict:
+        return self.event(phase, transcriptPath=str(tp),
+                          toolCall={"name": "edit_file", "id": call_id, "args": {"Path": "app.ts"}})
+
+    def test_stale_background_job_cannot_certify_newer_revision(self):
+        """r1 启动的后台任务在源码改到 r2 后才完成，且 r2 重跑缺少 stepIdx：不得把 r1 结果记到 r2。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm test"])
+        tp = self.root / "stale_bg.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
+        ])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+        self._edit(tp, "e1")
+        self._append_jsonl(tp, [
+            {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"npm test"'}}]},
+            {"step_index": 11, "type": "GENERIC", "status": "RUNNING",
+             "content": "Tool is running as a background task with task id: demo/task-11\n"},
+        ])
+        self.command("npm test", "PostToolUse", "c11", transcriptPath=str(tp), stepIdx=11)
+        self._edit(tp, "e2")
+        self.command("npm test", "PostToolUse", "c15", transcriptPath=str(tp))
+        self.assertEqual(self.state()["revision"], 2)
+        self._append_jsonl(tp, [
+            {"step_index": 12, "type": "SYSTEM_MESSAGE",
+             "content": 'Task id "demo/task-11" finished with result:\nCommand exited with code 0.\n'},
+        ])
+        stop = self._stop(tp)
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        self.assertIsNot(self.state()["lastTestPassed"], True)
+
+    def test_background_job_started_after_edit_still_reconciles_without_step_idx(self):
+        """修改之后才启动、且宿主省略 stepIdx 的后台任务，完成通知落盘后仍应正常回填为通过。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm test"])
+        tp = self.root / "fresh_bg.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
+        ])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+        self._edit(tp, "e1")
+        self._append_jsonl(tp, [
+            {"step_index": 20, "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"npm test"'}}]},
+            {"step_index": 21, "type": "GENERIC", "status": "RUNNING",
+             "content": "Tool is running as a background task with task id: demo/task-21\n"},
+        ])
+        self.command("npm test", "PostToolUse", "c21", transcriptPath=str(tp))
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        self._append_jsonl(tp, [
+            {"step_index": 22, "type": "SYSTEM_MESSAGE",
+             "content": 'Task id "demo/task-21" finished with result:\nCommand exited with code 0.\n'},
+        ])
+        self.assertEqual(self._stop(tp), {})
+        self.assertEqual(self.rows()["npm test"], "passed")
+

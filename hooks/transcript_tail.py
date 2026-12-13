@@ -289,8 +289,13 @@ def lookup_result(
     *,
     cmd_hash: str = "",
     min_step: int | None = None,
+    launch_floor: int | None = None,
 ) -> tuple[str, int | None]:
-    """按 call ID、精确步号或唯一命令指纹偏移定位结果，绝不借用相邻其他工具的结果。"""
+    """按 call ID、精确步号或唯一命令指纹偏移定位结果，绝不借用相邻其他工具的结果。
+
+    launch_floor 为待回填版本最近一次源码修改时的步号水位：快照前启动的后台任务
+    仅当其启动步号严格晚于该水位时才可作为本版本的证据；水位未知时一律不放行。
+    """
     bg_results: dict[str, tuple[int | None, str]] = {}
     scanned: list[dict[str, Any]] = []
     for rec in _iter_tail_records(path):
@@ -346,6 +351,9 @@ def lookup_result(
             if min_step is None:
                 continue
             if target_step <= min_step:
+                # 启动于本版本源码修改之前（或无法确定归属）的后台任务不能为新版本作证
+                if launch_floor is None or target_step <= launch_floor:
+                    continue
                 # 仅放行在快照之后收到后台完成通知的 RUNNING 行，避免借用历史已完成步骤
                 t_status = str(target.get("status") or "").upper()
                 bg_m = (

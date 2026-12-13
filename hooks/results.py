@@ -142,10 +142,17 @@ def reconcile_pending(
         p_hash = str(entry.get("pendingCmdHash") or "")
         p_min = entry.get("pendingMinStep")
         p_min_int = p_min if type(p_min) is int else None
+        p_floor = entry.get("pendingLaunchFloor")
+        p_floor_int = p_floor if type(p_floor) is int else None
         if p_step_int is None and not p_call and not p_hash:
             continue
         err, code = lookup_result(
-            path, p_step_int, p_call, cmd_hash=p_hash, min_step=p_min_int
+            path,
+            p_step_int,
+            p_call,
+            cmd_hash=p_hash,
+            min_step=p_min_int,
+            launch_floor=p_floor_int,
         )
         if failure_tracker.cancelled(err):
             verification.clear_pending_meta(entry)

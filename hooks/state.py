@@ -28,6 +28,9 @@ DEFAULT_SESSION: dict[str, Any] = {
     "conversationId": "default",
     "updatedAt": 0.0,
     "revision": 0,
+    # 最近一次源码修改时的 transcript 步号水位及其对应版本（-1 表示未知），用于后台任务归属判定
+    "revisionStep": -1,
+    "revisionStepRev": -1,
     "checks": {},
     "checksOverflow": False,
     "requiredChecks": {},
@@ -169,7 +172,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         else:
             check["name"] = command_label(check["name"])
             # 净化延迟对账可选元数据（类型非法时仅剔除辅助键，避免误判会话损坏）
-            for int_key in ("pendingStep", "pendingMinStep", "pendingRevision"):
+            for int_key in ("pendingStep", "pendingMinStep", "pendingRevision", "pendingLaunchFloor"):
                 if int_key in check and type(check[int_key]) is not int:
                     del check[int_key]
             for str_key in ("pendingCallId", "pendingCmdHash"):

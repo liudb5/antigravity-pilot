@@ -817,6 +817,16 @@ def _handle_post_tool_use(
             paths = extract_file_paths(args)
             if any(is_source_file(p) for p in paths):
                 verification.edited(session, config)
+                # 记录本次修改的步号水位：此前启动的后台任务不得为新版本作证
+                known_steps = [
+                    s for s in (
+                        step_int,
+                        latest_step_index(transcript_path) if transcript_path else None,
+                    ) if type(s) is int
+                ]
+                if known_steps:
+                    session["revisionStep"] = max(known_steps)
+                    session["revisionStepRev"] = session["revision"]
                 session["postPlanReviewDone"] = False
                 if len(args) > 1:
                     failure_tracker.patch(session, json.dumps(args, sort_keys=True))

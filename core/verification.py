@@ -16,6 +16,7 @@ PENDING_META_KEYS = (
     "pendingMinStep",
     "pendingRevision",
     "pendingMembers",
+    "pendingLaunchFloor",
 )
 
 
@@ -85,6 +86,16 @@ def verdict(session: dict) -> bool | None:
     if any(r["blocking"] for r in rows) or not any(r["status"] == "passed" for r in rows):
         return None
     return True
+
+
+def launch_floor(session: dict[str, Any], revision: int) -> int | None:
+    """返回指定版本可接受的后台任务最早启动步号水位（不含），无法确定时返回 None。"""
+    if revision == 0:
+        return -1
+    step = session.get("revisionStep")
+    if session.get("revisionStepRev") == revision and type(step) is int:
+        return step
+    return None
 
 
 def clear_pending_meta(entry: dict[str, Any]) -> None:
@@ -167,6 +178,9 @@ def record(
             pending_meta["pendingCmdHash"] = str(cmd_hash)[:64]
         if type(min_step) is int:
             pending_meta["pendingMinStep"] = min_step
+            floor = launch_floor(session, revision)
+            if floor is not None:
+                pending_meta["pendingLaunchFloor"] = floor
         pending_meta["pendingRevision"] = revision
         if group:
             pending_meta["pendingMembers"] = [
