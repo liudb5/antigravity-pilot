@@ -477,3 +477,18 @@ def is_host_idle_notice(user_input: str | None) -> bool:
     if "<USER_REQUEST>" in text:
         return False
     return bool(_HOST_IDLE_NOTICE_RE.search(text))
+
+
+def is_system_wakeup_tail(path: Path | None) -> bool:
+    """判定 transcript.jsonl 当前最新一条记录是否为系统异步唤醒消息（如后台任务完成或 Stop 重试）。"""
+    if not path:
+        return False
+    for rec in _iter_tail_records(path):
+        rec_type = str(rec.get("type") or "").upper()
+        if rec_type == "SYSTEM_MESSAGE":
+            return True
+        if rec_type == "USER_INPUT":
+            source = str(rec.get("source") or "").upper()
+            return bool(source and source != "USER_EXPLICIT")
+        return False
+    return False

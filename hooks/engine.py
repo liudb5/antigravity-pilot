@@ -51,6 +51,7 @@ from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     inspect_stop_brakes,
     is_host_idle_notice,
+    is_system_wakeup_tail,
     latest_step_index,
     resolve_transcript_path,
 )
@@ -371,7 +372,7 @@ def _handle_pre_invocation(
         prev_model = str(session.get("lastModelName") or "").strip()
         model_switched = bool(prev_model and model_name and model_name != prev_model)
         # 同一用户回合内多次模型调用会递增 invocationNum 与 initialNumSteps；
-        # 仅当输入内容变化，或同一输入下 invocationNum 重启且步数变化时才视为新一轮
+        # 仅当输入内容变化，或同一输入下 invocationNum 重启且步数变化（且非后台任务/系统消息唤醒）时才视为新一轮
         same_input_new_round = (
             isinstance(invocation_num, int)
             and isinstance(last_invocation, int)
@@ -380,6 +381,7 @@ def _handle_pre_invocation(
                 invocation_num < last_invocation
                 or (isinstance(initial_steps, int) and initial_steps != last_initial_steps)
             )
+            and not is_system_wakeup_tail(transcript_path)
         )
         is_new_turn = bool(user_input) and (
             input_hash != session.get("lastTurnInputHash") or same_input_new_round
