@@ -265,6 +265,17 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                             entry["mkeys"] = [mk[:64] for mk in raw_mk[:32]]
                     else:
                         session["stateRecovered"] = True
+                if "mpairs" in v:
+                    raw_mp = v["mpairs"]
+                    if isinstance(raw_mp, list) and all(
+                        isinstance(m, list) and len(m) == 2
+                        and isinstance(m[0], str) and m[0] and isinstance(m[1], str)
+                        for m in raw_mp
+                    ):
+                        if raw_mp:
+                            entry["mpairs"] = [[m[0][:64], command_label(m[1])[:120]] for m in raw_mp[:32]]
+                    else:
+                        session["stateRecovered"] = True
                 if "label" in v:
                     if isinstance(v["label"], str):
                         if v["label"]:

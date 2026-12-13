@@ -41,8 +41,10 @@ def _norm_abs_dir(raw: Any) -> str:
 
 
 def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None) -> bool:
-    """初始化或按工作区根路径同步会话执行目录锚点指纹（仅存单向指纹，不存原始路径）。"""
+    """初始化会话执行目录锚点指纹（仅存单向指纹，不存原始路径）；锚点一旦确立在会话内保持稳定。"""
     if not isinstance(payload, dict):
+        return False
+    if str(session.get("scopeAnchor") or ""):
         return False
     ws_paths = payload.get("workspacePaths")
     ws_root = ""
@@ -52,15 +54,9 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
                 ws_root = _norm_abs_dir(item)
                 if ws_root:
                     break
-    prev = str(session.get("scopeAnchor") or "")
     if ws_root:
-        fp = fingerprint(ws_root)
-        if fp != prev:
-            session["scopeAnchor"] = fp
-            return True
-        return False
-    if prev:
-        return False
+        session["scopeAnchor"] = fingerprint(ws_root)
+        return True
     cwd_norm = _norm_abs_dir(payload.get("cwd"))
     if cwd_norm:
         session["scopeAnchor"] = fingerprint(cwd_norm)
@@ -112,9 +108,23 @@ def _apply_dir_change(
     prog = tokens[0].lower()
     args = tokens[1:]
     if prog == "popd":
-        if any(a.startswith(("+", "-")) and a not in ("-n", "--") for a in args) or not dir_stack:
+        no_cd = False
+        end_opts = False
+        bad_pop = False
+        for a in args:
+            if not end_opts and a == "--":
+                end_opts = True
+                continue
+            if not end_opts and a == "-n":
+                no_cd = True
+                continue
+            bad_pop = True
+            break
+        if bad_pop or not dir_stack:
             return cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:popd")
-        return dir_stack.pop()
+        popped = dir_stack.pop()
+        # popd -n 仅从目录栈移除项而不切换当前工作目录（本机 bash 实测语义）
+        return (cur_dir, cur_rel, opaque_dir) if no_cd else popped
     if prog not in ("cd", "pushd"):
         return cur_dir, cur_rel, opaque_dir
 
@@ -122,6 +132,7 @@ def _apply_dir_change(
     end_opts = False
     targets: list[str] = []
     bad_opt = False
+    no_cd = False
     for a in args:
         if not end_opts and a == "--":
             end_opts = True
@@ -131,17 +142,26 @@ def _apply_dir_change(
             if not re.fullmatch(allowed, a):
                 bad_opt = True
                 break
+            if prog == "pushd" and "n" in a:
+                no_cd = True
             continue
         if not end_opts and prog == "pushd" and a.startswith("+"):
             bad_opt = True
             break
         targets.append(a)
 
+    def _finish_dir_op(next_state: tuple[str, str, str]) -> tuple[str, str, str]:
+        if prog == "pushd":
+            if no_cd:
+                # pushd -n 仅把目标压入目录栈，当前工作目录保持不变
+                dir_stack.append(next_state)
+                return prev_state
+            dir_stack.append(prev_state)
+        return next_state
+
     def _make_opaque() -> tuple[str, str, str]:
         tok = fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:{clean}")
-        if prog == "pushd":
-            dir_stack.append(prev_state)
-        return cur_dir, cur_rel, tok
+        return _finish_dir_op((cur_dir, cur_rel, tok))
 
     if bad_opt or len(targets) != 1:
         return _make_opaque()
@@ -154,19 +174,21 @@ def _apply_dir_change(
     ):
         return _make_opaque()
     target_norm = target.replace("\\", "/")
-    if prog == "pushd":
-        dir_stack.append(prev_state)
     if opaque_dir:
         if _is_abs_path(target) and cur_dir:
-            return _norm_abs_dir(target), ".", ""
-        return cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{target_norm}")
-    if cur_dir:
+            next_state = (_norm_abs_dir(target), ".", "")
+        else:
+            next_state = (cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{target_norm}"))
+    elif cur_dir:
         if _is_abs_path(target):
-            return _norm_abs_dir(target), ".", ""
-        return _norm_abs_dir(posixpath.join(cur_dir, target_norm)), ".", ""
-    if _is_abs_path(target):
-        return "", ".", fingerprint(f"abs:{_norm_abs_dir(target)}")
-    return "", posixpath.normpath(posixpath.join(cur_rel, target_norm)), ""
+            next_state = (_norm_abs_dir(target), ".", "")
+        else:
+            next_state = (_norm_abs_dir(posixpath.join(cur_dir, target_norm)), ".", "")
+    elif _is_abs_path(target):
+        next_state = ("", ".", fingerprint(f"abs:{_norm_abs_dir(target)}"))
+    else:
+        next_state = ("", posixpath.normpath(posixpath.join(cur_rel, target_norm)), "")
+    return _finish_dir_op(next_state)
 
 
 def _dir_scope_token(cur_dir: str, cur_rel: str, opaque_dir: str, anchor_fp: str) -> str:
@@ -379,25 +401,39 @@ def _attach_call_target(
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
+    member_pairs: list[list[str]] | tuple[list[str], ...] = (),
 ) -> None:
-    """为进行中调用附着脱敏检查目标（仅当尚无检查目标时补齐）。"""
+    """为进行中调用附着脱敏检查目标（仅当尚无检查目标时锁定启动身份）。"""
     if check_key and not info.get("ckey"):
         info["ckey"] = str(check_key)[:64]
-    if member_keys and not info.get("mkeys"):
+    if member_pairs and not info.get("mpairs"):
+        info["mpairs"] = [[str(m[0])[:64], command_label(str(m[1]))[:120]] for m in member_pairs[:32]]
+        if not info.get("mkeys"):
+            info["mkeys"] = [m[0] for m in info["mpairs"]]
+    elif member_keys and not info.get("mkeys"):
         info["mkeys"] = [str(mk)[:64] for mk in member_keys[:32]]
     if label and not info.get("label"):
         info["label"] = command_label(label)[:120]
 
 
-def lookup_open_target(
+def lookup_open_spec(
     session: dict, event_key: str, call_id: str = ""
-) -> tuple[str, list[str], str]:
-    """按 calls 登记 -> 待对账队列项 的顺序还原在途检查的脱敏目标，供无参数终态回调结算。"""
+) -> tuple[str, list[list[str]], str]:
+    """按 calls 启动登记 -> 待对账队列项 的顺序还原在途检查的锁定目标 (check_key, member_pairs, label)。"""
     if event_key:
         info = _calls(session).get(event_key)
         if isinstance(info, dict) and isinstance(info.get("ckey"), str) and info["ckey"]:
+            label = str(info.get("label") or "")
+            raw_mp = info.get("mpairs")
+            if isinstance(raw_mp, list) and raw_mp:
+                mpairs = [
+                    [str(m[0]), str(m[1])]
+                    for m in raw_mp
+                    if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0] and isinstance(m[1], str)
+                ]
+                return info["ckey"], mpairs, label
             mkeys = [str(mk) for mk in (info.get("mkeys") or []) if isinstance(mk, str) and mk]
-            return info["ckey"], mkeys, str(info.get("label") or "")
+            return info["ckey"], [[mk, label] for mk in mkeys], label
     for it in session.get("pendingReconciles") or []:
         if not isinstance(it, dict):
             continue
@@ -407,9 +443,21 @@ def lookup_open_target(
             key = str(it.get("key") or "")
             if key:
                 members = it.get("members") or []
-                mkeys = [str(m[0]) for m in members if isinstance(m, list) and m and isinstance(m[0], str)]
-                return key, mkeys, str(it.get("label") or "")
+                mpairs = [
+                    [str(m[0]), str(m[1])]
+                    for m in members
+                    if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0] and isinstance(m[1], str)
+                ]
+                return key, mpairs, str(it.get("label") or "")
     return "", [], ""
+
+
+def lookup_open_target(
+    session: dict, event_key: str, call_id: str = ""
+) -> tuple[str, list[str], str]:
+    """按 calls 登记 -> 待对账队列项 的顺序还原在途检查的脱敏目标，供无参数终态回调结算。"""
+    key, mpairs, label = lookup_open_spec(session, event_key, call_id)
+    return key, [m[0] for m in mpairs], label
 
 
 def begin_key(
@@ -419,8 +467,9 @@ def begin_key(
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
+    member_pairs: list[list[str]] | tuple[list[str], ...] = (),
 ) -> bool:
-    """以脱敏事件键登记启动中检查调用的源码版本、执行序号与脱敏检查目标。"""
+    """以脱敏事件键登记启动中检查调用的源码版本、执行序号与启动锁定的脱敏检查目标。"""
     if not key:
         return False
     pending = session["pendingChecks"]
@@ -433,10 +482,10 @@ def begin_key(
     if key not in calls:
         _evict_call_slot(session, calls, track_eviction=True)
         entry: dict[str, Any] = {"rev": rev, "seq": verification.next_seq(session)}
-        _attach_call_target(entry, check_key, member_keys, label)
+        _attach_call_target(entry, check_key, member_keys, label, member_pairs)
         calls[key] = entry
     else:
-        _attach_call_target(calls[key], check_key, member_keys, label)
+        _attach_call_target(calls[key], check_key, member_keys, label, member_pairs)
     return True
 
 
@@ -453,6 +502,7 @@ def call_identity(
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
+    member_pairs: list[list[str]] | tuple[list[str], ...] = (),
 ) -> tuple[int, int]:
     """查询或首次分配进行中检查调用的 (源码版本, 执行序号)，同一次调用的所有回调共享同一身份。"""
     if not key:
@@ -460,7 +510,7 @@ def call_identity(
     calls = _calls(session)
     info = calls.get(key)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
-        _attach_call_target(info, check_key, member_keys, label)
+        _attach_call_target(info, check_key, member_keys, label, member_pairs)
         return info["rev"], info["seq"]
     pending_hit = _find_pending_identity(session, key, call_id)
     if pending_hit is not None:
@@ -471,7 +521,7 @@ def call_identity(
             pending[key] = rev
         _evict_call_slot(session, calls, track_eviction=True)
         entry: dict[str, Any] = {"rev": rev, "seq": seq}
-        _attach_call_target(entry, check_key, member_keys, label)
+        _attach_call_target(entry, check_key, member_keys, label, member_pairs)
         calls[key] = entry
         return rev, seq
     if key in (session.get("evictedCalls") or []):
@@ -485,7 +535,7 @@ def call_identity(
     seq = verification.next_seq(session)
     _evict_call_slot(session, calls, track_eviction=True)
     entry = {"rev": rev, "seq": seq}
-    _attach_call_target(entry, check_key, member_keys, label)
+    _attach_call_target(entry, check_key, member_keys, label, member_pairs)
     calls[key] = entry
     return rev, seq
 
@@ -817,10 +867,23 @@ def finish_command(
     fallback_key: str = "",
     fallback_members: list[str] | tuple[str, ...] = (),
     fallback_label: str = "",
+    fallback_member_pairs: list[list[str]] | None = None,
 ) -> None:
     open_key, open_label, member_pairs, scope, parts, reliable = resolve_command_targets(
         cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
     )
+    # 若该调用在 PreToolUse / 先前回调已锁定启动时的目录与检查身份，始终沿用启动身份，
+    # 不受 PostToolUse 省略 args.Cwd、切换 cwd 或重排 workspacePaths 影响。
+    if parts and fallback_key:
+        open_key = fallback_key
+        if fallback_label:
+            open_label = command_label(fallback_label)
+        if fallback_member_pairs is not None:
+            member_pairs = [[m[0], command_label(m[1])] for m in fallback_member_pairs]
+        elif fallback_members:
+            member_pairs = [[mk, open_label] for mk in fallback_members]
+        else:
+            member_pairs = []
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if type(seq) is not int or seq <= 0:
         seq = verification.next_seq(session)

@@ -758,6 +758,7 @@ def _handle_pre_tool_use(
                     check_key=open_key,
                     member_keys=[m[0] for m in member_pairs],
                     label=open_label,
+                    member_pairs=member_pairs,
                 )
                 return anchored or began
 
@@ -853,11 +854,12 @@ def _handle_post_tool_use(
             or failure_tracker.limited(error)
             or host_status in results.NOT_EXECUTED
         )
-        known_key, known_members, known_label = (
-            results.lookup_open_target(session, event_key, tool_call_id)
+        known_key, known_mpairs, known_label = (
+            results.lookup_open_spec(session, event_key, tool_call_id)
             if tool_name == "run_command"
             else ("", [], "")
         )
+        known_members = [m[0] for m in known_mpairs]
         if event_key:
             if event_key in session["recentCalls"]:
                 # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
@@ -923,6 +925,7 @@ def _handle_post_tool_use(
                             check_key=t_key if t_parts else "",
                             member_keys=[m[0] for m in t_mpairs] if t_parts else (),
                             label=t_label if t_parts else "",
+                            member_pairs=t_mpairs if t_parts else (),
                         )
                     else:
                         revision, call_seq = session["revision"], verification.next_seq(session)
@@ -965,6 +968,10 @@ def _handle_post_tool_use(
                 claimed_step=matched_step,
                 exec_dir=exec_dir,
                 anchor_fp=anchor_fp,
+                fallback_key=known_key,
+                fallback_members=known_members,
+                fallback_label=known_label,
+                fallback_member_pairs=known_mpairs if known_key else None,
             )
             return True
         if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
@@ -1077,6 +1084,7 @@ def _handle_post_tool_use(
                 fallback_key=known_key,
                 fallback_members=known_members,
                 fallback_label=known_label,
+                fallback_member_pairs=known_mpairs if known_key else None,
             )
             changed = True
 
