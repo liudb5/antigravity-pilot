@@ -8,7 +8,7 @@ from typing import Any
 from core import failure_tracker, verification
 from core.redaction import command_label, fingerprint
 from hooks.guards import is_test_or_verify_command, has_masked_exit_code
-from hooks.transcript_tail import lookup_evidence, lookup_result
+from hooks.transcript_tail import NOT_EXECUTED_STATUSES, lookup_evidence, lookup_result
 
 
 def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
@@ -28,7 +28,7 @@ def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
 
 
 IN_PROGRESS = frozenset({"RUNNING", "PENDING", "IN_PROGRESS", "QUEUED"})
-NOT_EXECUTED = frozenset({"CANCELLED", "CANCELED", "REJECTED", "DENIED", "SKIPPED", "BLOCKED", "ABORTED"})
+NOT_EXECUTED = NOT_EXECUTED_STATUSES
 
 
 def host_status(payload: dict) -> str:
@@ -40,6 +40,8 @@ def outcome(
 ) -> tuple[str, int | None, str]:
     """Host success without a log is valid for legacy synchronous PostToolUse."""
     state = host_status(payload)
+    if state in NOT_EXECUTED:
+        return "", None, "unknown"
     error = str(payload.get("error") or "").strip()
     code = payload.get("exitCode", payload.get("exit_code"))
     if type(code) is not int:

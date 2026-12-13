@@ -12,8 +12,11 @@ _EXIT_PHRASE_RE = re.compile(
 
 
 def cancelled(error: str) -> bool:
-    return bool(re.search(r"(?i)\buser (?:denied|declined|rejected|cancell?ed|aborted)\b|"
-                          r"cancell?ed by (?:the )?user|用户(?:已)?(?:取消|拒绝)", error))
+    return bool(re.search(
+        r"(?i)\buser (?:denied|declined|rejected|cancell?ed|aborted|skipped|blocked)\b|"
+        r"cancell?ed by (?:the )?user|tool not executed|用户(?:已)?(?:取消|拒绝|跳过)",
+        error,
+    ))
 
 
 def limited(error: str) -> bool:

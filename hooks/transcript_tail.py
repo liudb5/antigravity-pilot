@@ -17,6 +17,18 @@ TAIL_READ_BYTES = 256 * 1024
 _CMD_EXIT_RE = re.compile(r"Command exited with code (-?\d+)")
 _BG_TASK_ID_RE = re.compile(r"background\s+task\s+with\s+task\s+id:\s*([^\s\"'<>]+)", re.IGNORECASE)
 _BG_TASK_DONE_RE = re.compile(r'Task\s+id\s+"([^"]+)"\s+finished\s+with\s+result:', re.IGNORECASE)
+# 未实际执行完毕的宿主/日志状态（与直接 Hook 回调共享同一集合，优先于退出码判定）
+NOT_EXECUTED_STATUSES = frozenset({
+    "CANCELLED",
+    "CANCELED",
+    "REJECTED",
+    "DENIED",
+    "SKIPPED",
+    "BLOCKED",
+    "ABORTED",
+})
+# 不得作为普通命令结果行的日志记录类型（SYSTEM_MESSAGE 仅用于按任务 ID 匹配后台完成通知）
+_NON_RESULT_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL", "SYSTEM_MESSAGE"})
 _BRAIN_SUBDIRS: tuple[str, ...] = (
     "antigravity",
     "antigravity-cli",
@@ -234,8 +246,10 @@ def _extract_result_from_record(
     content = str(rec.get("content") or "")
     error = str(rec.get("error") or "")
     status = str(rec.get("status") or "").upper()
-    if status in ("CANCELLED", "CANCELED"):
-        return "User cancelled", None
+    if status in NOT_EXECUTED_STATUSES:
+        if status in ("CANCELLED", "CANCELED"):
+            return "User cancelled", None
+        return f"Tool not executed ({status.lower()})", None
     if status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS") and not error:
         # 若命令因超时转为后台任务，尝试匹配后续已落盘的后台任务完成消息
         bg_match = _BG_TASK_ID_RE.search(content)
@@ -331,9 +345,11 @@ def lookup_evidence(
                     rec_idx if type(rec_idx) is int else None,
                     sys_content,
                 )
+            # SYSTEM_MESSAGE 仅用于按任务 ID 匹配后台完成通知，绝不作为普通命令结果行候选
+            continue
         if cmd_hash and deferred_hit is None:
             scanned.append(rec)
-        if deferred_hit is not None or rec_type in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
+        if deferred_hit is not None or rec_type in _NON_RESULT_TYPES:
             continue
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
         if actual_id and call_id:
@@ -394,7 +410,7 @@ def lookup_evidence(
             if step is not None or (min_step is not None and target_step > min_step):
                 return "", None, target_step
             continue
-        if str(target.get("type", "")).upper() in ("USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL"):
+        if str(target.get("type", "")).upper() in _NON_RESULT_TYPES:
             continue
         actual_id = target.get("tool_call_id") or target.get("toolCallId")
         if actual_id and call_id and actual_id != call_id:
