@@ -27,6 +27,15 @@ from hooks.config import atomic_write_json, file_lock, load_config, resolve_data
 MAX_AUDIT_LINES = 100
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 
+DEFAULT_HOST_PAYLOAD_STATS: dict[str, int] = {
+    "runCommandTotal": 0,
+    "withStepIdx": 0,
+    "withoutStepIdx": 0,
+    "withCallId": 0,
+    "withError": 0,
+    "withExitCode": 0,
+}
+
 DEFAULT_SESSION: dict[str, Any] = {
     "conversationId": "default",
     "updatedAt": 0.0,
@@ -100,6 +109,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "sessionLastTestCmd": "",
     "sessionLastTestPassed": None,
     "sessionDirtySinceLastTest": False,
+    # 只读脱敏诊断：统计 run_command 宿主回调的字段完整性（仅计次，不保存任何内容）
+    "hostPayloadStats": DEFAULT_HOST_PAYLOAD_STATS.copy(),
 }
 
 
@@ -227,6 +238,22 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     else:
         session["calls"] = {}
         session["stateRecovered"] = True
+    raw_stats = session.get("hostPayloadStats")
+    if isinstance(raw_stats, dict):
+        clean_stats: dict[str, int] = {}
+        for stat_key, stat_default in DEFAULT_HOST_PAYLOAD_STATS.items():
+            stat_val = raw_stats.get(stat_key, stat_default)
+            if type(stat_val) is int and stat_val >= 0:
+                clean_stats[stat_key] = stat_val
+            else:
+                clean_stats[stat_key] = stat_default
+                session["stateRecovered"] = True
+        if any(stat_key not in DEFAULT_HOST_PAYLOAD_STATS for stat_key in raw_stats):
+            session["stateRecovered"] = True
+        session["hostPayloadStats"] = clean_stats
+    else:
+        session["hostPayloadStats"] = DEFAULT_HOST_PAYLOAD_STATS.copy()
+        session["stateRecovered"] = True
     for key in ("testWeakeningEvents", "assertionFindings"):
         sanitized = []
         for item in session[key][-10:]:
@@ -285,6 +312,29 @@ def update_session(
             _sanitize_state(session)
             atomic_write_json(path, session)
         return session
+
+
+def record_run_command_payload(
+    session: dict[str, Any],
+    *,
+    has_step_idx: bool,
+    has_call_id: bool,
+    has_error: bool,
+    has_exit_code: bool,
+) -> None:
+    """只读脱敏计次：统计 run_command 宿主回调是否携带 stepIdx/callId/error/exitCode。"""
+    stats = session.get("hostPayloadStats")
+    if not isinstance(stats, dict):
+        stats = session["hostPayloadStats"] = DEFAULT_HOST_PAYLOAD_STATS.copy()
+    stats["runCommandTotal"] = int(stats.get("runCommandTotal") or 0) + 1
+    step_key = "withStepIdx" if has_step_idx else "withoutStepIdx"
+    stats[step_key] = int(stats.get(step_key) or 0) + 1
+    if has_call_id:
+        stats["withCallId"] = int(stats.get("withCallId") or 0) + 1
+    if has_error:
+        stats["withError"] = int(stats.get("withError") or 0) + 1
+    if has_exit_code:
+        stats["withExitCode"] = int(stats.get("withExitCode") or 0) + 1
 
 
 def clear_breaker_state(session: dict[str, Any]) -> None:

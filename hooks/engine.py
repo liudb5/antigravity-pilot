@@ -44,6 +44,7 @@ from hooks.state import (  # noqa: E402
     cleanup_old_sessions,
     clear_breaker_state,
     load_session,
+    record_run_command_payload,
     update_session,
 )
 from hooks.transcript_tail import (  # noqa: E402
@@ -727,6 +728,9 @@ def _handle_post_tool_use(
         return {}
     step = payload.get("stepIdx", payload.get("step_idx"))
     step_int = step if type(step) is int else None
+    raw_payload_error = bool(str(payload.get("error") or "").strip())
+    raw_payload_code = payload.get("exitCode", payload.get("exit_code"))
+    has_payload_exit_code = type(raw_payload_code) is int
     min_step = (
         latest_step_index(transcript_path)
         if tool_name == "run_command" and status == "unknown" and step_int is None and transcript_path
@@ -754,6 +758,15 @@ def _handle_post_tool_use(
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
         changed, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        if tool_name == "run_command":
+            record_run_command_payload(
+                session,
+                has_step_idx=step_int is not None,
+                has_call_id=bool(tool_call_id),
+                has_error=raw_payload_error,
+                has_exit_code=has_payload_exit_code,
+            )
+            changed = True
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
         call_seq: int | None = None

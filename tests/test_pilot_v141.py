@@ -1818,3 +1818,81 @@ class RandomizedDifferentialTests(unittest.TestCase):
                                            transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), data)
             self.assertEqual(stop, {})
             self.assertIs(build_verification_report("demo", data)["passed"], True)
+
+
+class HostPayloadStatsTests(QueueCase):
+    """宿主回调字段完整性诊断计数：仅脱敏计次，不保存原始内容，并兼容旧会话与损坏净化。"""
+
+    def test_counts_run_command_payload_fields_across_callbacks(self):
+        # 1. 带 stepIdx、callId、RUNNING 状态（无 error/exitCode）
+        self.event(
+            "PostToolUse",
+            transcriptPath=str(self.tp),
+            toolCall={"name": "run_command", "id": "c1", "args": {"CommandLine": "npm test"}},
+            stepIdx=10,
+            status="RUNNING",
+        )
+        # 2. 同一调用最终完成：带 stepIdx、callId、exitCode
+        self.event(
+            "PostToolUse",
+            transcriptPath=str(self.tp),
+            toolCall={"name": "run_command", "id": "c1", "args": {"CommandLine": "npm test"}},
+            stepIdx=10,
+            status="DONE",
+            exitCode=0,
+        )
+        # 3. 无 stepIdx、无 callId、带 error
+        self.event(
+            "PostToolUse",
+            transcriptPath=str(self.tp),
+            toolCall={"name": "run_command", "id": "", "args": {"CommandLine": "npm test"}},
+            error="exit status 1",
+        )
+        # 非 run_command 工具不得计入
+        self._edit("e2")
+        stats = self.state()["hostPayloadStats"]
+        self.assertEqual(
+            stats,
+            {
+                "runCommandTotal": 3,
+                "withStepIdx": 2,
+                "withoutStepIdx": 1,
+                "withCallId": 2,
+                "withError": 1,
+                "withExitCode": 1,
+            },
+        )
+
+    def test_legacy_session_without_host_payload_stats_loads_cleanly(self):
+        st = self.state()
+        st.pop("hostPayloadStats", None)
+        path = self.data / "sessions" / f"{self.cid}.json"
+        path.write_text(json.dumps(st), encoding="utf-8")
+        loaded = state.load_session(self.cid, self.data)
+        self.assertFalse(loaded["stateRecovered"])
+        self.assertEqual(loaded["hostPayloadStats"], state.DEFAULT_HOST_PAYLOAD_STATS)
+
+    def test_corrupted_host_payload_stats_is_sanitized_and_marks_recovered(self):
+        st = self.state()
+        st["hostPayloadStats"] = {
+            "runCommandTotal": -1,
+            "withStepIdx": "bad",
+            "withoutStepIdx": 2,
+            "extraField": "should-be-dropped",
+        }
+        path = self.data / "sessions" / f"{self.cid}.json"
+        path.write_text(json.dumps(st), encoding="utf-8")
+        loaded = state.load_session(self.cid, self.data)
+        self.assertTrue(loaded["stateRecovered"])
+        self.assertEqual(
+            loaded["hostPayloadStats"],
+            {
+                "runCommandTotal": 0,
+                "withStepIdx": 0,
+                "withoutStepIdx": 2,
+                "withCallId": 0,
+                "withError": 0,
+                "withExitCode": 0,
+            },
+        )
+
