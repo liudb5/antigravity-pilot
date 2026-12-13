@@ -530,3 +530,39 @@ def settle(
         members=item.get("members") or (),
     )
     _sync_verdict(session)
+
+
+def revoke_pass(
+    session: dict[str, Any],
+    commands: list[str],
+    revision: int,
+    seq: int,
+    config: dict[str, Any] | None = None,
+    *,
+    fallback_chain_pass: dict[str, int] | None = None,
+) -> None:
+    """撤销指定 (revision, seq) 曾认证的通过结果（仅影响同版本同序号条目，不覆盖更新证据）。"""
+    if config is not None:
+        sync_requirements(session, config)
+    if not commands:
+        return
+    checks = session["checks"]
+    if len(commands) > 1:
+        combo_key = identity(" && ".join(commands))
+        passes = session.get("chainPasses")
+        if isinstance(passes, dict):
+            prev = passes.get(combo_key)
+            if isinstance(prev, dict) and prev.get("rev") == revision and prev.get("seq") == seq:
+                if fallback_chain_pass is not None:
+                    passes[combo_key] = fallback_chain_pass
+                else:
+                    passes.pop(combo_key, None)
+        target_keys = [identity(part) for part in commands]
+    else:
+        target_keys = [identity(commands[0])]
+    for key in target_keys:
+        entry = checks.get(key)
+        if (isinstance(entry, dict) and entry.get("revision") == revision
+                and entry.get("seq") == seq and entry.get("status") == "passed"):
+            entry.update(exitCode=None, status="unknown")
+    _sync_verdict(session)

@@ -157,6 +157,55 @@ def close_call_identity(session: dict, key: str, *, step: int | None = None) -> 
     return resolved_rev, verification.next_seq(session)
 
 
+def _settled_calls(session: dict) -> dict[str, dict[str, Any]]:
+    settled = session.get("settledCalls")
+    if not isinstance(settled, dict):
+        settled = session["settledCalls"] = {}
+    return settled
+
+
+def remember_settled(session: dict, event_key: str, revision: int, seq: int, ok: bool) -> None:
+    """登记已结算调用的脱敏结论摘要，供冲突终态回调撤销此前误认证的通过。"""
+    if not event_key:
+        return
+    settled = _settled_calls(session)
+    if event_key not in settled and len(settled) >= 128:
+        settled.pop(next(iter(settled)))
+    settled[event_key] = {"rev": revision, "seq": seq, "ok": bool(ok)}
+
+
+def revoke_passed_call(
+    session: dict,
+    config: dict | None,
+    *,
+    event_key: str,
+    revision: int,
+    seq: int,
+    cmd: str,
+    remove_outcome: bool,
+) -> None:
+    """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销该次通过认证并同步结算流水。"""
+    parts, _ = check_parts(cmd, config or {})
+    log = session.get("outcomeLog")
+    if isinstance(log, list) and remove_outcome:
+        log[:] = [rec for rec in log if rec.get("seq") != seq]
+    fallback_chain_pass: dict[str, int] | None = None
+    if len(parts) > 1 and isinstance(log, list):
+        combo_key = verification.identity(" && ".join(parts))
+        for rec in reversed(log):
+            if (rec.get("ok") is True and rec.get("ckey") == combo_key
+                    and len(rec.get("mkeys") or []) > 1 and rec.get("seq") != seq):
+                fallback_chain_pass = {"rev": rec["rev"], "seq": rec["seq"]}
+                break
+    verification.revoke_pass(
+        session, parts, revision, seq, config, fallback_chain_pass=fallback_chain_pass
+    )
+    if remove_outcome:
+        _settled_calls(session).pop(event_key, None)
+        if isinstance(log, list):
+            _replay_outcomes(session, config, log, allow_untrip=False)
+
+
 def _item_event_key(item: dict[str, Any]) -> str:
     """从待对账记录还原其去重事件键（与 PostToolUse 的 event_key 一致）。"""
     ev = str(item.get("eventKey") or "")
@@ -200,11 +249,14 @@ def finish_command(
         used_step = claimed_step if type(claimed_step) is int else step
         if type(used_step) is int:
             verification.remember_claim(session, used_step)
+    effective_status = status if reliable or error else "unknown"
+    if effective_status in ("passed", "failed") and event_key:
+        remember_settled(session, event_key, revision, seq, ok=(effective_status == "passed"))
     if parts:
         verification.record(
             session,
             cmd,
-            status if reliable or error else "unknown",
+            effective_status,
             code if reliable else None,
             revision,
             config,
@@ -475,8 +527,10 @@ def reconcile_pending(
             continue
         queue.remove(item)
         verification.remember_claim(session, item.get("step"))
-        # 日志回填结算后立即关闭该调用身份，防止随后到达的最终回调重复计数
-        close_call(session, _item_event_key(item))
+        # 日志回填结算后立即关闭该调用身份并登记结论摘要，供冲突终态回调核对
+        ev_key = _item_event_key(item)
+        close_call(session, ev_key)
+        remember_settled(session, ev_key, item["revision"], item["seq"], ok=(status == "passed"))
         verification.settle(session, item, status, code, config)
         changed = True
         if not update_failures:

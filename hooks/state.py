@@ -67,6 +67,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "pendingChecks": {},
     # 进行中调用的身份表（fingerprint(callId) -> {"rev": int, "seq": int}），确保同一次调用共享版本与序号
     "calls": {},
+    # 已结算调用的脱敏摘要（eventKey -> {"rev": int, "seq": int, "ok": bool}），供冲突终态回调撤销认证
+    "settledCalls": {},
     "recentCalls": [],
     "lastFailureKey": "",
     "failureKind": "",
@@ -242,6 +244,20 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["calls"] = clean_calls
     else:
         session["calls"] = {}
+        session["stateRecovered"] = True
+    raw_settled = session.get("settledCalls")
+    if isinstance(raw_settled, dict):
+        clean_settled: dict[str, dict[str, Any]] = {}
+        for k, v in list(raw_settled.items())[-128:]:
+            if (isinstance(k, str) and k and isinstance(v, dict)
+                    and type(v.get("rev")) is int and type(v.get("seq")) is int
+                    and type(v.get("ok")) is bool):
+                clean_settled[k] = {"rev": v["rev"], "seq": v["seq"], "ok": v["ok"]}
+            else:
+                session["stateRecovered"] = True
+        session["settledCalls"] = clean_settled
+    else:
+        session["settledCalls"] = {}
         session["stateRecovered"] = True
     raw_chain_passes = session.get("chainPasses")
     if isinstance(raw_chain_passes, dict):
@@ -578,6 +594,7 @@ def _downgrade_damaged(session: dict[str, Any]) -> None:
     """保留可恢复的信息，但损坏记录不能证明验收通过。"""
     session["pendingReconciles"] = []
     session["chainPasses"] = {}
+    session["settledCalls"] = {}
     for check in session["checks"].values():
         clear_pending_meta(check)
         if check["status"] == "passed":

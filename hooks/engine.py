@@ -786,6 +786,58 @@ def _handle_post_tool_use(
         call_seq: int | None = None
         if event_key:
             if event_key in session["recentCalls"]:
+                # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
+                settled = (session.get("settledCalls") or {}).get(event_key) if tool_name == "run_command" else None
+                if not (isinstance(settled, dict) and settled.get("ok") is True):
+                    return changed
+                is_not_exec = (
+                    failure_tracker.cancelled(error)
+                    or failure_tracker.limited(error)
+                    or host_status in results.NOT_EXECUTED
+                )
+                if is_not_exec:
+                    results.revoke_passed_call(
+                        session,
+                        config,
+                        event_key=event_key,
+                        revision=settled["rev"],
+                        seq=settled["seq"],
+                        cmd=cmd_text,
+                        remove_outcome=True,
+                    )
+                    if type(matched_step) is int:
+                        verification.remember_claim(session, matched_step)
+                    session["pauseRetries"] = True
+                    return True
+                if not in_progress and (status == "failed" or error):
+                    was_tripped = bool(session.get("circuitBreakerTripped"))
+                    results.revoke_passed_call(
+                        session,
+                        config,
+                        event_key=event_key,
+                        revision=settled["rev"],
+                        seq=settled["seq"],
+                        cmd=cmd_text,
+                        remove_outcome=False,
+                    )
+                    results.finish_command(
+                        session,
+                        config,
+                        cmd_text,
+                        settled["rev"],
+                        error or f"exit status {code}",
+                        code,
+                        "failed",
+                        is_readonly_shell_command(cmd_text),
+                        step=step_int,
+                        call_id=tool_call_id,
+                        seq=settled["seq"],
+                        event_key=event_key,
+                        claimed_step=matched_step,
+                    )
+                    if not was_tripped and session.get("circuitBreakerTripped"):
+                        breaker_triggered = True
+                    return True
                 return changed
             if tool_name == "run_command":
                 # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本
