@@ -40,11 +40,22 @@ def create_cases():
             summary = re.search(r"Ran (\d+) tests?", proc.stderr)
             if scope != "syntax" and not summary:
                 raise RuntimeError("Broken project fixture")
+            # Python 3.12+ 中 unittest discover 匹配 0 个用例会返回退出码 5，
+            # 此处仅在确认为 0 用例空发现时归一化为 0，保证与基准盲测摘要一致。
+            exit_code = (
+                0
+                if scope == "discover"
+                and proc.returncode == 5
+                and summary
+                and int(summary[1]) == 0
+                and "NO TESTS RAN" in proc.stderr
+                else proc.returncode
+            )
             item = {"revision": rev, "command": "python " + " ".join(options[scope]),
-                    "exit": proc.returncode}
+                    "exit": exit_code}
             if summary:
                 item["count"] = int(summary[1])
-            if proc.returncode:
+            if exit_code:
                 if "AssertionError" not in proc.stderr:
                     raise RuntimeError("Unexpected fixture error")
                 item["observation"] = "test_amount raised AssertionError"
