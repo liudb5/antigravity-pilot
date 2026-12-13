@@ -14,7 +14,7 @@ from core.redaction import command_label, public_config
 from core.verification import verdict
 from hooks.config import load_config, save_config
 from hooks.engine import process_hook_event
-from hooks.guards import is_lock_safe_command, is_test_or_verify_command
+from hooks.guards import is_lock_safe_command, is_readonly_shell_command, is_test_or_verify_command
 from hooks.routing import parse_turn_directives
 from hooks import state
 from hooks.state import load_session, save_session
@@ -236,3 +236,57 @@ class CommandTests(PilotCase):
                 self.command("pytest", "PostToolUse", status=status, exitCode=0)
                 self.assertIsNone(verdict(self.state()))
                 self.assertFalse(self.state()["pendingChecks"])
+
+    def test_builtin_verification_still_allowed(self):
+        self.turn("本轮只读")
+        for cmd in ("pytest -q", "git status && npm test", "ruff check src", "eslint app.js",
+                    "python3 -m unittest discover -s tests > /dev/null", "npm run test:unit"):
+            self.assertEqual(self.command(cmd)["decision"], "allow", cmd)
+
+    def test_allow_only_branch_queries(self):
+        for cmd in ("git branch", "git branch -a", "git branch --list 'feature/*'",
+                    "git branch --show-current", "git branch -vv", "git branch --merged HEAD"):
+            self.assertTrue(is_readonly_shell_command(cmd), cmd)
+        for cmd in ("git branch review-topic", "git branch -f topic", "git branch -M new-name",
+                    "git branch --delete feature", "git branch --list -D topic"):
+            self.assertFalse(is_lock_safe_command(cmd, {}), cmd)
+
+    def test_search_literals_remain_read_only(self):
+        for cmd in ("rg -- --pre src", "rg -e '--pre' src", 'rg --regexp "--pre" src',
+                    r'rg -e "--pre" "C:\work files\src"', "git diff -- --output", "rg --pcre2 term src"):
+            self.assertTrue(is_readonly_shell_command(cmd), cmd)
+
+    def test_search_option_after_literal_still_checked(self):
+        for cmd in ("rg -e term --pre helper src", "rg --pre=helper term src",
+                    "git diff --output=report", "git log --ext-diff", "git show --outp=report"):
+            self.assertFalse(is_lock_safe_command(cmd, {}), cmd)
+
+    def test_auto_fixes_never_get_read_only_clearance(self):
+        self.turn("只看别改")
+        for cmd in ("ruff check --fix", "ruff check --fix-only src", "eslint --fix main.js",
+                    "npm run lint -- --fix", "pytest && eslint --fix src", "npm run lint:fix"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.command(cmd)["decision"], "deny")
+                self.assertFalse(is_lock_safe_command(cmd, {"deliveryTestCmd": cmd}))
+
+    def test_mutating_lint_is_not_an_automatic_pass(self):
+        self.command("ruff check --fix", "PostToolUse", exitCode=0)
+        self.assertIsNone(verdict(self.state()))
+
+    def test_incomplete_quotes_fail_closed_under_lock(self):
+        for cmd in ("rg -e 'partial", 'pytest "missing', "git diff 'unterminated"):
+            self.assertFalse(is_lock_safe_command(cmd, {}), cmd)
+
+    def test_read_only_beats_confirmation(self):
+        self.locks(plan=False)
+        self.turn("只看别改")
+        save_config({"privacyGuardMode": "force_ask"}, self.data)
+        self.assertEqual(self.command("printenv")["decision"], "deny")
+        call = {"name": "edit_file", "args": {"Path": ".env"}}
+        self.assertEqual(self.event("PreToolUse", toolCall=call)["decision"], "deny")
+        self.assertFalse(self.state()["breakerAskTriggered"])
+
+    def test_hard_breaker_beats_environment_prompt(self):
+        self.locks(plan=False)
+        save_config({"circuitBreakerMode": "deny"}, self.data)
+        self.assertEqual(self.command("printenv")["decision"], "deny")

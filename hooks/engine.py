@@ -560,52 +560,56 @@ def _handle_pre_tool_use(
         ))
 
     cmd = extract_command_line(args) if tool_name == "run_command" else ""
+    # 先处理所有硬拒绝，确认提示不能覆盖只读锁、计划锁或其他守卫的拒绝。
+    confirmation = ""
 
     # 1. 隐私敏感路径防泄密守卫
     privacy_mode = config.get("privacyGuardMode", "deny")
     if privacy_mode != "off":
         if tool_name in FILE_READ_TOOLS or tool_name in FILE_WRITE_TOOLS:
             if any(is_sensitive_path(p, config) for p in extract_file_paths(args)):
-                return decide(privacy_mode, "[AGY Pilot 隐私守卫] 目标路径命中敏感凭据保护规则，已禁止访问。")
+                confirmation = "[AGY Pilot 隐私守卫] 目标路径命中敏感凭据保护规则。"
+                if privacy_mode == "deny" or tool_name in FILE_READ_TOOLS:
+                    return decide(privacy_mode, confirmation)
         elif tool_name in FILE_SEARCH_TOOLS:
             if any(is_sensitive_path(t, config) for t in extract_search_targets(args)):
                 return decide(privacy_mode, "[AGY Pilot 隐私守卫] 检索范围命中敏感凭据保护规则，已禁止检索。")
         elif tool_name == "run_command":
             cmd_reason = check_command_sensitive_read(cmd, config)
             if cmd_reason:
-                return decide(privacy_mode, f"[AGY Pilot 隐私守卫] {cmd_reason}，已拦截以防凭据泄露。")
-            env_reason = check_env_dump(cmd)
-            if env_reason:
-                # 环境变量排查在调试中较常见，统一强制确认而非硬拦截
-                return decide("force_ask", (
-                    f"[AGY Pilot 隐私守卫] {env_reason}，请确认是否执行（建议改为只读取所需的单个非敏感变量）。"
-                ))
+                confirmation = f"[AGY Pilot 隐私守卫] {cmd_reason}。"
+                if privacy_mode == "deny":
+                    return decide("deny", confirmation)
+            elif env_reason := check_env_dump(cmd):
+                confirmation = f"[AGY Pilot 隐私守卫] {env_reason}，建议只读取所需的单个非敏感变量。"
 
     # 2. 外传网络与高危命令守卫
     if tool_name == "run_command":
-        net_mode = config.get("outboundNetworkGuard", "force_ask")
-        net_reason = check_outbound_network(cmd) if net_mode != "off" else None
-        if net_reason:
-            return decide(net_mode, f"[AGY Pilot 零外联守卫] {net_reason}。")
-        danger_mode = config.get("dangerousCommandGuard", "force_ask")
-        danger_reason = check_dangerous_command(cmd) if danger_mode != "off" else None
-        if danger_reason:
-            return decide(danger_mode, f"[AGY Pilot 高危命令守卫] {danger_reason}。")
+        for key, title, check in (("outboundNetworkGuard", "零外联", check_outbound_network),
+                                  ("dangerousCommandGuard", "高危命令", check_dangerous_command)):
+            mode = config.get(key, "force_ask")
+            reason = check(cmd) if mode != "off" else None
+            if reason:
+                notice = f"[AGY Pilot {title}守卫] {reason}。"
+                if mode == "deny":
+                    return decide("deny", notice)
+                confirmation += notice
 
         # 只读覆写 / 熔断锁 / Plan 锁生效时（仅主会话），终端仅放行只读排查与测试验证命令
         if (read_only or breaker_active or plan_locked) and not is_lock_safe_command(cmd, config):
             if read_only:
                 return decide("deny", "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，终端仅允许只读排查或测试命令。")
-            if breaker_active and breaker_mode == "force_ask":
+            if breaker_active and breaker_mode == "deny":
+                return decide("deny", "[AGY Pilot 熔断锁] 当前仅允许只读排查或测试复现命令，请先向用户汇报根因与方案。")
+            if confirmation:
+                return decide("force_ask", confirmation)
+            if breaker_active:
                 extras = (["当前 Plan 计划亦尚未获批"] if plan_locked else []) + (
                     ["该命令请求出沙箱执行"] if bypass_sandbox else [])
                 return breaker_ask("该终端命令可能产生写入或副作用。", extras)
-            if breaker_active:
-                return decide("deny", (
-                    "[AGY Pilot 熔断锁] 当前仅允许只读排查或测试复现命令，"
-                    "请先向用户汇报根因与方案（用户可回复“解除熔断”后继续）。"
-                ))
             return decide("ask", "[AGY Pilot Plan 守卫] 计划尚未获批，该终端命令可能修改文件，请确认是否执行。")
+        if confirmation:
+            return decide("force_ask", confirmation)
 
     # 2.5 硬拦截 exit_plan_mode 防只读 Plan Mode 偷跑（仅主会话）
     if tool_name == "exit_plan_mode" and plan_locked:
@@ -626,6 +630,8 @@ def _handle_pre_tool_use(
                 "请先在对话中输出完整计划等待确认（或由用户在提示中加上“跳过审批”）。"
             ))
 
+        if confirmation and not (breaker_active and breaker_mode == "deny"):
+            return decide("force_ask", confirmation)
         workspace_paths = payload.get("workspacePaths")
         cwd_val = payload.get("cwd")
         if not isinstance(workspace_paths, list):

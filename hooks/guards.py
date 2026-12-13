@@ -606,6 +606,8 @@ def _split_shell_segments(cmd: str, *, reject_redirect: bool = False) -> list[st
         buf.append(ch)
         i += 1
 
+    if reject_redirect and (quote or escaped):
+        return []
     tail = "".join(buf).strip()
     if tail:
         segments.append(tail)
@@ -628,42 +630,66 @@ def _strip_env_prefix(segment: str) -> str:
     return cur
 
 
-# 只读命令中仍可能产生写入/删除副作用的参数
-_FIND_WRITE_ARGS_RE = re.compile(r"(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b")
-_GIT_BRANCH_WRITE_ARGS_RE = re.compile(r"(?:^|\s)(?:-[dDmMcC]\b|--delete\b|--move\b|--copy\b|--force\b)")
-_DATE_SET_ARGS_RE = re.compile(r"(?:^|\s)(?:-s\b|--set\b)")
-# git diff/log/show --output=FILE 会写文件、--ext-diff 会执行外部程序；rg --pre CMD 会执行任意命令
-_GIT_READ_WRITE_OPTIONS = ("output", "ext-diff")
-_RG_EXEC_OPTIONS = ("pre",)
+_FIND_WRITE_ARGS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+_BRANCH_LIST_FLAGS = {"--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
+_BRANCH_QUERY_FLAGS = {"--all", "--remotes", "--verbose", "--no-color", "--show-current",
+                       "--format", "--sort", "--column", "--no-column", "--color", "--abbrev", "--no-abbrev"}
 
 
-def _has_long_option(segment: str, names: tuple[str, ...]) -> bool:
-    """判断子命令是否带有指定长参数（含 git 支持的唯一前缀缩写，如 --outp=x）。"""
-    for tok in segment.split():
-        tok = tok.lstrip("'\"")
-        if not tok.startswith("--") or len(tok) <= 2:
+def _branch_query(args: list[str]) -> bool:
+    """裸名称会创建分支，仅显式查询形式允许额外的位置参数。"""
+    listing = False
+    for arg in args:
+        flag = arg.split("=", 1)[0]
+        if flag in _BRANCH_LIST_FLAGS or arg == "-l":
+            listing = True
+        elif arg == "--":
+            return listing
+        elif flag in _BRANCH_QUERY_FLAGS or re.fullmatch(r"-[arv]+", arg):
             continue
-        opt = tok[2:].split("=", 1)[0].rstrip("'\"").lower()
-        if opt and any(name.startswith(opt) for name in names):
-            return True
-    return False
+        elif arg.startswith("-") or not listing:
+            return False
+    return True
+
+
+def _option_names(args: list[str], value_flags: tuple[str, ...] = ()) -> set[str]:
+    """按工具的参数语义区分选项、选项值和 -- 之后的字面量。"""
+    options = set()
+    tokens = iter(args)
+    for arg in tokens:
+        if arg == "--":
+            break
+        if arg in value_flags:
+            next(tokens, None)
+        elif arg.startswith("-"):
+            options.add(arg.split("=", 1)[0])
+    return options
 
 
 def _is_readonly_segment(clean: str) -> bool:
     """判定单个子命令是否为无副作用的只读排查命令（排除 find -delete/-exec、git branch -D 等写入型参数）。"""
     if not READONLY_COMMAND_RE.match(clean):
         return False
-    lower = clean.lower()
-    if re.match(r"^find\b", lower) and _FIND_WRITE_ARGS_RE.search(clean):
+    try:
+        program, *args = shlex.split(clean)
+    except ValueError:
         return False
-    if re.match(r"^git\s+branch\b", lower) and _GIT_BRANCH_WRITE_ARGS_RE.search(clean):
-        return False
-    if re.match(r"^git\s+(?:diff|log|show)\b", lower) and _has_long_option(clean, _GIT_READ_WRITE_OPTIONS):
-        return False
-    if re.match(r"^rg\b", lower) and _has_long_option(clean, _RG_EXEC_OPTIONS):
-        return False
-    if re.match(r"^date\b", lower) and _DATE_SET_ARGS_RE.search(clean):
-        return False
+    program = program.lower()
+    if program == "git":
+        subcommand = args[0].lower()
+        if subcommand == "branch":
+            return _branch_query(args[1:])
+        if subcommand in ("diff", "log", "show"):
+            # Git 接受长参数的唯一前缀缩写。
+            options = _option_names(args[1:])
+            return not any(name.startswith(opt) for opt in options if opt.startswith("--")
+                           for name in ("--output", "--ext-diff"))
+    if program == "rg":
+        return "--pre" not in _option_names(args, ("-e", "--regexp", "-g", "--glob", "-f", "--file"))
+    if program == "find":
+        return _FIND_WRITE_ARGS.isdisjoint(args)
+    if program == "date":
+        return not any(arg.startswith("-s") or arg.split("=", 1)[0] == "--set" for arg in args)
     return True
 
 
@@ -695,6 +721,15 @@ def _trusted_check(command: str, config: dict[str, Any]) -> bool:
     return bool(trusted and (command == trusted or command.startswith(trusted + " ")))
 
 
+def _check_writes(command: str) -> bool:
+    # npm 的 -- 会把随后的选项转发给检查工具，仍需检查自动修复参数。
+    try:
+        return any(arg.split("=", 1)[0] in ("--fix", "--fix-only", "--write", "--output-file")
+                   or arg.endswith(":fix") for arg in shlex.split(command))
+    except ValueError:
+        return True
+
+
 def _builtin_check(command: str) -> bool:
     return any(pat.match(command) for pat in TEST_COMMAND_PATTERNS)
 
@@ -707,7 +742,7 @@ def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
         return True
     for seg in _split_shell_segments(cmd):
         clean = _strip_env_prefix(seg)
-        if (_builtin_check(clean) or _trusted_check(clean, config)):
+        if (_builtin_check(clean) or _trusted_check(clean, config)) and not _check_writes(clean):
             return True
     return False
 
@@ -725,6 +760,6 @@ def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
         if READONLY_COMMAND_RE.match(seg):
             if not _is_readonly_segment(seg):
                 return False
-        elif not (_builtin_check(seg) or _trusted_check(seg, config)):
+        elif not (_builtin_check(seg) or _trusted_check(seg, config)) or _check_writes(seg):
             return False
     return bool(segments)
