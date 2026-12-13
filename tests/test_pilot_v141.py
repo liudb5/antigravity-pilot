@@ -495,3 +495,52 @@ class RecoveryTests(PilotCase):
         result = PilotMcpServer(data_dir=self.data)._call_tool("pilot_export_verification", {})
         self.assertEqual(json.loads(cli), result["structuredContent"])
         self.assertEqual(json.loads(cli)["conversationId"], "good")
+
+
+class LockInteractionTests(PilotCase):
+    def test_actual_approval_phrasing_after_detailed_plan(self):
+        self.turn("定制详尽的修复计划，等我审核完毕后再开始")
+        self.assertEqual(self.write_decision(), "deny")
+        self.turn("这版计划不错，够详尽，逻辑清晰，按照计划来")
+        self.assertTrue(self.state()["planApproved"])
+        self.assertEqual(self.write_decision(), "allow")
+
+    def test_questions_do_not_authorize_a_change(self):
+        for prompt in ("现在可以按计划执行吗？", "可以解除熔断吗？", "Should I approve the plan?",
+                       "Can we unlock the breaker?", "是否跳过审批"):
+            with self.subTest(prompt=prompt):
+                self.locks()
+                self.turn(prompt)
+                self.assertTrue(self.state()["planLockActive"])
+                self.assertTrue(self.state()["circuitBreakerTripped"])
+
+    def test_combined_locks_never_suggest_a_forbidden_write(self):
+        self.locks()
+        response = self.turn("继续")
+        rendered = json.dumps(response, ensure_ascii=False)
+        self.assertIn("计划", rendered)
+        self.assertIn("解除熔断", rendered)
+        self.assertNotIn("直接发起修改", rendered)
+        self.assertNotIn("直接发起修改", self.event("Stop").get("reason", ""))
+        self.turn("同意，按计划执行")
+        self.assertEqual(self.write_decision(), "force_ask")
+
+    def test_denied_call_cannot_certify_success_on_late_completion(self):
+        (self.workspace / ".agents/agy-pilot.json").write_text(
+            json.dumps({"deliveryTestCmd": "project-check"}), encoding="utf-8")
+        self.turn("本轮只读")
+        self.assertEqual(self.command("project-check")["decision"], "deny")
+        self.command("project-check", "PostToolUse", exitCode=0)
+        self.assertIsNone(verdict(self.state()))
+        self.turn("验证项目")
+        self.command("project-check", call_id="next")
+        self.command("project-check", "PostToolUse", call_id="next", exitCode=0)
+        self.assertTrue(verdict(self.state()))
+
+    def test_confirmed_fix_does_not_release_plan_lock(self):
+        self.locks()
+        self.assertEqual(self.command("make format")["decision"], "force_ask")
+        self.command("make format", "PostToolUse", exitCode=0)
+        self.assertFalse(self.state()["circuitBreakerTripped"])
+        self.assertTrue(self.state()["planLockActive"])
+        self.assertEqual(self.write_decision(), "deny")
