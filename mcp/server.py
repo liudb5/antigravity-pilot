@@ -74,7 +74,7 @@ class PilotMcpServer:
         """聚合面板渲染所需的全部纯本地数据（默认复用已缓存的静态隐私审计结果）。"""
         config = load_config(data_dir=self.data_dir)
         # 会话与审计各读一次，统计复用同一份数据（此前 compute_stats 会再完整扫描一遍）
-        sessions = list_recent_sessions(data_dir=self.data_dir, limit=50)
+        sessions = list_recent_sessions(data_dir=self.data_dir, limit=50, include_damaged=True)
         records = read_audit(data_dir=self.data_dir, limit=MAX_AUDIT_LINES)
         stats = compute_stats(data_dir=self.data_dir, sessions=sessions, records=records, config=config)
         if self._active_conv_id:

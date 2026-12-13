@@ -32,7 +32,8 @@ def redact(text: str) -> str:
         def hide_path(match: re.Match) -> str:
             token = match.group()
             path = token.rsplit("=", 1)[-1].rstrip(".")
-            if ("." in path or "/" in path or "\\" in path) and not safe_path(path):
+            has_sep = "/" in path or "\\" in path
+            if (has_sep and not safe_path(path)) or (not has_sep and _is_credential_filename(path.lower())):
                 return "[已隐藏]"
             return token
         text = re.sub(_TEXT_TOKEN, hide_path, text)
@@ -41,14 +42,16 @@ def redact(text: str) -> str:
 
 def command_label(command: str) -> str:
     """Do not try to guess which arguments are safe, especially for custom commands."""
-    command = command.strip()
-    if not command:
+    raw = command.strip()
+    if not raw:
         return ""
-    match = re.match(_SAFE_COMMAND, command)
+    # 无引号命令折叠多余空白以保持标准命令标签；含引号命令保留原样以区分参数值
+    text = raw if ("'" in raw or '"' in raw) else " ".join(raw.split())
+    match = re.match(_SAFE_COMMAND, text)
     prefix = match.group() if match else "项目检查"
-    if prefix == command or re.fullmatch(re.escape(prefix) + r" … #[0-9a-f]{6}", command):
-        return command
-    return prefix + " … #" + fingerprint(command)[:6]
+    if prefix == text or re.fullmatch(re.escape(prefix) + r" … #[0-9a-f]{6}", text):
+        return text
+    return prefix + " … #" + fingerprint(raw)[:6]
 
 
 ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema", "env.example"})
@@ -65,6 +68,16 @@ CODE_AND_DOC_EXTENSIONS = frozenset({
 })
 
 
+def _is_credential_filename(name: str) -> bool:
+    """判断单个文件名（含备份后缀）本身是否属于凭据或环境文件。"""
+    if name in ENV_TEMPLATES:
+        return False
+    base = re.sub(_BACKUP_SUFFIX, "", name)
+    return (base in _SECRET_FILES or ".env." in base
+            or base.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
+            or base.endswith((".env",) + _SECRET_EXTS))
+
+
 def safe_path(path: str) -> bool:
     """按目录段与文件名判断路径能否持久化，避免子串误伤 tokenizer.py 等普通源码。"""
     if any(ch in path for ch in ("\n", "\r", chr(96))):
@@ -77,11 +90,9 @@ def safe_path(path: str) -> bool:
         return False
     if name in ENV_TEMPLATES:
         return True
-    name = re.sub(_BACKUP_SUFFIX, "", name)
-    if (name in _SECRET_FILES or ".env." in name
-            or name.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
-            or name.endswith((".env",) + _SECRET_EXTS)):
+    if _is_credential_filename(name):
         return False
+    name = re.sub(_BACKUP_SUFFIX, "", name)
     ext = name.rsplit(".", 1)[-1] if "." in name.lstrip(".") else ""
     if f".{ext}" in CODE_AND_DOC_EXTENSIONS:
         return True

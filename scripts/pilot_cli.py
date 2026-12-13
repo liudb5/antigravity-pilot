@@ -180,7 +180,7 @@ def main() -> int:
 
     # 默认展示 --status 完整信息（复用单次加载的配置与会话列表，避免重复读盘）
     config = load_config(data_dir=data_dir)
-    sessions = list_recent_sessions(data_dir=data_dir, limit=50)
+    sessions = list_recent_sessions(data_dir=data_dir, limit=50, include_damaged=True)
     status = {
         "pluginRoot": str(_PLUGIN_ROOT),
         "dataDir": str(data_dir),

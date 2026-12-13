@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.redaction import command_label, public_config, safe_path
+from core.redaction import command_label, public_config, redact, safe_path
 from core.verification import verdict
 from hooks.config import load_config, save_config
 from hooks.engine import process_hook_event
@@ -616,9 +616,49 @@ class SupplementV141Tests(PilotCase):
                 self.assertFalse(self.state()["planApproved"], text)
                 self.assertEqual(self.write_decision(), "deny", text)
 
+    def test_damaged_locked_session_stays_visible_in_dashboard_and_stats(self):
+        sessions_dir = self.data / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        save_session(load_session("healthy", self.data), self.data)
+        broken_path = sessions_dir / "broken-locked.json"
+        broken_path.write_text(json.dumps({
+            "conversationId": "broken-locked", "circuitBreakerTripped": True,
+            "revision": "bad-type", "checks": {"k": {"name": "pytest", "revision": 0, "status": "passed", "exitCode": 0}},
+        }), encoding="utf-8")
+        # 默认导出仍跳过损坏记录，只选健康会话
+        self.assertEqual(build_verification_report(None, self.data)["conversationId"], "healthy")
+        # 面板、统计和 CLI 状态可见损坏会话，展示锁状态且不误报验收通过
+        dashboard = PilotMcpServer(data_dir=self.data).build_dashboard()
+        by_id = {s["conversationId"]: s for s in dashboard["sessions"]}
+        self.assertIn("broken-locked", by_id)
+        self.assertTrue(by_id["broken-locked"]["recovered"])
+        self.assertTrue(by_id["broken-locked"]["circuitBreakerTripped"])
+        self.assertNotEqual(by_id["broken-locked"]["lastTestPassed"], True)
+        self.assertEqual(dashboard["stats"]["lockedSessions"], 1)
+        self.assertEqual(dashboard["stats"], state.compute_stats(data_dir=self.data))
+
     def test_whitespace_command_is_never_a_test(self):
         self.assertFalse(is_test_or_verify_command("   ", {"deliveryTestCmd": ""}))
         self.assertFalse(is_test_or_verify_command("\t\n", {}))
+
+    def test_redact_preserves_ordinary_code_tokens_while_hiding_credentials(self):
+        self.assertEqual(redact("使用 token.strip() 清理输入"), "使用 token.strip() 清理输入")
+        self.assertEqual(redact("调用 auth.secret.lower() 校验"), "调用 auth.secret.lower() 校验")
+        self.assertEqual(redact("读取 user.credentials.id 失败"), "读取 user.credentials.id 失败")
+        self.assertEqual(redact("参考 docs/secret_design.md"), "参考 docs/secret_design.md")
+        self.assertEqual(redact("auth.secret=supersecret"), "[已隐藏]")
+        for sensitive in ("keys/server.pem.bak", "settings/.npmrc.backup", "config/secrets.json",
+                          ".env.bak", "prod.env.local", "server.pem.bak", "id_rsa.old"):
+            with self.subTest(sensitive=sensitive):
+                self.assertNotIn(sensitive, redact(f"拦截 {sensitive} 读取"))
+
+    def test_command_label_collapses_unquoted_spaces_only(self):
+        self.assertEqual(command_label("python3  -m  unittest"), "python3 -m unittest")
+        self.assertEqual(command_label("npm  test"), "npm test")
+        self.assertEqual(command_label("pytest   -q"), "pytest -q")
+        # 含引号命令保留原样，继续区分参数值空白
+        self.assertNotEqual(command_label("project-check --group 'a  b'"),
+                            command_label("project-check --group 'a b'"))
 
     def test_branch_query_allows_separated_option_values(self):
         for cmd in ("git branch --format '%(refname:short)'", "git branch --sort -committerdate",

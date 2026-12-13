@@ -337,10 +337,21 @@ def cleanup_old_sessions(
     return removed
 
 
+def _downgrade_damaged(session: dict[str, Any]) -> None:
+    """保留可恢复的信息，但损坏记录不能证明验收通过。"""
+    for check in session["checks"].values():
+        if check["status"] == "passed":
+            check["status"] = "unknown"
+    session["lastTestPassed"] = session["sessionLastTestPassed"] = None
+
+
 def list_recent_sessions(
-    data_dir: str | Path | None = None, limit: int = 10
+    data_dir: str | Path | None = None,
+    limit: int = 10,
+    *,
+    include_damaged: bool = False,
 ) -> list[dict[str, Any]]:
-    """按最近更新时间倒序列出本地会话摘要。"""
+    """按最近更新时间倒序列出本地会话摘要；默认跳过损坏记录，面板与统计可传入 include_damaged=True 保留可见性。"""
     resolved_dir = resolve_data_dir(data_dir)
     sessions_dir = resolved_dir / "sessions"
     if limit <= 0 or not sessions_dir.is_dir():
@@ -353,12 +364,14 @@ def list_recent_sessions(
         except OSError:
             return 0.0
 
-    # 达到有效记录上限即停，损坏或并发删除的记录不占名额。
+    # 达到上限即停；默认跳过损坏或并发删除的记录，避免默认导出被损坏文件带偏。
     for path in sorted(sessions_dir.glob("*.json"), key=_mtime, reverse=True):
         try:
             data, status = _load(path, path.stem)
-            if status != "ok":
+            if status == "missing" or (status != "ok" and not include_damaged):
                 continue
+            if status == "damaged":
+                _downgrade_damaged(data)
             data["verification"] = snapshot(data)
             if data["verification"]:
                 data["lastTestPassed"] = verdict(data)
@@ -484,7 +497,7 @@ def compute_stats(
     if records is None:
         records = read_audit(data_dir=data_dir, limit=MAX_AUDIT_LINES)
     if sessions is None:
-        sessions = list_recent_sessions(data_dir=data_dir, limit=50)
+        sessions = list_recent_sessions(data_dir=data_dir, limit=50, include_damaged=True)
     if config is None:
         config = load_config(data_dir=data_dir)
     stats = {
@@ -527,11 +540,7 @@ def _export_target(conv_id: str | None, directory: Path) -> tuple[dict, bool, st
         if status == "missing":
             return session, False, "未找到对应的本地会话记录"
         if status == "damaged":
-            # 保留可恢复的信息，但损坏记录不能证明验收通过。
-            for check in session["checks"].values():
-                if check["status"] == "passed":
-                    check["status"] = "unknown"
-            session["lastTestPassed"] = session["sessionLastTestPassed"] = None
+            _downgrade_damaged(session)
             return session, True, "会话状态损坏，请核对恢复的记录并重新验证"
     return session, True, "此会话曾出现状态损坏，需人工核对" if session["stateRecovered"] else ""
 
