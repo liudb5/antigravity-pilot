@@ -541,7 +541,9 @@ def _apply_result(
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
 ) -> None:
-    """即时回调与日志延迟回填共用的确定结果写回逻辑，统一遵守新证据优先与同组合完整通过规则。"""
+    """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
+    if revision < 0:
+        return
     checks = session["checks"]
     if status == "passed" and members:
         # 组合检查完整通过：仅在没有更新证据时移除占位，并记录同组合完整通过序号供晚到旧失败比对
@@ -552,9 +554,11 @@ def _apply_result(
             if _superseded(session, m_key, revision, seq):
                 continue
             old_m = checks.get(m_key)
-            # 旧版本调用只更新同版本的既有记录，不为当前版本补建成员结果
             if revision != session["revision"] and not (
-                    isinstance(old_m, dict) and old_m.get("revision") == revision):
+                isinstance(old_m, dict) and old_m.get("revision", -1) <= revision
+            ):
+                # 旧版通过不为当前版本补建成员条目（保持 untested），仅记录通过水位抵消更早的同范围失败
+                _record_chain_pass(session, m_key, revision, seq)
                 continue
             if not _reserve_slot(session, m_key):
                 continue
@@ -563,16 +567,18 @@ def _apply_result(
     elif not _superseded(session, key, revision, seq):
         entry = checks.get(key)
         if isinstance(entry, dict) and entry.get("revision", -1) <= revision:
-            # 同版本更新或新版本覆盖旧版本残留（旧版本调用不跨版本改写其他版本记录）
-            if revision == session["revision"] or entry.get("revision") == revision:
-                entry.update(name=label or entry.get("name") or "",
-                             revision=revision, exitCode=code, status=status, seq=seq)
-        elif entry is None and (revision == session["revision"] or (revision >= 0 and status == "failed")):
-            # 只有同组合更晚完整通过（已在 _superseded 拦截）才能消除组合失败，单项成功不得吞掉组合失败；
-            # 有效旧版本的延迟失败同样须以旧版本号落盘（在当前版本显示为 stale + priorFailure），避免被静默丢弃。
-            if _reserve_slot(session, key):
-                checks[key] = {"name": label, "revision": revision,
-                               "exitCode": code, "status": status, "seq": seq}
+            # 有效较新版本（如 r2 覆写 r1）或同版本更新直接覆盖；当前版本投影层会将其隔离为 stale
+            entry.update(name=label or entry.get("name") or "",
+                         revision=revision, exitCode=code, status=status, seq=seq)
+        elif entry is None:
+            if revision == session["revision"] or status == "failed":
+                # 当前版本结果及有效旧版本延迟失败均按真实版本号落盘（旧版本失败显示为 stale + priorFailure）
+                if _reserve_slot(session, key):
+                    checks[key] = {"name": label, "revision": revision,
+                                   "exitCode": code, "status": status, "seq": seq}
+            else:
+                # 旧版本单项通过无既有条目时不补建 checks（避免把 untested 改成 stale），仅登记通过水位抵消更早的旧失败
+                _record_chain_pass(session, key, revision, seq)
 
 
 def settle(
