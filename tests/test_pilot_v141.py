@@ -843,7 +843,7 @@ class DelayedReconcileTests(ReconcileCase):
         self.assertIs(self.state()["lastTestPassed"], True)
 
     def test_delayed_reconcile_missing_step_idx_with_faster_parallel_tool_and_retry_meta_reset(self):
-        """省略 stepIdx 且同批其他工具先落盘时仍能回填且不借用旧轮；连续重跑时旧 pendingStep 不得残留。"""
+        """省略 stepIdx 且同批其他工具先落盘时仍能回填且不借用旧轮；连续两次重跑各自独立入队、互不串号。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
         tp = self.root / "parallel_min_step.jsonl"
         self._append_jsonl(tp, [
@@ -865,23 +865,30 @@ class DelayedReconcileTests(ReconcileCase):
              ]},
             {"step_index": 41, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "OK"},
         ])
-        # 先失败一次，再用带 stepIdx=42 的未落盘重跑附加 pendingStep，随后再发起一次省略 stepIdx 的重跑
+        # 先失败一次，再发起带 stepIdx=42 的未落盘重跑，随后由 step 43 再发起一次省略 stepIdx 的独立重跑
         self.command("npm test", "PostToolUse", "c39", error="exit status 1", transcriptPath=str(tp), stepIdx=39)
         self.command("npm test", "PostToolUse", "c42a", transcriptPath=str(tp), stepIdx=42)
-        self.command("npm test", "PostToolUse", "c42b", transcriptPath=str(tp))
+        self.command("npm test", "PostToolUse", "c44", transcriptPath=str(tp))
         entry = next(iter(self.state()["checks"].values()))
-        self.assertNotIn("pendingStep", entry)
-        self.assertEqual(entry.get("pendingMinStep"), 41)
-        # 在 step 42 落盘前，绝不能借用历史 step 11 的通过结果
+        self.assertFalse(any(k.startswith("pending") for k in entry))
+        queue = self.state()["pendingReconciles"]
+        self.assertEqual([(it.get("callId"), it.get("step"), it.get("minStep")) for it in queue],
+                         [("c42a", 42, None), ("c44", None, 41)])
+        # 在两次重跑落盘前，绝不能借用历史 step 11 的通过结果
         self.assertEqual(self.rows()["npm test"], "failed")
-        # step 42 落盘后，尽管 pidx=40 < min_step=41，target_step=42 > 41 仍应精准回填通过
+        # 两次重跑各自落盘后：c42a 对应 step 42；c44 经 step 43 规划偏移精准对应 step 44
         self._append_jsonl(tp, [
             {"step_index": 42, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Command exited with code 0.\n"},
+            {"step_index": 43, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"npm test"'}}]},
+            {"step_index": 44, "source": "MODEL", "type": "GENERIC", "status": "DONE",
              "content": "Command exited with code 0.\n"},
         ])
         stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
         self.assertEqual(stop, {})
         self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertEqual(self.state()["pendingReconciles"], [])
 
     def test_readonly_report_reconciles_healthy_session_only(self):
         """面板/CLI 只读视图应对健康会话按需回填日志结果，但损坏会话降级后绝不翻绿。"""
@@ -1124,3 +1131,118 @@ class RedirectNormalizationTests(ReconcileCase):
         self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd="npm test 2>&1")
         self.command("npm test", "PostToolUse", "c1", exitCode=0)
         self.assertEqual(self.rows(), {"npm test": "passed"})
+
+
+class PendingQueueTests(ReconcileCase):
+    """调用级待对账队列：每次调用独立入队，按执行顺序结算结果与失败计数。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tp = self.root / "queue.jsonl"
+        self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+        self.save(deliveryTestGate=True, requiredChecks=["npm test"],
+                  circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+        self._edit("e1")
+
+    def _edit(self, call_id, phase="PostToolUse"):
+        return self.event(phase, transcriptPath=str(self.tp),
+                          toolCall={"name": "edit_file", "id": call_id, "args": {"Path": "app.ts"}})
+
+    def _run(self, call_id, cmd="npm test", **kwargs):
+        return self.command(cmd, "PostToolUse", call_id, transcriptPath=str(self.tp), **kwargs)
+
+    def _row(self, step, code, call_id=None):
+        row = {"step_index": step, "type": "GENERIC", "status": "DONE",
+               "content": f"Command exited with code {code}.\n"}
+        if call_id:
+            row["tool_call_id"] = call_id
+        self._append_jsonl(self.tp, [row])
+
+    def _stop(self):
+        return self.event("Stop", transcriptPath=str(self.tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+
+    def test_late_chain_cannot_override_newer_pending_retry(self):
+        """体检场景 A：历史失败后组合检查与单项重跑都待回填，组合先落盘通过、单项随后失败，最终不得放行。"""
+        self.save(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"])
+        self._run("c50", stepIdx=50, exitCode=1)
+        self._row(50, 1)
+        self._run("c51", "npm run lint && npm test", stepIdx=51)
+        self._run("c52", stepIdx=52)
+        self._row(51, 0)
+        self.event("PostToolUse", transcriptPath=str(self.tp),
+                   toolCall={"name": "view_file", "id": "v1", "args": {"Path": "app.ts"}})
+        # 组合检查已落盘、单项重跑尚未落盘：npm test 不得提前显示通过
+        self.assertNotEqual(self.rows()["npm test"], "passed")
+        self.assertIsNot(self.state()["lastTestPassed"], True)
+        self._row(52, 1)
+        stop = self._stop()
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertEqual(self.rows(), {"npm run lint": "passed", "npm test": "failed"})
+        self.assertIs(self.state()["lastTestPassed"], False)
+
+    def test_batched_failures_of_same_command_count_each_call(self):
+        """体检场景 B：同一命令三次失败集中回填，失败逐次计入并触发熔断。"""
+        for i in (1, 2, 3):
+            self._run(f"c{i}", stepIdx=i)
+        self.assertEqual(len(self.state()["pendingReconciles"]), 3)
+        for i in (1, 2, 3):
+            self._row(i, 1, f"c{i}")
+        stop = self._stop()
+        state = self.state()
+        self.assertEqual(state["consecutiveCmdFailures"], 3)
+        self.assertTrue(state["circuitBreakerTripped"])
+        self.assertIn("熔断", stop.get("reason", ""))
+        self.assertEqual(self._edit("e2", "PreToolUse")["decision"], "force_ask")
+
+    def test_batched_three_failures_then_pass_still_trips_like_immediate(self):
+        """X3：集中回填顺序为失败×3、通过，与即时路径一致在第三次失败时熔断并保持到解锁。"""
+        for i in (1, 2, 3, 4):
+            self._run(f"c{i}", stepIdx=i)
+        for i in (1, 2, 3):
+            self._row(i, 1, f"c{i}")
+        self._row(4, 0, "c4")
+        self._stop()
+        state = self.state()
+        self.assertTrue(state["circuitBreakerTripped"])
+        self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertEqual(self._edit("e2", "PreToolUse")["decision"], "force_ask")
+
+    def test_late_old_pass_does_not_reset_newer_immediate_failure(self):
+        """较早调用的通过结果延迟落盘时，不得清零其后即时确认的失败计数。"""
+        self._run("c1", stepIdx=1)
+        self._run("c2", stepIdx=2, exitCode=1)
+        self._row(1, 0)
+        self._row(2, 1)
+        self._stop()
+        self.assertEqual(self.state()["consecutiveCmdFailures"], 1)
+        self.assertEqual(self.rows()["npm test"], "failed")
+
+    def test_running_then_final_callback_counts_once(self):
+        """同一调用先回调 RUNNING 再回调最终失败：队列记录被移除，失败只计一次。"""
+        self._run("c7", status="RUNNING")
+        self.assertEqual(len(self.state()["pendingReconciles"]), 1)
+        self._run("c7", exitCode=1)
+        self.assertEqual(self.state()["pendingReconciles"], [])
+        self._row(7, 1, "c7")
+        self._stop()
+        self.assertEqual(self.state()["consecutiveCmdFailures"], 1)
+
+    def test_legacy_pending_fields_migrate_to_queue(self):
+        """旧版会话把待对账定位写在检查项上：加载后迁移为队列记录并能正常回填。"""
+        from core.verification import identity  # noqa: PLC0415
+
+        state = self.state()
+        state["checks"][identity("npm test")] = {
+            "name": "npm test", "revision": state["revision"], "exitCode": None, "status": "unknown",
+            "pendingStep": 30, "pendingCallId": "c30", "pendingRevision": state["revision"],
+        }
+        state["pendingReconciles"] = []
+        save_session(state, self.data)
+        migrated = self.state()
+        entry = migrated["checks"][identity("npm test")]
+        self.assertFalse(any(k.startswith("pending") for k in entry))
+        self.assertEqual([(it["callId"], it["step"]) for it in migrated["pendingReconciles"]], [("c30", 30)])
+        self._row(30, 0)
+        self.assertEqual(self._stop(), {})
+        self.assertEqual(self.rows()["npm test"], "passed")

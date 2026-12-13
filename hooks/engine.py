@@ -87,26 +87,16 @@ STOP_ALLOW_REASONS: frozenset[str] = frozenset(
 
 def _breaker_mode(config: dict[str, Any]) -> str:
     """获取当前生效的熔断保护方式（force_ask 弹窗确认 / deny 硬锁写 / off 关闭）。"""
-    mode = str(config.get("circuitBreakerMode") or "force_ask")
-    return mode if mode in ("force_ask", "deny", "off") else "force_ask"
+    return results.breaker_mode(config)
 
 
-def _trip_breaker_if_needed(session: dict[str, Any], config: dict[str, Any]) -> bool:
-    """统一的熔断判定：即时结果与延迟回填结果共用，返回本次是否新触发熔断。"""
-    if _breaker_mode(config) == "off" or session.get("circuitBreakerTripped"):
-        return False
-    threshold = int(config.get("circuitBreakerThreshold") or 3)
-    if not (
-        int(session.get("consecutiveCmdFailures") or 0) >= threshold
-        or int(session.get("editFailCycles") or 0) >= threshold
-        or int(session.get("repeatedFailures") or 0) >= threshold
-    ):
-        return False
-    session["circuitBreakerTripped"] = True
-    session["breakerAskTriggered"] = False
-    session["breakerPrompted"] = False
-    session["pendingBreakerUnlockCallIds"] = []
-    return True
+def _reconcile_and_trip(session: dict[str, Any], config: dict[str, Any], transcript_path: Any) -> tuple[bool, bool]:
+    """逐条结算待对账调用并判定熔断，返回 (是否变更, 是否新触发熔断)。"""
+    was_tripped = bool(session.get("circuitBreakerTripped"))
+    changed = results.reconcile_pending(session, config, transcript_path)
+    if changed:
+        results.trip_breaker_if_needed(session, config)
+    return changed, (not was_tripped and bool(session.get("circuitBreakerTripped")))
 
 
 def _audit_breaker_trip(
@@ -393,11 +383,7 @@ def _handle_pre_invocation(
         is_new_turn = bool(user_input) and (
             input_hash != session.get("lastTurnInputHash") or same_input_new_round
         )
-        session_dirty = False
-        if results.reconcile_pending(session, config, transcript_path):
-            session_dirty = True
-            # 延迟回填的失败与即时失败一致参与熔断判定，避免新回合重置带走未结算的失败
-            breaker_triggered = _trip_breaker_if_needed(session, config)
+        session_dirty, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
 
         if model_name and model_name != prev_model:
             session["lastModelName"] = model_name
@@ -767,9 +753,7 @@ def _handle_post_tool_use(
 
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
-        changed = results.reconcile_pending(session, config, transcript_path)
-        if changed and _trip_breaker_if_needed(session, config):
-            breaker_triggered = True
+        changed, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
         if event_key:
@@ -906,7 +890,7 @@ def _handle_post_tool_use(
             )
             changed = True
 
-            if _trip_breaker_if_needed(session, config):
+            if results.trip_breaker_if_needed(session, config):
                 breaker_triggered = True
                 changed = True
 
@@ -974,10 +958,7 @@ def _handle_stop(
         audit_reason = None
         breaker_triggered = False
         # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
-        reconciled = results.reconcile_pending(session, config, transcript_path)
-        # 回填出的失败与即时失败共用熔断判定，确保随后的熔断拉回与写锁生效
-        if reconciled and _trip_breaker_if_needed(session, config):
-            breaker_triggered = True
+        reconciled, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         overrides = session.get("turnOverrides") or {}
 
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。

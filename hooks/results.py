@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from core import failure_tracker, verification
 from core.redaction import fingerprint
@@ -118,10 +119,36 @@ def finish_command(
         )
     if error and not readonly:
         failure_tracker.failed(session, cmd, error, bool(parts))
+        session["lastFailSeq"] = int(session.get("checkSeq") or 0)
     elif not error and reliable and status == "passed" and not readonly:
         session["consecutiveCmdFailures"] = 0
+        session["lastPassSeq"] = int(session.get("checkSeq") or 0)
         if parts and session["lastTestPassed"] is True:
             failure_tracker.reset(session)
+
+
+def breaker_mode(config: dict[str, Any] | None) -> str:
+    """获取当前生效的熔断保护方式（force_ask 弹窗确认 / deny 硬锁写 / off 关闭）。"""
+    mode = str((config or {}).get("circuitBreakerMode") or "force_ask")
+    return mode if mode in ("force_ask", "deny", "off") else "force_ask"
+
+
+def trip_breaker_if_needed(session: dict[str, Any], config: dict[str, Any] | None) -> bool:
+    """统一的熔断判定：即时结果与延迟回填共用，返回本次是否新触发熔断。"""
+    if config is None or breaker_mode(config) == "off" or session.get("circuitBreakerTripped"):
+        return False
+    threshold = int(config.get("circuitBreakerThreshold") or 3)
+    if not (
+        int(session.get("consecutiveCmdFailures") or 0) >= threshold
+        or int(session.get("editFailCycles") or 0) >= threshold
+        or int(session.get("repeatedFailures") or 0) >= threshold
+    ):
+        return False
+    session["circuitBreakerTripped"] = True
+    session["breakerAskTriggered"] = False
+    session["breakerPrompted"] = False
+    session["pendingBreakerUnlockCallIds"] = []
+    return True
 
 
 def reconcile_pending(
@@ -131,51 +158,53 @@ def reconcile_pending(
     *,
     update_failures: bool = True,
 ) -> bool:
-    """使用已落盘的 transcript.jsonl 回填之前因刷盘延迟或后台执行标记为 unknown 的检查项。"""
+    """按调用执行顺序逐条用已落盘的 transcript.jsonl 结算待对账调用。
+
+    每条结算出的结果都按即时路径的语义更新失败计数并判定熔断，
+    使集中回填与逐次回填得到相同的计数与熔断结论。
+    """
     if not path or not verification.has_pending_checks(session):
         return False
+    queue = session["pendingReconciles"]
     changed = False
-    for key, entry in list((session.get("checks") or {}).items()):
-        if not isinstance(entry, dict):
-            continue
-        p_step = entry.get("pendingStep")
-        p_step_int = p_step if type(p_step) is int else None
-        p_call = str(entry.get("pendingCallId") or "")
-        p_hash = str(entry.get("pendingCmdHash") or "")
-        p_min = entry.get("pendingMinStep")
-        p_min_int = p_min if type(p_min) is int else None
-        p_floor = entry.get("pendingLaunchFloor")
-        p_floor_int = p_floor if type(p_floor) is int else None
-        if p_step_int is None and not p_call and not p_hash:
+    for item in sorted(list(queue), key=lambda it: it["seq"]):
+        if item not in queue:
             continue
         err, code = lookup_result(
             path,
-            p_step_int,
-            p_call,
-            cmd_hash=p_hash,
-            min_step=p_min_int,
-            launch_floor=p_floor_int,
+            item.get("step"),
+            str(item.get("callId") or ""),
+            cmd_hash=str(item.get("cmdHash") or ""),
+            min_step=item.get("minStep"),
+            launch_floor=item.get("launchFloor"),
         )
         if failure_tracker.cancelled(err):
-            verification.clear_pending_meta(entry)
+            queue.remove(item)
             if update_failures:
                 session["pauseRetries"] = True
             changed = True
             continue
-        entry_name = str(entry.get("name") or "")
-        p_rev = entry.get("pendingRevision")
-        target_rev = p_rev if type(p_rev) is int else entry.get("revision")
         if err or (code is not None and code != 0):
-            if verification.apply_reconciled(session, key, "failed", code, config):
-                changed = True
-                if update_failures and target_rev == session.get("revision"):
-                    failure_tracker.failed(
-                        session, entry_name, err or f"exit status {code}", True
-                    )
-        elif code == 0 and not err:
-            if verification.apply_reconciled(session, key, "passed", 0, config):
-                changed = True
-                if update_failures and session.get("lastTestPassed") is True:
-                    session["consecutiveCmdFailures"] = 0
-                    failure_tracker.reset(session)
+            status = "failed"
+        elif code == 0:
+            status = "passed"
+        else:
+            continue
+        queue.remove(item)
+        verification.settle(session, item, status, code, config)
+        changed = True
+        if not update_failures:
+            continue
+        # 按执行顺序计数：早于最近一次通过的失败不再计入，早于最近一次失败的通过不清零
+        seq = item["seq"]
+        if status == "failed":
+            if seq > int(session.get("lastPassSeq") or 0):
+                failure_tracker.failed(session, str(item.get("label") or ""), err or f"exit status {code}", True)
+                session["lastFailSeq"] = max(int(session.get("lastFailSeq") or 0), seq)
+        elif seq > int(session.get("lastFailSeq") or 0):
+            session["consecutiveCmdFailures"] = 0
+            session["lastPassSeq"] = max(int(session.get("lastPassSeq") or 0), seq)
+            if session.get("lastTestPassed") is True:
+                failure_tracker.reset(session)
+        trip_breaker_if_needed(session, config)
     return changed

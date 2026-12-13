@@ -23,6 +23,8 @@ PENDING_META_KEYS = (
     "pendingLaunchFloor",
     "pendingSeq",
 )
+# 旧版会话把待对账定位写在检查项上，新版统一迁移到调用级队列 pendingReconciles
+MAX_PENDING_RECONCILES = 64
 
 
 def normalize_check_command(command: str) -> str:
@@ -120,23 +122,51 @@ def launch_floor(session: dict[str, Any], revision: int) -> int | None:
 
 
 def clear_pending_meta(entry: dict[str, Any]) -> None:
-    """移除单条检查记录上的延迟对账元数据。"""
+    """移除单条检查记录上的旧版延迟对账元数据。"""
     for meta_key in PENDING_META_KEYS:
         entry.pop(meta_key, None)
 
 
 def has_pending_checks(session: dict[str, Any]) -> bool:
-    """快速判断会话中是否存在待从 transcript.jsonl 延迟回填的检查项。"""
-    for entry in (session.get("checks") or {}).values():
-        if not isinstance(entry, dict):
-            continue
-        if (
-            type(entry.get("pendingStep")) is int
-            or bool(entry.get("pendingCallId"))
-            or bool(entry.get("pendingCmdHash"))
-        ):
-            return True
-    return False
+    """快速判断会话中是否存在待从 transcript.jsonl 延迟回填的调用。"""
+    return bool(session.get("pendingReconciles"))
+
+
+def _queue(session: dict[str, Any]) -> list[dict[str, Any]]:
+    queue = session.get("pendingReconciles")
+    if not isinstance(queue, list):
+        queue = session["pendingReconciles"] = []
+    return queue
+
+
+def drop_pending_call(session: dict[str, Any], call_id: str) -> None:
+    """同一调用后续收到即时最终结果时，移除其待对账记录，避免重复计次。"""
+    if not call_id:
+        return
+    queue = _queue(session)
+    queue[:] = [item for item in queue if item.get("callId") != call_id]
+
+
+def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
+    """按调用独立入队；超出上限时淘汰最早的记录。"""
+    queue = _queue(session)
+    queue.append(item)
+    queue.sort(key=lambda it: it["seq"])
+    while len(queue) > MAX_PENDING_RECONCILES:
+        queue.pop(0)
+
+
+def item_keys(item: dict[str, Any]) -> list[str]:
+    """队列记录覆盖的全部检查项：占位键以及组合检查的各成员。"""
+    keys = [item["key"]]
+    for member in item.get("members") or []:
+        keys.append(member[0])
+    return keys
+
+
+def newer_pending_covers(session: dict[str, Any], key: str, seq: int) -> bool:
+    """是否存在覆盖该检查项且执行更晚的未结算调用。"""
+    return any(item["seq"] > seq and key in item_keys(item) for item in _queue(session))
 
 
 def _sync_verdict(session: dict[str, Any]) -> bool | None:
@@ -151,6 +181,20 @@ def _sync_verdict(session: dict[str, Any]) -> bool | None:
         if session.get("turnSourceEdited") or session["editedSourceFiles"]:
             session["dirtySinceLastTest"] = True
     return result
+
+
+def _reserve_slot(session: dict[str, Any], key: str) -> bool:
+    """检查项达到上限时淘汰一条非必需的通过记录；无可淘汰项时标记溢出并返回 False。"""
+    checks = session["checks"]
+    if key in checks or len(checks) < MAX_CHECKS:
+        return True
+    discard = next((k for k, row in checks.items() if row["status"] == "passed"
+                    and k not in session["requiredChecks"]), None)
+    if not discard:
+        session["checksOverflow"] = True
+        return False
+    del checks[discard]
+    return True
 
 
 def record(
@@ -170,10 +214,12 @@ def record(
 ) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
+    # 同一调用的最终结果到达时，移除其此前的待对账记录（结果以本次为准，避免重复计次）
+    drop_pending_call(session, str(call_id or ""))
     # A job started before a write cannot certify the new revision or erase newer evidence.
     if revision != session["revision"]:
         return
-    # 同一版本内按执行先后分配序号，延迟回填时据此拒绝旧结果覆盖新证据
+    # 同一会话内按执行先后分配序号，延迟回填时据此拒绝旧结果覆盖新证据
     seq = int(session.get("checkSeq") or 0) + 1
     session["checkSeq"] = seq
     if not commands:
@@ -189,129 +235,85 @@ def record(
         else:
             commands = [" && ".join(commands)]
 
-    # 仅对可靠命令的 unknown 状态记录脱敏定位元数据，供后续日志落盘后回填
-    pending_meta: dict[str, Any] = {}
+    # 仅对可靠命令的 unknown 状态按调用独立入队，供后续日志落盘后逐条回填
+    item: dict[str, Any] | None = None
     if status == "unknown" and reliable and (
         type(step) is int or bool(call_id) or bool(cmd_hash)
     ):
+        item = {"seq": seq, "revision": revision, "key": identity(commands[0]),
+                "label": command_label(commands[0])}
         if type(step) is int:
-            pending_meta["pendingStep"] = step
+            item["step"] = step
         if call_id:
-            pending_meta["pendingCallId"] = str(call_id)[:128]
+            item["callId"] = str(call_id)[:128]
         if cmd_hash:
-            pending_meta["pendingCmdHash"] = str(cmd_hash)[:64]
+            item["cmdHash"] = str(cmd_hash)[:64]
         if type(min_step) is int:
-            pending_meta["pendingMinStep"] = min_step
+            item["minStep"] = min_step
             floor = launch_floor(session, revision)
             if floor is not None:
-                pending_meta["pendingLaunchFloor"] = floor
-        pending_meta["pendingRevision"] = revision
-        pending_meta["pendingSeq"] = seq
+                item["launchFloor"] = floor
         if group:
-            pending_meta["pendingMembers"] = [
-                [identity(part), command_label(part)] for part in original_commands
-            ]
+            item["members"] = [[identity(part), command_label(part)] for part in original_commands]
 
     for part in commands:
         key = identity(part)
         old = checks.get(key, {})
         if status == "unknown" and old.get("status") == "failed":
-            # 保留既有失败状态不被 unknown 覆盖，清理旧定位后仅附加新一次重跑的待回填定位信息
-            if pending_meta:
-                clear_pending_meta(old)
-                old.update(pending_meta)
+            # 保留既有失败状态不被 unknown 覆盖；新一次重跑由队列记录在落盘后结算
             continue
-        if key not in checks and len(checks) >= MAX_CHECKS:
-            discard = next((k for k, row in checks.items() if row["status"] == "passed"
-                            and k not in session["requiredChecks"]), None)
-            if not discard:
-                session["checksOverflow"] = True
-                break
-            del checks[discard]
-        entry: dict[str, Any] = {
+        if not _reserve_slot(session, key):
+            break
+        checks[key] = {
             "name": command_label(part),
             "revision": revision,
             "exitCode": code,
             "status": status,
             "seq": seq,
         }
-        if pending_meta:
-            entry.update(pending_meta)
-        checks[key] = entry
+    if item is not None:
+        enqueue_pending(session, item)
     session["lastTestCmd"] = session["sessionLastTestCmd"] = command_label(command)
     _sync_verdict(session)
 
 
-def apply_reconciled(
+def _superseded(session: dict[str, Any], key: str, revision: int, seq: int) -> bool:
+    """判断检查项是否已有比该调用更新的证据：更新版本、同版本更晚执行的结果或更晚的未结算调用。"""
+    old = session["checks"].get(key)
+    if isinstance(old, dict):
+        if old.get("revision", -1) > revision:
+            return True
+        old_seq = old.get("seq")
+        if old.get("revision") == revision and type(old_seq) is int and old_seq > seq:
+            return True
+    return newer_pending_covers(session, key, seq)
+
+
+def settle(
     session: dict[str, Any],
-    key: str,
+    item: dict[str, Any],
     status: str,
     code: int | None,
     config: dict[str, Any] | None = None,
-) -> bool:
-    """将延迟从 transcript.jsonl 确认的真实结果写回对应检查项（不跨版本伪造通过）。"""
-    if status not in ("passed", "failed"):
-        return False
-    checks = session["checks"]
-    entry = checks.get(key)
-    if not isinstance(entry, dict):
-        return False
-    if not (
-        type(entry.get("pendingStep")) is int
-        or bool(entry.get("pendingCallId"))
-        or bool(entry.get("pendingCmdHash"))
-    ):
-        return False
-
-    pending_rev = entry.get("pendingRevision")
-    target_rev = pending_rev if type(pending_rev) is int else entry["revision"]
-    pending_seq = entry.get("pendingSeq")
-    # 旧版会话缺少序号时视为最早，任何带序号的新证据都优先
-    target_seq = pending_seq if type(pending_seq) is int else 0
-    members = entry.get("pendingMembers")
-    clear_pending_meta(entry)
-
+) -> None:
+    """把单条已从 transcript.jsonl 确认的调用结果写回检查项，遵守新证据优先规则（不跨版本伪造通过）。"""
     if config is not None:
         sync_requirements(session, config)
-
-    # 若期间已有更新版本的记录写入，放弃旧结果回填
-    if entry["revision"] > target_rev:
-        return True
-
-    if status == "passed" and isinstance(members, list) and len(members) > 1:
-        checks.pop(key, None)
-        for member in members:
-            if not (isinstance(member, list) and len(member) == 2
-                    and isinstance(member[0], str) and isinstance(member[1], str)):
+    checks = session["checks"]
+    key, revision, seq = item["key"], item["revision"], item["seq"]
+    members = item.get("members") or []
+    if status == "passed" and len(members) > 1:
+        # 组合检查通过：占位记录仅在没有更新证据时移除，各成员逐一按新证据优先规则展开
+        if not _superseded(session, key, revision, seq):
+            checks.pop(key, None)
+        for m_key, m_label in members:
+            if _superseded(session, m_key, revision, seq) or not _reserve_slot(session, m_key):
                 continue
-            m_key, m_label = member
-            old_m = checks.get(m_key)
-            if isinstance(old_m, dict) and old_m.get("revision", -1) > target_rev:
-                continue
-            # 同版本内更晚执行的单项证据（如明确失败）不得被早先组合检查的延迟结果覆盖
-            if (isinstance(old_m, dict) and old_m.get("revision") == target_rev
-                    and type(old_m.get("seq")) is int and old_m["seq"] > target_seq):
-                continue
-            if m_key not in checks and len(checks) >= MAX_CHECKS:
-                discard = next((k for k, row in checks.items() if row["status"] == "passed"
-                                and k not in session["requiredChecks"]), None)
-                if not discard:
-                    session["checksOverflow"] = True
-                    break
-                del checks[discard]
-            checks[m_key] = {
-                "name": command_label(m_label),
-                "revision": target_rev,
-                "exitCode": code,
-                "status": "passed",
-                "seq": target_seq,
-            }
-    else:
-        entry["revision"] = target_rev
-        entry["exitCode"] = code
-        entry["status"] = status
-        if type(pending_seq) is int:
-            entry["seq"] = pending_seq
-
+            checks[m_key] = {"name": command_label(m_label), "revision": revision,
+                             "exitCode": code, "status": "passed", "seq": seq}
+    elif not _superseded(session, key, revision, seq) and _reserve_slot(session, key):
+        entry = checks.get(key)
+        if not isinstance(entry, dict):
+            entry = checks[key] = {"name": item.get("label") or "", "revision": revision}
+        entry.update(revision=revision, exitCode=code, status=status, seq=seq)
     _sync_verdict(session)
-    return True

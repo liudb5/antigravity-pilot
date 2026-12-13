@@ -13,6 +13,7 @@ from typing import Any, Callable
 from core.failure_tracker import reset as reset_failures
 from core.redaction import command_label, redact, safe_path
 from core.verification import (
+    MAX_PENDING_RECONCILES,
     STATES,
     clear_pending_meta,
     has_pending_checks,
@@ -33,6 +34,11 @@ DEFAULT_SESSION: dict[str, Any] = {
     "revisionStepRev": -1,
     # 会话内单调递增的检查序号，禁止延迟回填的旧结果覆盖更新的同版本证据
     "checkSeq": 0,
+    # 调用级待对账队列：每次结果未知的可靠调用独立一条，按 seq 顺序结算
+    "pendingReconciles": [],
+    # 最近一次计入失败计数 / 清零计数的调用序号，保证延迟回填按执行顺序计数
+    "lastFailSeq": 0,
+    "lastPassSeq": 0,
     "checks": {},
     "checksOverflow": False,
     "requiredChecks": {},
@@ -191,6 +197,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                     check["pendingMembers"] = [[m[0], command_label(m[1])] for m in raw_members]
                 else:
                     del check["pendingMembers"]
+    _sanitize_pending_queue(session)
     if (not all(isinstance(v, str) for v in session["requiredChecks"].values())
             or not all(type(v) is int for v in session["pendingChecks"].values())):
         session["stateRecovered"] = True
@@ -366,8 +373,67 @@ def cleanup_old_sessions(
     return removed
 
 
+_QUEUE_INT_FIELDS = ("step", "minStep", "launchFloor")
+_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64}
+
+
+def _clean_members(raw: Any) -> list[list[str]] | None:
+    if isinstance(raw, list) and len(raw) > 1 and all(
+        isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and isinstance(m[1], str) for m in raw
+    ):
+        return [[m[0], command_label(m[1])] for m in raw]
+    return None
+
+
+def _sanitize_pending_queue(session: dict[str, Any]) -> None:
+    """净化调用级待对账队列，并把旧版写在检查项上的 pending* 定位迁移为队列记录。"""
+    queue: list[dict[str, Any]] = []
+    for raw in session.get("pendingReconciles") or []:
+        if not (isinstance(raw, dict) and type(raw.get("seq")) is int and type(raw.get("revision")) is int
+                and isinstance(raw.get("key"), str) and raw["key"]):
+            continue
+        item: dict[str, Any] = {"seq": raw["seq"], "revision": raw["revision"], "key": raw["key"],
+                                "label": command_label(str(raw.get("label") or ""))}
+        for field in _QUEUE_INT_FIELDS:
+            if type(raw.get(field)) is int:
+                item[field] = raw[field]
+        for field, limit in _QUEUE_STR_FIELDS.items():
+            if isinstance(raw.get(field), str) and raw[field]:
+                item[field] = raw[field][:limit]
+        members = _clean_members(raw.get("members"))
+        if members:
+            item["members"] = members
+        if "step" in item or "callId" in item or "cmdHash" in item:
+            queue.append(item)
+    # 旧版会话迁移：缺少序号的旧记录视为最早，任何带序号的新证据都优先
+    for key, check in session["checks"].items():
+        step, call_id, cmd_hash = check.get("pendingStep"), check.get("pendingCallId"), check.get("pendingCmdHash")
+        if type(step) is int or call_id or cmd_hash:
+            p_seq, p_rev = check.get("pendingSeq"), check.get("pendingRevision")
+            item = {"seq": p_seq if type(p_seq) is int else 0,
+                    "revision": p_rev if type(p_rev) is int else check["revision"],
+                    "key": key, "label": check["name"]}
+            if type(step) is int:
+                item["step"] = step
+            if call_id:
+                item["callId"] = call_id
+            if cmd_hash:
+                item["cmdHash"] = cmd_hash
+            for old_field, field in (("pendingMinStep", "minStep"), ("pendingLaunchFloor", "launchFloor")):
+                if type(check.get(old_field)) is int:
+                    item[field] = check[old_field]
+            members = _clean_members(check.get("pendingMembers"))
+            if members:
+                item["members"] = members
+            queue.append(item)
+        clear_pending_meta(check)
+    queue.sort(key=lambda it: it["seq"])
+    session["pendingReconciles"] = queue[-MAX_PENDING_RECONCILES:]
+
+
 def _downgrade_damaged(session: dict[str, Any]) -> None:
     """保留可恢复的信息，但损坏记录不能证明验收通过。"""
+    session["pendingReconciles"] = []
     for check in session["checks"].values():
         clear_pending_meta(check)
         if check["status"] == "passed":
