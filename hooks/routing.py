@@ -43,17 +43,26 @@ _DIRECTIVE_NEG_PREFIX_RE = re.compile(
 _SKIP_TESTS_RE = re.compile(r"(?:这次)?跳过测试|不用跑测试|\bskip\s+tests?\b")
 _SKIP_PLAN_REVIEW_RE = re.compile(r"(?:这次)?跳过计划(?:冷)?审(?:查)?|不用计划(?:冷)?审|\bskip\s+plan\s+review\b")
 _ALLOW_TEST_WEAKENING_RE = re.compile(r"允许删改(?:测试)?断言|允许跳过测试|\ballow\s+test\s+weakening\b")
-_READONLY_RE = re.compile(r"只看别改|只分析(?:不修改)?|仅分析|只读排查|不要改代码|不要修改(?:代码|文件)|只给建议|\bread[\s-]?only\b")
+_READONLY_RE = re.compile(
+    r"只看别改|只分析(?:不修改)?|仅分析|只读排查|只给建议|(?:本轮|本次|这轮|这次|暂时|^)(?:仅)?只读(?:$|检查|分析|审核)"
+    r"|^(?:请)?只看$|(?:不要|先别|暂时别|不能|禁止)(?:修改|改动?|动)(?:代码|文件|源码|项目|手|$)"
+    r"|(?:暂不|暂缓|先不|先别|不要|拒绝)(?:批准|同意|执行|实施|开始|修改|动手)"
+    r"|\b(?:read[\s-]?only|review only|(?:do not|don't|do not yet) (?:edit|modify|write|proceed|approve))\b"
+)
 _SKIP_APPROVAL_RE = re.compile(r"跳过审批|直接改|^直接执行$|\bskip\s+approval\b")
-_UNLOCK_BREAKER_RE = re.compile(r"解除熔断|解锁熔断|解除锁定|\bunlock\s+(?:the\s+)?(?:circuit\s+)?breaker\b")
+_UNLOCK_BREAKER_RE = re.compile(r"解除熔断|解锁熔断|\bunlock\s+(?:the\s+)?(?:circuit\s+)?breaker\b")
 _APPROVAL_STANDALONE_RE = re.compile(
-    r"^(?:批准|同意|确认|通过了?|可以执行|开始吧|好的?执行|ok|lgtm|approved?|proceed)$"
+    r"(?:批准|同意|确认|通过了?|可以执行|(?:(?:可以了?|好的?)[，, ]*)?开始吧|好的?执行|ok|lgtm|approved?|proceed)[。.!！]*"
 )
 _APPROVAL_EXPLICIT_RE = re.compile(
     r"(?:批准|同意|确认)(?:该|此|这个|以上|上述)?(?:计划|方案|执行|修改)"
-    r"|按(?:照)?(?:此|该|这个)?计划(?:执行|做|开始|实施)"
+    r"|按(?:照)?(?:此|该|这个)?计划(?:执行|做|开始|实施|来)"
     r"|开始按计划|确认执行"
-    r"|\bapprove\s+(?:the\s+)?plan\b|\bimplement\s+the\s+plan\b|\blgtm\b"
+    r"|\bapprove\s+(?:the\s+)?plan\b|\bimplement\s+the\s+plan\b"
+)
+_AUTH_QUESTION_RE = re.compile(
+    r"[?？]|(?:是否|能否|可否|要不要|能不能|可以吗|行吗)|(?:吗|么)[。!！\s]*$"
+    r"|\b(?:can|could|should|may)\s+(?:i|we|you)\b"
 )
 
 
@@ -109,15 +118,10 @@ def _match_plan_approval(lower: str) -> str | None:
 
     返回 "explicit"（如“同意，按计划执行”）、"short"（仅“ok/确认/lgtm”等单词）或 None。
     """
-    short = False
-    for clause in _clauses(lower):
-        if _APPROVAL_STANDALONE_RE.match(clause):
-            short = True
-            continue
-        match = _APPROVAL_EXPLICIT_RE.search(clause)
-        if match and _is_real_directive(clause, match):
-            return "explicit"
-    return "short" if short else None
+    # 短确认必须独占消息，不能把其他问题中的一个子句当成授权。
+    if _APPROVAL_STANDALONE_RE.fullmatch(lower):
+        return "short"
+    return "explicit" if _match_safe_clause(lower, _APPROVAL_EXPLICIT_RE) else None
 
 
 # Strip quoted examples before splitting on punctuation within a quotation.
@@ -126,9 +130,11 @@ _QUOTED_EXAMPLE_RE = re.compile(
     r'|\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60'
 )
 _PLAN_REQUEST_RE = re.compile(
-    r"(?:先|只)(?:给我)?(?:输出|出|做|制定|写|列|进行)?(?:一份)?(?:实施)?(?:计划|规划|方案)"
-    r"|(?:等|待)(?:我|用户)?(?:同意|确认|批准|审查)(?:通过)?(?:后)?再(?:执行|实施|修改|开始|动手)"
-    r"|(?:批准|审查|确认)(?:通过)?后再(?:执行|实施|修改)|^/plan\b|\bplan first\b"
+    r"(?:先|只)(?:给我|给出)?(?:输出|出|做|制定|定制|写|列|进行)?(?:一[份个套])?"
+    r"(?:(?:详细|详尽|完整|具体)的?)?(?:实施|修改|修复|执行|开发|优化)?(?:计划|规划|方案)"
+    r"|(?:等|待)(?:我|用户)?(?:同意|确认|批准|审查|审核)(?:通过|完毕)?后?再(?:执行|实施|修改|开始|动手)"
+    r"|(?:批准|审查|审核|确认)(?:通过|完毕)?后再(?:执行|实施|修改|开始)|^/plan\b|\bplan first\b"
+    r"|\bwait for (?:my |user )?(?:approval|confirmation) before (?:editing|making changes|starting|implementing)\b"
 )
 _NO_AGENTS_RE = re.compile(
     r"(?:不要|不用|禁用|禁止|别)(?:使用|调用|启动|派发|开启)?\s*(?:(?:多|子)\s*(?:agent|智能体|代理)|并行)"
@@ -156,7 +162,11 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
         "isReadOnlyPrompt": False,
     }
 
-    if directives["readOnlyOnly"] or directives["planRequested"]:
+    # 问句或讨论不能提供授权，即使某个子句本身恰好是肯定语句。
+    asking = bool(_AUTH_QUESTION_RE.search(lower))
+    if asking:
+        directives["unlockBreaker"] = False
+    if asking or directives["readOnlyOnly"] or directives["planRequested"]:
         directives["isApproval"] = directives["skipApproval"] = directives["shortApproval"] = False
 
     if re.search(r"(?:这次)?(?:不用|不要|关闭)重试|\bno\s+retry\b", lower):
