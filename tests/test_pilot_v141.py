@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -18,7 +20,8 @@ from hooks.engine import process_hook_event
 from hooks.guards import is_lock_safe_command, is_readonly_shell_command, is_test_or_verify_command
 from hooks.routing import parse_turn_directives
 from hooks import state
-from hooks.state import append_audit, build_session_handoff_markdown, build_verification_report, load_session, read_audit, save_session
+from hooks.state import (append_audit, build_session_handoff_markdown, build_verification_report,
+                         list_recent_sessions, load_session, read_audit, save_session)
 from mcp.server import PilotMcpServer
 
 
@@ -384,3 +387,111 @@ class EditPrivacyTests(PilotCase):
         self.assertNotIn(private, (self.data / "audit.jsonl").read_text(encoding="utf-8"))
         self.assertNotIn(private, (self.data / "sessions/review.json").read_text(encoding="utf-8"))
         self.assertNotIn(private, read_audit(self.data)[0]["reason"])
+
+
+class RecoveryTests(PilotCase):
+    def setUp(self):
+        super().setUp()
+        self.sessions = self.data / "sessions"
+        self.sessions.mkdir(parents=True)
+
+    def record(self, conv, number, content=None):
+        path = self.sessions / (conv + ".json")
+        if content is None:
+            content = json.dumps({"conversationId": conv, "updatedAt": number, "revision": number})
+        path.write_text(content, encoding="utf-8")
+        os.utime(path, (1000000 + number, 1000000 + number))
+        return path
+
+    def test_defaults_skip_broken_and_incomplete_records(self):
+        self.record("good", 1)
+        for i, content in enumerate(("{", "[]", "{}", '{"revision":"bad"}', '{"checks":{"x":1}}'), 2):
+            self.record("broken" + str(i), i, content)
+        for export in (build_verification_report, build_session_handoff_markdown):
+            result = export(None, self.data)
+            self.assertEqual(result["conversationId"], "good")
+            self.assertTrue(result["found"])
+
+    def test_default_never_claims_success_for_unavailable_history(self):
+        self.record("broken", 2, "{")
+        result = build_verification_report(None, self.data)
+        self.assertIsNone(result["passed"])
+        self.assertFalse(result["found"])
+        self.assertIn("无可用", result["markdown"])
+        self.assertIn("无可用", build_session_handoff_markdown(None, self.data)["markdown"])
+
+    def test_explicit_broken_id_never_changes_target(self):
+        self.record("other", 1)
+        self.record("broken", 2, "{")
+        for export in (build_verification_report, build_session_handoff_markdown):
+            result = export("broken", self.data)
+            self.assertEqual(result["conversationId"], "broken")
+            self.assertIn("损坏", result["markdown"])
+            self.assertTrue(result["recovered"])
+        self.assertIsNone(build_verification_report("broken", self.data)["passed"])
+
+    def test_explicit_missing_id_is_described(self):
+        self.record("other", 1)
+        for export in (build_verification_report, build_session_handoff_markdown):
+            result = export("missing", self.data)
+            self.assertFalse(result["found"])
+            self.assertEqual(result["conversationId"], "missing")
+            self.assertIn("未找到", result["markdown"])
+
+    def test_top_k_backfills_without_decoding_the_entire_history(self):
+        for i in range(60):
+            self.record("c" + str(i), i)
+        self.record("broken", 61, "{")
+        with mock.patch.object(state, "_load", wraps=state._load) as loads:
+            rows = list_recent_sessions(self.data, 3)
+            self.assertEqual([row["conversationId"] for row in rows], ["c59", "c58", "c57"])
+            self.assertEqual(loads.call_count, 4)
+        with mock.patch.object(state, "_load", wraps=state._load) as loads:
+            build_session_handoff_markdown(None, self.data)
+            self.assertEqual(loads.call_count, 2)
+
+    def test_new_sessions_never_share_mutable_fields(self):
+        one = load_session("first", self.data)
+        two = load_session("second", self.data)
+        for key, value in one.items():
+            if isinstance(value, (dict, list)):
+                self.assertIsNot(value, two[key], key)
+                self.assertIsNot(value, state.DEFAULT_SESSION[key], key)
+
+    def test_partially_damaged_record_cannot_certify_a_check(self):
+        self.command("pytest", "PostToolUse", exitCode=0)
+        record = self.state()
+        self.assertTrue(verdict(record))
+        record["revision"] = "bad"
+        self.record("review", 1, json.dumps(record))
+        self.assertIsNone(build_verification_report("review", self.data)["passed"])
+        self.assertFalse(build_verification_report(None, self.data)["found"])
+
+    def test_repaired_session_with_valid_new_edits_remains_selectable(self):
+        self.record("review", 1, "{")
+        self.event("PostToolUse", exitCode=0, toolCall={"name": "edit_file", "args": {"Path": "a.ts"}})
+        result = build_verification_report(None, self.data)
+        self.assertEqual(result["conversationId"], "review")
+        self.assertTrue(result["recovered"])
+        self.assertEqual(result["revision"], 1)
+
+    def test_mcp_explicit_target_overrides_active_session(self):
+        self.record("valid", 1)
+        self.record("broken", 2, "{")
+        server = PilotMcpServer(data_dir=self.data)
+        for args, target in (({}, "broken"), ({"conversationId": "valid"}, "valid")):
+            resp = server.handle_message({"id": 1, "method": "tools/call", "params": {
+                "name": "pilot_export_verification", "arguments": args,
+                "_meta": {"antigravity.google/root_conversation_id": "broken"}}})
+            result = resp["result"]["structuredContent"]
+            self.assertEqual(result["conversationId"], target)
+            self.assertEqual(result["recovered"], target == "broken")
+
+    def test_cli_and_mcp_pick_same_recent_valid_session(self):
+        self.record("good", 1)
+        self.record("broken", 2, "{")
+        cli = subprocess.check_output([sys.executable, "-B", str(ROOT / "scripts/pilot_cli.py"),
+                                       "--data-dir", str(self.data), "--verification", "--json"])
+        result = PilotMcpServer(data_dir=self.data)._call_tool("pilot_export_verification", {})
+        self.assertEqual(json.loads(cli), result["structuredContent"])
+        self.assertEqual(json.loads(cli)["conversationId"], "good")

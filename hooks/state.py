@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import re
@@ -12,7 +11,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.failure_tracker import reset as reset_failures
-from core.handoff import next_step, report
 from core.redaction import command_label, redact, safe_path
 from core.verification import STATES, snapshot, verdict
 from hooks.config import atomic_write_json, file_lock, load_config, resolve_data_dir
@@ -78,6 +76,18 @@ DEFAULT_SESSION: dict[str, Any] = {
 }
 
 
+_CONTAINER_FIELDS = tuple(k for k, v in DEFAULT_SESSION.items() if isinstance(v, (list, dict)))
+
+
+def _new_session(safe_id: str) -> dict:
+    """默认状态只含标量和空容器，按会话隔离可变字段。"""
+    session = DEFAULT_SESSION.copy()
+    session["conversationId"] = safe_id
+    for key in _CONTAINER_FIELDS:
+        session[key] = DEFAULT_SESSION[key].copy()
+    return session
+
+
 def sanitize_conv_id(conv_id: str | None) -> str:
     """清洗会话 ID，仅保留安全字符以防止路径穿越。"""
     raw = str(conv_id or "default").strip()
@@ -115,18 +125,21 @@ def _sanitize_state(session: dict) -> None:
                 finding["files"] = [f for f in finding["files"] if isinstance(f, str) and safe_path(f)]
 
 
-def _load(path: Path, safe_id: str) -> dict:
-    session = copy.deepcopy(DEFAULT_SESSION)
-    session["conversationId"] = safe_id
-    if not path.is_file():
-        return session
+def _load(path: Path, safe_id: str) -> tuple[dict, str]:
+    """同时返回本次读取的状态。历史 stateRecovered 标志不影响已修复的记录入选。"""
+    session = _new_session(safe_id)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not any(
+            k in DEFAULT_SESSION and k not in ("conversationId", "stateRecovered", "updatedAt") for k in data
+        ):
             raise ValueError("invalid state")
+    except FileNotFoundError:
+        return session, "missing"
     except ValueError:
         session["stateRecovered"] = True
-        return session
+        return session, "damaged"
+    previous_recovery = data.pop("stateRecovered", False)
     for key, default in DEFAULT_SESSION.items():
         if key == "conversationId" or key not in data:
             continue
@@ -149,6 +162,9 @@ def _load(path: Path, safe_id: str) -> dict:
             session["stateRecovered"] = True
         else:
             check["name"] = command_label(check["name"])
+    if (not all(isinstance(v, str) for v in session["requiredChecks"].values())
+            or not all(type(v) is int for v in session["pendingChecks"].values())):
+        session["stateRecovered"] = True
     session["requiredChecks"] = {k: command_label(v) for k, v in session["requiredChecks"].items()
                                  if isinstance(v, str)}
     session["pendingChecks"] = {k: v for k, v in session["pendingChecks"].items() if type(v) is int}
@@ -169,13 +185,15 @@ def _load(path: Path, safe_id: str) -> dict:
             sanitized.append(clean)
         session[key] = sanitized
     _sanitize_state(session)
-    return session
+    damaged = session["stateRecovered"] or not isinstance(previous_recovery, bool)
+    session["stateRecovered"] = damaged or previous_recovery
+    return session, "damaged" if damaged else "ok"
 
 
 def load_session(conv_id: str | None, data_dir: str | Path | None = None) -> dict[str, Any]:
     """Read atomically replaced state, also accepting legacy 1.3 records."""
     safe_id = sanitize_conv_id(conv_id)
-    return _load(_session_path(resolve_data_dir(data_dir), safe_id), safe_id)
+    return _load(_session_path(resolve_data_dir(data_dir), safe_id), safe_id)[0]
 
 
 def save_session(session: dict[str, Any], data_dir: str | Path | None = None) -> dict[str, Any]:
@@ -200,7 +218,7 @@ def update_session(
     safe_id = sanitize_conv_id(conv_id)
     path = _session_path(resolved_dir, safe_id)
     with file_lock(_session_lock_path(resolved_dir, safe_id)):
-        session = _load(path, safe_id)
+        session, _ = _load(path, safe_id)
         changed = bool(mutator(session))
         if changed:
             session["conversationId"] = safe_id
@@ -325,7 +343,7 @@ def list_recent_sessions(
     """按最近更新时间倒序列出本地会话摘要。"""
     resolved_dir = resolve_data_dir(data_dir)
     sessions_dir = resolved_dir / "sessions"
-    if not sessions_dir.is_dir():
+    if limit <= 0 or not sessions_dir.is_dir():
         return []
     entries: list[dict[str, Any]] = []
 
@@ -335,18 +353,21 @@ def list_recent_sessions(
         except OSError:
             return 0.0
 
-    # 先按文件修改时间（与 updatedAt 同步写入）粗排，只解析校验最近 limit 个会话，避免面板每次全量扫描
-    for path in sorted(sessions_dir.glob("*.json"), key=_mtime, reverse=True)[:max(0, limit)]:
+    # 达到有效记录上限即停，损坏或并发删除的记录不占名额。
+    for path in sorted(sessions_dir.glob("*.json"), key=_mtime, reverse=True):
         try:
-            data = _load(path, path.stem)
+            data, status = _load(path, path.stem)
+            if status != "ok":
+                continue
             data["verification"] = snapshot(data)
             if data["verification"]:
                 data["lastTestPassed"] = verdict(data)
             entries.append(data)
+            if len(entries) >= limit:
+                break
         except (OSError, ValueError):
             continue
-    entries.sort(key=lambda item: float(item.get("updatedAt") or 0.0), reverse=True)
-    return entries[:limit]
+    return entries
 
 
 def _audit_path(data_dir: Path) -> Path:
@@ -490,17 +511,42 @@ def compute_stats(
     return stats
 
 
-def build_verification_report(conv_id: str | None, data_dir: str | Path | None = None) -> dict:
-    if conv_id:
-        session = load_session(conv_id, data_dir)
+def _export_target(conv_id: str | None, directory: Path) -> tuple[dict, bool, str]:
+    """默认导出选择最新有效会话。显式目标即使损坏也不切换到其他会话。"""
+    if not conv_id:
+        recent = list_recent_sessions(directory, 1)
+        if not recent:
+            return _new_session("none"), False, "无可用的本地会话记录"
+        session = recent[0]
     else:
-        sessions = list_recent_sessions(data_dir, 1)
-        session = sessions[0] if sessions else load_session(None, data_dir)
+        safe_id = sanitize_conv_id(conv_id)
+        try:
+            session, status = _load(_session_path(directory, safe_id), safe_id)
+        except OSError:
+            return _new_session(safe_id), False, "无法读取指定会话"
+        if status == "missing":
+            return session, False, "未找到对应的本地会话记录"
+        if status == "damaged":
+            # 保留可恢复的信息，但损坏记录不能证明验收通过。
+            for check in session["checks"].values():
+                if check["status"] == "passed":
+                    check["status"] = "unknown"
+            session["lastTestPassed"] = session["sessionLastTestPassed"] = None
+            return session, True, "会话状态损坏，请核对恢复的记录并重新验证"
+    return session, True, "此会话曾出现状态损坏，需人工核对" if session["stateRecovered"] else ""
+
+
+def build_verification_report(conv_id: str | None, data_dir: str | Path | None = None) -> dict:
+    from core.handoff import report
+
+    session, found, warning = _export_target(conv_id, resolve_data_dir(data_dir))
+    notice = f"> {warning}。\n\n" if warning else ""
     return {
         "conversationId": session["conversationId"], "revision": session["revision"],
+        "found": found, "recovered": session["stateRecovered"],
         "checks": snapshot(session), "passed": verdict(session),
         "findings": session["assertionFindings"],
-        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + report(session) + "\n",
+        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + notice + report(session) + "\n",
     }
 
 
@@ -509,24 +555,10 @@ def build_session_handoff_markdown(
     data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """基于本地会话状态与脱敏审计记录生成零敏感信息的 Markdown 交接卡骨架。"""
+    from core.handoff import next_step, report
+
     resolved_dir = resolve_data_dir(data_dir)
-    target_id = sanitize_conv_id(conv_id) if conv_id else ""
-    session: dict[str, Any] | None = None
-
-    if target_id:
-        path = _session_path(resolved_dir, target_id)
-        if path.is_file():
-            session = load_session(target_id, data_dir=resolved_dir)
-    else:
-        recent = list_recent_sessions(data_dir=resolved_dir, limit=1)
-        if recent:
-            session = load_session(str(recent[0].get("conversationId") or "default"), data_dir=resolved_dir)
-            target_id = session["conversationId"]
-
-    found = session is not None
-    if not found:
-        session = copy.deepcopy(DEFAULT_SESSION)
-        session["conversationId"] = target_id or "none"
+    session, found, warning = _export_target(conv_id, resolved_dir)
 
     edited_raw = session.get("sessionEditedFiles") or session.get("editedSourceFiles") or []
     edited_files = [str(p) for p in edited_raw if isinstance(p, str) and safe_path(p)]
@@ -535,7 +567,7 @@ def build_session_handoff_markdown(
     breaker_locked = bool(breaker_enabled and session.get("circuitBreakerTripped"))
     plan_locked = bool(session.get("planLockActive") and not session.get("planApproved"))
     locked = bool(breaker_locked or plan_locked)
-    lock_desc = "正常" if found else "未找到对应的本地会话记录"
+    lock_desc = warning or "正常"
     if breaker_locked:
         lock_desc = "熔断锁定（待弹窗确认或手动解锁）"
     elif plan_locked:
@@ -597,8 +629,8 @@ def build_session_handoff_markdown(
         lines.extend([f"- **Passed** {passed_line}", f"- **Failed** {failed_line}",
                       f"- **Untested** {untested_line}"])
     lines.extend(["", "## 6. 未解决问题与近期审计"])
-    if session["stateRecovered"]:
-        lines.append("- 此会话曾出现状态损坏，需人工核对。")
+    if warning and lock_desc != warning:
+        lines.append(f"- {warning}。")
     lines += [
         f"- [{rec.get('ts') or ''}] `{rec.get('event') or ''}/{rec.get('action') or ''}`: {rec.get('reason') or ''}"
         for rec in sess_audits
@@ -608,6 +640,7 @@ def build_session_handoff_markdown(
     return {
         "conversationId": session["conversationId"],
         "found": found,
+        "recovered": session["stateRecovered"],
         "editedCount": len(edited_files),
         "lastTestPassed": last_test_passed,
         "locked": locked,
