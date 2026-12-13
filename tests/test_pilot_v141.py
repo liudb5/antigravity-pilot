@@ -1823,15 +1823,20 @@ class RandomizedDifferentialTests(unittest.TestCase):
                         norm = norm[: -len(suffix)]
                 parts = [p.strip() for p in norm.split("&&")]
                 identifiable = mode not in ("missing_step", "bg_missing_step")
+                has_non_root_cd = any(
+                    p.startswith("cd ") and p.strip() not in ("cd .", "cd ./")
+                    for p in parts
+                )
                 if len(parts) > 1 and identifiable:
                     combo = " && ".join(parts)
                     if code != 0:
                         open_chain_failures.add(combo)
                     else:
                         open_chain_failures.discard(combo)
-                for req in required:
-                    if req in parts:
-                        latest_for_req[req] = (identifiable, code)
+                if not has_non_root_cd:
+                    for req in required:
+                        if req in parts:
+                            latest_for_req[req] = (identifiable, code)
             all_latest_verified_pass = all(
                 req in latest_for_req and latest_for_req[req][0] and latest_for_req[req][1] == 0
                 for req in required
@@ -2714,13 +2719,19 @@ class SixthRoundAuditRegressionTests(QueueCase):
         """场景 F：组合检查按完整规范化执行范围区分，cd 不同目录或删改非检查子命令不得覆盖原范围失败。"""
         lint, test = "npm run lint", "npm test"
         chain = f"{lint} && {test}"
-        # 1. 多目录项目隔离：alpha 失败，beta 成功仍阻塞，原范围 alpha 重跑通过后放行
+        # 1. 多目录项目隔离：alpha 失败，beta 成功仍阻塞；alpha 原范围重跑仅消除 alpha 失败，
+        #    子目录通过不冒充根目录 requiredChecks，补跑根目录后才整体验收通过
         self._reset_case("f-alpha-beta", required=[lint, test])
         self._run("c1", cmd=f"cd alpha && {chain}", stepIdx=1, exitCode=1)
         self._run("c2", cmd=f"cd beta && {chain}", stepIdx=2, exitCode=0)
         self.assertEqual(self._stop().get("decision"), "continue")
         self.assertIs(build_verification_report(self.cid, self.data)["passed"], False)
         self._run("c3", cmd=f"cd alpha && {chain}", stepIdx=3, exitCode=0)
+        rep_sub = build_verification_report(self.cid, self.data)
+        self.assertIsNone(rep_sub["passed"])
+        self.assertFalse(any(row["status"] == "failed" for row in rep_sub["checks"]))
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self._run("c4", cmd=chain, stepIdx=4, exitCode=0)
         self.assertEqual(self._stop(), {})
         self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
 

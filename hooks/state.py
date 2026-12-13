@@ -61,6 +61,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastPassSeq": 0,
     # 脱敏结算流水（最多 64 条），供乱序回填时按 seq 顺序重放失败与熔断计数
     "outcomeLog": [],
+    # 会话执行目录锚点的单向脱敏指纹（优先工作区根路径，缺省取首次 cwd），用于隔离不同执行目录的同名检查
+    "scopeAnchor": "",
     "checks": {},
     "checksOverflow": False,
     # 同一组合检查最近一次完整通过的版本与序号（comboKey -> {"rev": int, "seq": int}），供乱序组合失败判定
@@ -299,6 +301,10 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["stateRecovered"] = True
     if session.get("pendingQueueOverflows", 0) < 0:
         session["pendingQueueOverflows"] = 0
+        session["stateRecovered"] = True
+    anchor = session.get("scopeAnchor", "")
+    if not isinstance(anchor, str) or len(anchor) > 64 or any(c.isspace() for c in anchor):
+        session["scopeAnchor"] = ""
         session["stateRecovered"] = True
     raw_stats = session.get("hostPayloadStats")
     if isinstance(raw_stats, dict):

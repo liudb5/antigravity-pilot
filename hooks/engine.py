@@ -403,6 +403,8 @@ def _handle_pre_invocation(
             input_hash != session.get("lastTurnInputHash") or same_input_new_round
         )
         session_dirty, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        if results.ensure_scope_anchor(session, payload):
+            session_dirty = True
 
         if model_name and model_name != prev_model:
             session["lastModelName"] = model_name
@@ -724,7 +726,12 @@ def _handle_pre_tool_use(
         pre_step_int = pre_step if type(pre_step) is int else None
         pre_key = _call_event_key(tool_call_id, pre_step_int, tool_name, cmd)
         if pre_key and results.check_parts(cmd, config)[0]:
-            update_session(conv_id, lambda current: results.begin_key(current, pre_key), data_dir=data_dir)
+            def _register_pre(current: dict[str, Any]) -> bool:
+                anchored = results.ensure_scope_anchor(current, payload)
+                began = results.begin_key(current, pre_key)
+                return anchored or began
+
+            update_session(conv_id, _register_pre, data_dir=data_dir)
 
     # 4. 未命中拦截规则时的精确放行：出沙箱提权命令交由宿主审批("ask")，其余安全操作明确放行("allow")
     if tool_name == "run_command" and bypass_sandbox:
@@ -795,6 +802,10 @@ def _handle_post_tool_use(
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
         changed, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        if results.ensure_scope_anchor(session, payload):
+            changed = True
+        exec_dir = results.resolve_exec_dir(payload, args) if tool_name == "run_command" else ""
+        anchor_fp = str(session.get("scopeAnchor") or "")
         if tool_name == "run_command":
             record_run_command_payload(
                 session,
@@ -826,6 +837,8 @@ def _handle_post_tool_use(
                         settled=settled,
                         cmd=cmd_text,
                         remove_outcome=True,
+                        exec_dir=exec_dir,
+                        anchor_fp=anchor_fp,
                     )
                     if type(matched_step) is int:
                         verification.remember_claim(session, matched_step)
@@ -843,6 +856,8 @@ def _handle_post_tool_use(
                         code=code,
                         readonly=is_readonly_shell_command(cmd_text),
                         claimed_step=matched_step,
+                        exec_dir=exec_dir,
+                        anchor_fp=anchor_fp,
                     )
                     if not was_tripped and session.get("circuitBreakerTripped"):
                         breaker_triggered = True
@@ -889,6 +904,8 @@ def _handle_post_tool_use(
                 seq=call_seq,
                 event_key=event_key,
                 claimed_step=matched_step,
+                exec_dir=exec_dir,
+                anchor_fp=anchor_fp,
             )
             return True
         if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
@@ -996,6 +1013,8 @@ def _handle_post_tool_use(
                 seq=call_seq,
                 event_key=event_key,
                 claimed_step=matched_step,
+                exec_dir=exec_dir,
+                anchor_fp=anchor_fp,
             )
             changed = True
 

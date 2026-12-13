@@ -368,6 +368,9 @@ def record(
     seq: int | None = None,
     event_key: str = "",
     scope_commands: list[str] | None = None,
+    check_key: str = "",
+    check_label: str = "",
+    member_pairs: list[list[str]] | None = None,
 ) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
@@ -386,15 +389,20 @@ def record(
     # 完整执行范围含多个子命令时按组合记录（保留 cd 等前置/后置范围），成员仅用于通过时分配证据
     group = len(scope) > 1
     open_command = " && ".join(scope) if group else commands[0]
-    members_pairs = [[identity(part), command_label(part)] for part in original_commands] if group else []
+    resolved_key = check_key or identity(open_command)
+    resolved_label = command_label(check_label) if check_label else command_label(open_command)
+    if member_pairs is not None:
+        members_pairs = [[m[0], command_label(m[1])] for m in member_pairs] if group else []
+    else:
+        members_pairs = [[identity(part), command_label(part)] for part in original_commands] if group else []
 
     # 仅对可靠命令的 unknown 状态按调用独立入队，供后续日志落盘后逐条回填
     item: dict[str, Any] | None = None
     if status == "unknown" and reliable and (
         type(step) is int or bool(call_id) or bool(cmd_hash)
     ):
-        item = {"seq": seq, "revision": revision, "key": identity(open_command),
-                "label": command_label(open_command)}
+        item = {"seq": seq, "revision": revision, "key": resolved_key,
+                "label": resolved_label}
         if type(step) is int:
             item["step"] = step
         if call_id:
@@ -420,8 +428,8 @@ def record(
     if status in ("passed", "failed"):
         _apply_result(
             session,
-            key=identity(open_command),
-            label=command_label(open_command),
+            key=resolved_key,
+            label=resolved_label,
             revision=revision,
             seq=seq,
             status=status,
@@ -429,9 +437,10 @@ def record(
             members=members_pairs,
         )
     else:
-        target_parts = [open_command] if group else commands
-        for part in target_parts:
-            key = identity(part)
+        target_entries = [(resolved_key, resolved_label)] if (group or check_key) else [
+            (identity(part), command_label(part)) for part in commands
+        ]
+        for key, label in target_entries:
             # 较早调用的回调晚于更新的调用到达时，绝不覆盖更新证据
             if _superseded(session, key, revision, seq):
                 continue
@@ -442,7 +451,7 @@ def record(
             if not _reserve_slot(session, key):
                 break
             checks[key] = {
-                "name": command_label(part),
+                "name": label,
                 "revision": revision,
                 "exitCode": code,
                 "status": status,

@@ -1,33 +1,242 @@
 """Adapt Antigravity tool lifecycle events to the offline verification model."""
 from __future__ import annotations
 
+import os
+import posixpath
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
 from core import failure_tracker, verification
 from core.redaction import command_label, fingerprint
-from hooks.guards import is_test_or_verify_command, has_masked_exit_code
+from hooks.guards import _strip_env_prefix, is_test_or_verify_command, has_masked_exit_code
 from hooks.transcript_tail import NOT_EXECUTED_STATUSES, lookup_evidence, lookup_result
 
 
-def command_scope(cmd: str, config: dict) -> tuple[list[str], list[str], bool]:
-    """拆分命令的完整规范化执行范围（保留 cd 等前置/后置子命令）与其中可识别的检查成员。"""
-    # 先剥离 `2>&1`、`>/dev/null` 等不影响退出码的重定向，再切分并判定可靠性
-    cmd = verification.normalize_check_command(cmd)
-    all_parts = verification.split_chain(cmd)
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _is_abs_path(path_str: str) -> bool:
+    return os.path.isabs(path_str) or bool(_WIN_ABS_RE.match(path_str))
+
+
+def _norm_abs_dir(raw: Any) -> str:
+    """规范化绝对目录路径（不落盘，仅用于内存比较与单向指纹计算）。"""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("~/") or cleaned == "~":
+        cleaned = str(Path(cleaned).expanduser())
+    norm = cleaned.replace("\\", "/")
+    if os.path.isabs(cleaned):
+        try:
+            norm = os.path.realpath(cleaned).replace("\\", "/")
+        except OSError:
+            pass
+    norm = posixpath.normpath(norm)
+    if norm.startswith("//"):
+        norm = re.sub(r"^/+", "/", norm)
+    return norm
+
+
+def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None) -> bool:
+    """初始化或按工作区根路径同步会话执行目录锚点指纹（仅存单向指纹，不存原始路径）。"""
+    if not isinstance(payload, dict):
+        return False
+    ws_paths = payload.get("workspacePaths")
+    ws_root = ""
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                ws_root = _norm_abs_dir(item)
+                if ws_root:
+                    break
+    prev = str(session.get("scopeAnchor") or "")
+    if ws_root:
+        fp = fingerprint(ws_root)
+        if fp != prev:
+            session["scopeAnchor"] = fp
+            return True
+        return False
+    if prev:
+        return False
+    cwd_norm = _norm_abs_dir(payload.get("cwd"))
+    if cwd_norm:
+        session["scopeAnchor"] = fingerprint(cwd_norm)
+        return True
+    return False
+
+
+def resolve_exec_dir(payload: dict[str, Any] | None, args: dict[str, Any] | None = None) -> str:
+    """提取命令实际启动目录：优先 toolCall.args.Cwd，缺省取 Hook payload 的 cwd 或 workspacePaths[0]。"""
+    if not isinstance(payload, dict):
+        payload = {}
+    ws_paths = payload.get("workspacePaths")
+    ws_root = ""
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                ws_root = _norm_abs_dir(item)
+                if ws_root:
+                    break
+    base_dir = _norm_abs_dir(payload.get("cwd")) or ws_root
+    if isinstance(args, dict):
+        for key in ("Cwd", "cwd", "WorkingDirectory", "workingDirectory"):
+            raw = args.get(key)
+            if isinstance(raw, str) and raw.strip():
+                val = raw.strip()
+                if _is_abs_path(val) or val.startswith("~"):
+                    return _norm_abs_dir(val)
+                if base_dir:
+                    return _norm_abs_dir(posixpath.join(base_dir, val.replace("\\", "/")))
+                return ""
+    return base_dir
+
+
+def _apply_dir_change(
+    part: str,
+    cur_dir: str,
+    cur_rel: str,
+    opaque_dir: str,
+    dir_stack: list[tuple[str, str, str]],
+) -> tuple[str, str, str]:
+    """追踪单个 && 子命令（cd/pushd/popd）对执行目录的影响，无法静态解析时转入不透明范围。"""
+    clean = _strip_env_prefix(part)
+    try:
+        tokens = shlex.split(clean)
+    except ValueError:
+        return cur_dir, cur_rel, opaque_dir
+    if not tokens:
+        return cur_dir, cur_rel, opaque_dir
+    prog = tokens[0].lower()
+    args = tokens[1:]
+    if prog == "popd":
+        if any(a.startswith(("+", "-")) and a not in ("-n", "--") for a in args) or not dir_stack:
+            return cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:popd")
+        return dir_stack.pop()
+    if prog not in ("cd", "pushd"):
+        return cur_dir, cur_rel, opaque_dir
+
+    prev_state = (cur_dir, cur_rel, opaque_dir)
+    end_opts = False
+    targets: list[str] = []
+    bad_opt = False
+    for a in args:
+        if not end_opts and a == "--":
+            end_opts = True
+            continue
+        if not end_opts and a.startswith("-") and a != "-":
+            allowed = r"-[LPn]+" if prog == "pushd" else r"-[LP]+"
+            if not re.fullmatch(allowed, a):
+                bad_opt = True
+                break
+            continue
+        if not end_opts and prog == "pushd" and a.startswith("+"):
+            bad_opt = True
+            break
+        targets.append(a)
+
+    def _make_opaque() -> tuple[str, str, str]:
+        tok = fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:{clean}")
+        if prog == "pushd":
+            dir_stack.append(prev_state)
+        return cur_dir, cur_rel, tok
+
+    if bad_opt or len(targets) != 1:
+        return _make_opaque()
+    target = targets[0]
+    if (
+        not target
+        or target == "-"
+        or target.startswith(("~", "$"))
+        or any(ch in target for ch in ("$", "`", "*", "?", "[", "{"))
+    ):
+        return _make_opaque()
+    target_norm = target.replace("\\", "/")
+    if prog == "pushd":
+        dir_stack.append(prev_state)
+    if opaque_dir:
+        if _is_abs_path(target) and cur_dir:
+            return _norm_abs_dir(target), ".", ""
+        return cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{target_norm}")
+    if cur_dir:
+        if _is_abs_path(target):
+            return _norm_abs_dir(target), ".", ""
+        return _norm_abs_dir(posixpath.join(cur_dir, target_norm)), ".", ""
+    if _is_abs_path(target):
+        return "", ".", fingerprint(f"abs:{_norm_abs_dir(target)}")
+    return "", posixpath.normpath(posixpath.join(cur_rel, target_norm)), ""
+
+
+def _dir_scope_token(cur_dir: str, cur_rel: str, opaque_dir: str, anchor_fp: str) -> str:
+    """生成当前目录相对于锚点的脱敏作用域标识；在锚点根目录时返回空串。"""
+    if opaque_dir:
+        return f"opaque:{opaque_dir}"
+    if cur_dir:
+        if anchor_fp and fingerprint(cur_dir) != anchor_fp:
+            return f"dir:{fingerprint(cur_dir)}"
+        return ""
+    if cur_rel and cur_rel != ".":
+        return f"rel:{cur_rel}"
+    return ""
+
+
+def resolve_command_targets(
+    cmd: str,
+    config: dict,
+    *,
+    exec_dir: str = "",
+    anchor_fp: str = "",
+) -> tuple[str, str, list[list[str]], list[str], list[str], bool]:
+    """结合执行目录上下文解析检查命令的 (完整范围键, 展示标签, 成员键标签对, 范围段, 成员段, 是否可靠)。"""
+    norm_cmd = verification.normalize_check_command(cmd)
+    all_parts = verification.split_chain(norm_cmd)
     required = verification.required_commands(config)
 
     def tracked(value: str) -> bool:
         return value in required or is_test_or_verify_command(value, config)
 
-    if not all_parts or has_masked_exit_code(cmd):
-        # A pipeline may report the exit of its last command. Never grant a pass.
-        first = re.split(r"[;|&\n]", cmd, maxsplit=1)[0].strip()
-        members = [first] if tracked(first) else []
-        return list(members), members, False
-    members = [part for part in all_parts if tracked(part)]
-    return (all_parts if members else []), members, True
+    init_dir = _norm_abs_dir(exec_dir) if exec_dir else ""
+    init_tok = _dir_scope_token(init_dir, ".", "", anchor_fp)
+
+    def _scoped(part: str, tok: str) -> list[str]:
+        if not tok:
+            return [verification.identity(part), command_label(part)]
+        return [verification.identity(f"{tok}::{part}"), command_label(f"{part} @{tok}")]
+
+    if not all_parts or has_masked_exit_code(norm_cmd):
+        first = re.split(r"[;|&\n]", norm_cmd, maxsplit=1)[0].strip()
+        if not tracked(first):
+            return "", command_label(cmd), [], [], [], False
+        key, label = _scoped(first, init_tok)
+        return key, label, [], [first], [first], False
+
+    cur_dir, cur_rel, opaque_dir = init_dir, ".", ""
+    dir_stack: list[tuple[str, str, str]] = []
+    members: list[str] = []
+    member_pairs: list[list[str]] = []
+    for part in all_parts:
+        cur_dir, cur_rel, opaque_dir = _apply_dir_change(part, cur_dir, cur_rel, opaque_dir, dir_stack)
+        if tracked(part):
+            tok = _dir_scope_token(cur_dir, cur_rel, opaque_dir, anchor_fp)
+            members.append(part)
+            member_pairs.append(_scoped(part, tok))
+
+    if not members:
+        return "", command_label(cmd), [], [], [], True
+    if len(all_parts) > 1:
+        open_cmd = " && ".join(all_parts)
+        open_key, open_label = _scoped(open_cmd, init_tok)
+        return open_key, open_label, member_pairs, all_parts, members, True
+    open_key, open_label = member_pairs[0]
+    return open_key, open_label, [], all_parts, members, True
+
+
+def command_scope(cmd: str, config: dict) -> tuple[list[str], list[str], bool]:
+    """拆分命令的完整规范化执行范围（保留 cd 等前置/后置子命令）与其中可识别的检查成员。"""
+    _, _, _, scope, members, reliable = resolve_command_targets(cmd, config)
+    return scope, members, reliable
 
 
 def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
@@ -204,24 +413,25 @@ def remember_settled(
 
 
 def _resolve_settled_target(
-    settled: dict[str, Any], cmd: str, config: dict | None
+    settled: dict[str, Any],
+    cmd: str,
+    config: dict | None,
+    *,
+    exec_dir: str = "",
+    anchor_fp: str = "",
 ) -> tuple[str, list[str], str]:
-    """优先取 settledCalls 已存脱敏检查目标，旧会话缺省时回退解析当前命令参数。"""
+    """优先取 settledCalls 已存脱敏检查目标，旧会话缺省时回退按执行目录上下文解析当前命令参数。"""
     key = str(settled.get("key") or "")
     members = [str(mk) for mk in (settled.get("members") or []) if isinstance(mk, str) and mk]
     label = str(settled.get("label") or "")
     if key:
         return key, members, label or (command_label(cmd) if cmd else "")
-    scope, parts, _ = command_scope(cmd, config or {})
+    open_key, open_label, member_pairs, _, parts, _ = resolve_command_targets(
+        cmd, config or {}, exec_dir=exec_dir, anchor_fp=anchor_fp
+    )
     if not parts:
         return "", [], command_label(cmd) if cmd else ""
-    is_group = len(scope) > 1
-    open_cmd = " && ".join(scope) if is_group else parts[0]
-    return (
-        verification.identity(open_cmd),
-        [verification.identity(p) for p in parts] if is_group else [],
-        command_label(open_cmd),
-    )
+    return open_key, [m[0] for m in member_pairs], open_label
 
 
 def revoke_passed_call(
@@ -232,10 +442,14 @@ def revoke_passed_call(
     settled: dict[str, Any],
     cmd: str,
     remove_outcome: bool,
+    exec_dir: str = "",
+    anchor_fp: str = "",
 ) -> tuple[str, list[str], str]:
     """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销通过并恢复同版本仍有效的先前结果。"""
     revision, seq = settled["rev"], settled["seq"]
-    check_key, member_keys, label = _resolve_settled_target(settled, cmd, config)
+    check_key, member_keys, label = _resolve_settled_target(
+        settled, cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+    )
     log = session.get("outcomeLog")
     if isinstance(log, list) and remove_outcome:
         log[:] = [rec for rec in log if rec.get("seq") != seq]
@@ -280,11 +494,20 @@ def override_settled_failure(
     code: int | None,
     readonly: bool,
     claimed_step: int | None = None,
+    exec_dir: str = "",
+    anchor_fp: str = "",
 ) -> None:
     """已认证通过的调用收到冲突明确失败回调时，撤销原通过并以原 (rev, seq) 改写失败（不依赖 args）。"""
     revision, seq = settled["rev"], settled["seq"]
     check_key, member_keys, label = revoke_passed_call(
-        session, config, event_key=event_key, settled=settled, cmd=cmd, remove_outcome=False
+        session,
+        config,
+        event_key=event_key,
+        settled=settled,
+        cmd=cmd,
+        remove_outcome=False,
+        exec_dir=exec_dir,
+        anchor_fp=anchor_fp,
     )
     if type(claimed_step) is int:
         verification.remember_claim(session, claimed_step)
@@ -362,10 +585,12 @@ def finish_command(
     seq: int | None = None,
     event_key: str = "",
     claimed_step: int | None = None,
+    exec_dir: str = "",
+    anchor_fp: str = "",
 ) -> None:
-    scope, parts, reliable = command_scope(cmd, config)
-    is_group = len(scope) > 1
-    open_cmd = " && ".join(scope) if is_group else (parts[0] if parts else "")
+    open_key, open_label, member_pairs, scope, parts, reliable = resolve_command_targets(
+        cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+    )
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if type(seq) is not int or seq <= 0:
         seq = verification.next_seq(session)
@@ -375,9 +600,7 @@ def finish_command(
         if type(used_step) is int:
             verification.remember_claim(session, used_step)
     effective_status = status if reliable or error else "unknown"
-    open_key = verification.identity(open_cmd) if open_cmd else ""
-    open_members = [verification.identity(p) for p in parts] if is_group else []
-    open_label = command_label(open_cmd) if parts else command_label(cmd)
+    open_members = [m[0] for m in member_pairs]
     if effective_status in ("passed", "failed") and event_key:
         remember_settled(
             session,
@@ -406,9 +629,12 @@ def finish_command(
             seq=seq,
             event_key=event_key,
             scope_commands=scope,
+            check_key=open_key,
+            check_label=open_label,
+            member_pairs=member_pairs,
         )
     if error and not readonly:
-        label = command_label(open_cmd) if parts else command_label(cmd)
+        label = open_label if parts else command_label(cmd)
         dirty = bool(
             session.get("dirtySinceLastTest")
             or session.get("turnSourceEdited")
@@ -424,11 +650,11 @@ def finish_command(
             error=error,
             test=bool(parts),
             dirty=dirty,
-            check_key=verification.identity(open_cmd) if open_cmd else "",
-            member_keys=[verification.identity(p) for p in parts] if is_group else [],
+            check_key=open_key,
+            member_keys=open_members,
         )
     elif not error and reliable and status == "passed" and not readonly:
-        label = command_label(open_cmd) if parts else command_label(cmd)
+        label = open_label if parts else command_label(cmd)
         account_outcome(
             session,
             config,
@@ -438,8 +664,8 @@ def finish_command(
             command=label,
             test=bool(parts),
             dirty=False,
-            check_key=verification.identity(open_cmd) if open_cmd else "",
-            member_keys=[verification.identity(p) for p in parts] if is_group else [],
+            check_key=open_key,
+            member_keys=open_members,
         )
 
 
