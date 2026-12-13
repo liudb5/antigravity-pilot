@@ -89,8 +89,10 @@ def _calls(session: dict) -> dict[str, dict[str, int]]:
     return calls
 
 
-def begin(session: dict, call_id: str) -> bool:
-    key = fingerprint(call_id)
+def begin_key(session: dict, key: str) -> bool:
+    """以脱敏事件键登记启动中检查调用的源码版本与执行序号（支持有 ID 与无 ID 带步号调用）。"""
+    if not key:
+        return False
     pending = session["pendingChecks"]
     if key in pending or key in session["recentCalls"]:
         return False
@@ -106,10 +108,14 @@ def begin(session: dict, call_id: str) -> bool:
     return True
 
 
-def call_identity(session: dict, key: str) -> tuple[int, int]:
+def begin(session: dict, call_id: str) -> bool:
+    return begin_key(session, fingerprint(call_id)) if call_id else False
+
+
+def call_identity(session: dict, key: str, *, step: int | None = None) -> tuple[int, int]:
     """查询或首次分配进行中调用的 (源码版本, 执行序号)，同一次调用的所有回调共享同一身份。"""
     if not key:
-        return session["revision"], verification.next_seq(session)
+        return verification.revision_for_step(session, step), verification.next_seq(session)
     calls = _calls(session)
     info = calls.get(key)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
@@ -117,7 +123,8 @@ def call_identity(session: dict, key: str) -> tuple[int, int]:
     pending = session["pendingChecks"]
     if key not in pending and len(pending) >= 128:
         pending.pop(next(iter(pending)))
-    rev = pending.setdefault(key, session["revision"])
+    default_rev = verification.revision_for_step(session, step)
+    rev = pending.setdefault(key, default_rev)
     seq = verification.next_seq(session)
     if len(calls) >= 128:
         calls.pop(next(iter(calls)))
@@ -136,17 +143,18 @@ def close_call(session: dict, key: str) -> int:
     return rev if type(rev) is int else session["revision"]
 
 
-def close_call_identity(session: dict, key: str) -> tuple[int, int]:
-    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；若未登记过则即时分配。"""
+def close_call_identity(session: dict, key: str, *, step: int | None = None) -> tuple[int, int]:
+    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；未预先登记时结合步号水位推断版本。"""
     if not key:
-        return session["revision"], verification.next_seq(session)
+        return verification.revision_for_step(session, step), verification.next_seq(session)
     if key not in session["recentCalls"]:
         session["recentCalls"] = (session["recentCalls"] + [key])[-128:]
     info = _calls(session).pop(key, None)
     rev = session["pendingChecks"].pop(key, None)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
         return info["rev"], info["seq"]
-    return (rev if type(rev) is int else session["revision"]), verification.next_seq(session)
+    resolved_rev = rev if type(rev) is int else verification.revision_for_step(session, step)
+    return resolved_rev, verification.next_seq(session)
 
 
 def _item_event_key(item: dict[str, Any]) -> str:
@@ -159,6 +167,9 @@ def _item_event_key(item: dict[str, Any]) -> str:
         return fingerprint(cid)
     step = item.get("step")
     if type(step) is int:
+        cmd_hash = str(item.get("cmdHash") or "")
+        if cmd_hash:
+            return fingerprint(f"{step}:run_command:{cmd_hash}")
         return fingerprint(f"{step}:run_command")
     return ""
 

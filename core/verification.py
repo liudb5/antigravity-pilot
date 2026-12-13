@@ -149,6 +149,37 @@ def launch_floor(session: dict[str, Any], revision: int) -> int | None:
     return None
 
 
+def revision_for_step(session: dict[str, Any], step: int | None) -> int:
+    """结合各源码版本修改时的步号水位，推断未预先登记且无调用 ID 的调用所属源码版本。
+
+    从当前版本向前回溯：若某版本的修改步号水位严格大于 step，说明该调用发生在修改之前，
+    不得认证该版本；返回第一个满足 step >= 水位的版本。无可用水位时沿用当前版本。
+    """
+    cur_rev = int(session.get("revision") or 0)
+    if type(step) is not int or cur_rev <= 0:
+        return cur_rev
+    known: dict[int, int] = {}
+    rev_steps = session.get("revisionSteps")
+    if isinstance(rev_steps, dict):
+        for k, v in rev_steps.items():
+            if isinstance(k, str) and k.isdigit() and type(v) is int:
+                known[int(k)] = v
+    rs, rsr = session.get("revisionStep"), session.get("revisionStepRev")
+    if type(rs) is int and type(rsr) is int and rs >= 0 and rsr not in known:
+        known[rsr] = rs
+    if not known:
+        return cur_rev
+    rev = cur_rev
+    while rev > 0:
+        floor = known.get(rev)
+        if floor is None:
+            break
+        if step >= floor:
+            return rev
+        rev -= 1
+    return rev
+
+
 def planner_ceiling(session: dict[str, Any], revision: int, floor: int | None) -> int | None:
     """返回指定版本在无步号指纹回填时的规划步号上界（含）：取后续最近一次有效推进的版本水位。"""
     rev_steps = session.get("revisionSteps")

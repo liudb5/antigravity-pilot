@@ -696,14 +696,30 @@ def _handle_pre_tool_use(
                 "[AGY Pilot 省额保缓存] 当前已开启省额保缓存模式，派发子 Agent/工作流将触发独立冷启动与更高配额消耗，请确认是否继续。"
             ))
 
-    if tool_name == "run_command" and tool_call_id and not is_subagent:
-        if results.check_parts(cmd, config)[0]:
-            update_session(conv_id, lambda current: results.begin(current, tool_call_id), data_dir=data_dir)
+    if tool_name == "run_command" and not is_subagent:
+        pre_step = payload.get("stepIdx", payload.get("step_idx"))
+        pre_step_int = pre_step if type(pre_step) is int else None
+        pre_key = _call_event_key(tool_call_id, pre_step_int, tool_name, cmd)
+        if pre_key and results.check_parts(cmd, config)[0]:
+            update_session(conv_id, lambda current: results.begin_key(current, pre_key), data_dir=data_dir)
 
     # 4. 未命中拦截规则时的精确放行：出沙箱提权命令交由宿主审批("ask")，其余安全操作明确放行("allow")
     if tool_name == "run_command" and bypass_sandbox:
         return {"decision": "ask"}
     return {"decision": "allow"}
+
+
+def _call_event_key(
+    tool_call_id: str, step_int: int | None, tool_name: str, cmd_text: str = ""
+) -> str:
+    """生成单次工具调用的脱敏去重事件键：有 ID 用 ID；无 ID 时结合步号、工具名与命令指纹区分同批命令。"""
+    if tool_call_id:
+        return fingerprint(tool_call_id)
+    if step_int is None:
+        return ""
+    if tool_name == "run_command" and cmd_text.strip():
+        return fingerprint(f"{step_int}:{tool_name}:{fingerprint(cmd_text.strip())}")
+    return fingerprint(f"{step_int}:{tool_name}")
 
 
 def _handle_post_tool_use(
@@ -736,9 +752,7 @@ def _handle_post_tool_use(
         if tool_name == "run_command" and status == "unknown" and step_int is None and transcript_path
         else None
     )
-    event_key = fingerprint(tool_call_id) if tool_call_id else (
-        fingerprint(f"{step_int}:{tool_name}") if step_int is not None else ""
-    )
+    event_key = _call_event_key(tool_call_id, step_int, tool_name, cmd_text)
 
     weakening_audit: dict[str, Any] | None = None
     if tool_name in FILE_WRITE_TOOLS and not error:
@@ -774,10 +788,12 @@ def _handle_post_tool_use(
             if event_key in session["recentCalls"]:
                 return changed
             if tool_name == "run_command":
+                # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本
+                inferred_step = None if tool_call_id else step_int
                 if in_progress:
-                    revision, call_seq = results.call_identity(session, event_key)
+                    revision, call_seq = results.call_identity(session, event_key, step=inferred_step)
                 else:
-                    revision, call_seq = results.close_call_identity(session, event_key)
+                    revision, call_seq = results.close_call_identity(session, event_key, step=inferred_step)
             elif in_progress:
                 pending = session["pendingChecks"]
                 if event_key not in pending and len(pending) >= 128:
