@@ -29,20 +29,24 @@ Use a local Antigravity installation with plugin support and Python 3.8 or later
 
 Ask the agent to perform the checks. Pilot records the results reported by the host. Configuration alone never executes a command.
 
+In 1.4.1, repository settings can name checks. Built-in rules and user-level permissions independently determine which commands can run under a lock. Review scripts in unfamiliar projects before running them. A rejected, skipped or cancelled call cannot certify a check.
+
 ## Review a delivery
 
 A type check passed, then the agent edited a test. The old type check becomes **stale**. On the new revision, `npm test` fails and `npm run lint` succeeds. The failure remains open until the full test command passes. Running a single test file covers a different scope. A missing required check is **untested**. A result that cannot be matched to the supplied log is **unknown**.
 
 Open **验收** to inspect those results and export Markdown. Review changes to assertions, expectations, removed test cases and newly skipped tests against the final diff. The reminders are heuristic. A changed expectation may be a valid part of a feature.
 
-- **Plan approval**. Request a plan before edits. Explicit approval releases the plan lock. A request to work alone disables delegation for that turn.
-- **Recovery**. Repeated errors or edits prompt a change of approach. By default, three consecutive failures trigger confirmation before another write. Cancellation, rate limits and lack of new actions suppress repeated retries.
+- **Plan approval**. Say “Wait for my approval before editing”. A standalone “OK” approves a pending plan. “Review only” limits writes for the current turn. A request to work alone disables delegation for that turn.
+- **Recovery**. Three consecutive failures trigger confirmation by default. Approving a plan leaves the circuit breaker active. Use “unlock the circuit breaker” to clear it, or “approve the plan and unlock the circuit breaker” to request both actions.
 - **Continuity**. Export a seven-part handoff from **会话**. Add the goal and key decisions yourself. The plugin keeps local summaries and leaves those fields open.
 - **Privacy**. The runtime uses the Python standard library, local stdio MCP and an embedded HTML panel. It starts no HTTP server and sends no telemetry. The host, model provider and your project commands have separate network policies.
 
 ## CLI and limits
 
 Run these from the plugin directory. For a specific session, add its ID after `--verification` or `--export-handoff`.
+
+By default the CLI selects the most recently modified valid session. Explicit IDs stay selected even when their records are missing or damaged. The report explains the problem. Changes to source files still require verification when the paths are hidden for privacy.
 
 ```bash
 python3 scripts/pilot_cli.py --status
