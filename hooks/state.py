@@ -13,6 +13,7 @@ from typing import Any, Callable
 from core.failure_tracker import reset as reset_failures
 from core.redaction import command_label, redact, safe_path
 from core.verification import (
+    MAX_CHAIN_PASSES,
     MAX_CLAIMED_STEPS,
     MAX_PENDING_RECONCILES,
     MAX_REVISION_STEPS,
@@ -60,6 +61,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "outcomeLog": [],
     "checks": {},
     "checksOverflow": False,
+    # 同一组合检查最近一次完整通过的版本与序号（comboKey -> {"rev": int, "seq": int}），供乱序组合失败判定
+    "chainPasses": {},
     "requiredChecks": {},
     "pendingChecks": {},
     # 进行中调用的身份表（fingerprint(callId) -> {"rev": int, "seq": int}），确保同一次调用共享版本与序号
@@ -239,6 +242,19 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["calls"] = clean_calls
     else:
         session["calls"] = {}
+        session["stateRecovered"] = True
+    raw_chain_passes = session.get("chainPasses")
+    if isinstance(raw_chain_passes, dict):
+        clean_chain_passes: dict[str, dict[str, int]] = {}
+        for k, v in list(raw_chain_passes.items())[-MAX_CHAIN_PASSES:]:
+            if (isinstance(k, str) and k and isinstance(v, dict)
+                    and type(v.get("rev")) is int and type(v.get("seq")) is int):
+                clean_chain_passes[k] = {"rev": v["rev"], "seq": v["seq"]}
+            else:
+                session["stateRecovered"] = True
+        session["chainPasses"] = clean_chain_passes
+    else:
+        session["chainPasses"] = {}
         session["stateRecovered"] = True
     if session.get("pendingQueueOverflows", 0) < 0:
         session["pendingQueueOverflows"] = 0
@@ -561,6 +577,7 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
 def _downgrade_damaged(session: dict[str, Any]) -> None:
     """保留可恢复的信息，但损坏记录不能证明验收通过。"""
     session["pendingReconciles"] = []
+    session["chainPasses"] = {}
     for check in session["checks"].values():
         clear_pending_meta(check)
         if check["status"] == "passed":

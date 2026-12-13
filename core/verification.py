@@ -27,8 +27,10 @@ PENDING_META_KEYS = (
 MAX_PENDING_RECONCILES = 64
 # 已被调用认领的 transcript 结果行步号（仅存数字），防止旧版本结果被新版本复用
 MAX_CLAIMED_STEPS = 128
-# 按源码版本保存的最大水位记录数，供无步号指纹回填计算版本区间上下界
+# 按源码版本保存的最大水位记录数，供步号版本归属与区间计算使用
 MAX_REVISION_STEPS = 32
+# 组合检查完整通过记录上限（comboKey -> {"rev": int, "seq": int}）
+MAX_CHAIN_PASSES = 32
 
 
 def normalize_check_command(command: str) -> str:
@@ -399,14 +401,34 @@ def record(
     _sync_verdict(session)
 
 
+def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: int) -> None:
+    """记录同一组合检查在某源码版本下的最近一次完整通过序号。"""
+    passes = session.get("chainPasses")
+    if not isinstance(passes, dict):
+        passes = session["chainPasses"] = {}
+    prev = passes.get(key)
+    if isinstance(prev, dict):
+        prev_rev, prev_seq = prev.get("rev", -1), prev.get("seq", -1)
+        if prev_rev > revision or (prev_rev == revision and type(prev_seq) is int and prev_seq >= seq):
+            return
+    if key not in passes and len(passes) >= MAX_CHAIN_PASSES:
+        passes.pop(next(iter(passes)))
+    passes[key] = {"rev": revision, "seq": seq}
+
+
 def _superseded(session: dict[str, Any], key: str, revision: int, seq: int) -> bool:
-    """判断检查项是否已有比该调用更新的证据：更新版本、同版本更晚执行的结果或更晚的未结算调用。"""
+    """判断检查项是否已有比该调用更新的证据：更新版本、同版本更晚结果、同组合更晚完整通过或更晚未结算调用。"""
     old = session["checks"].get(key)
     if isinstance(old, dict):
         if old.get("revision", -1) > revision:
             return True
         old_seq = old.get("seq")
         if old.get("revision") == revision and type(old_seq) is int and old_seq > seq:
+            return True
+    cpass = (session.get("chainPasses") or {}).get(key)
+    if isinstance(cpass, dict):
+        c_rev, c_seq = cpass.get("rev", -1), cpass.get("seq", -1)
+        if c_rev > revision or (c_rev == revision and type(c_seq) is int and c_seq > seq):
             return True
     return newer_pending_covers(session, key, seq)
 
@@ -422,12 +444,13 @@ def _apply_result(
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
 ) -> None:
-    """即时回调与日志延迟回填共用的确定结果写回逻辑，统一遵守新证据优先与组合防复活规则。"""
+    """即时回调与日志延迟回填共用的确定结果写回逻辑，统一遵守新证据优先与同组合完整通过规则。"""
     checks = session["checks"]
     if status == "passed" and len(members) > 1:
-        # 组合检查通过：占位记录仅在没有更新证据时移除，各成员逐一按新证据优先规则展开
+        # 组合检查完整通过：仅在没有更新证据时移除占位，并记录同组合完整通过序号供晚到旧失败比对
         if not _superseded(session, key, revision, seq):
             checks.pop(key, None)
+        _record_chain_pass(session, key, revision, seq)
         for m_key, m_label in members:
             if _superseded(session, m_key, revision, seq):
                 continue
@@ -448,11 +471,9 @@ def _apply_result(
                 entry.update(name=label or entry.get("name") or "",
                              revision=revision, exitCode=code, status=status, seq=seq)
         elif entry is None and revision == session["revision"]:
-            # 已被更晚组合通过弹出的占位记录：若全部成员均已有更新证据，不再复活过时的组合失败
-            if not (status == "failed" and len(members) > 1 and all(
-                _superseded(session, m_key, revision, seq) for m_key, _ in members
-            )) and _reserve_slot(session, key):
-                # 占位记录已被淘汰时仅为当前版本补建；旧版本调用的结果只用于认领与计数
+            # 只有同组合更晚完整通过（已在 _superseded 拦截）才能消除组合失败，单项成功不得吞掉组合失败
+            if _reserve_slot(session, key):
+                # 占位记录不存在时仅为当前版本补建；旧版本调用的结果只用于认领与计数
                 checks[key] = {"name": label, "revision": revision,
                                "exitCode": code, "status": status, "seq": seq}
 
