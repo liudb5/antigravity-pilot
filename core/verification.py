@@ -346,6 +346,7 @@ def record(
     reliable: bool = True,
     seq: int | None = None,
     event_key: str = "",
+    scope_commands: list[str] | None = None,
 ) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
@@ -360,10 +361,10 @@ def record(
     if not commands:
         commands = [command]
     original_commands = list(commands)
-    # A failed AND chain does not establish which member failed. Keep one open
-    # result for the chain, resolved only by a full successful rerun.
-    group = len(commands) > 1
-    open_command = " && ".join(commands) if group else commands[0]
+    scope = list(scope_commands) if scope_commands else list(commands)
+    # 完整执行范围含多个子命令时按组合记录（保留 cd 等前置/后置范围），成员仅用于通过时分配证据
+    group = len(scope) > 1
+    open_command = " && ".join(scope) if group else commands[0]
     members_pairs = [[identity(part), command_label(part)] for part in original_commands] if group else []
 
     # 仅对可靠命令的 unknown 状态按调用独立入队，供后续日志落盘后逐条回填
@@ -477,7 +478,7 @@ def _apply_result(
 ) -> None:
     """即时回调与日志延迟回填共用的确定结果写回逻辑，统一遵守新证据优先与同组合完整通过规则。"""
     checks = session["checks"]
-    if status == "passed" and len(members) > 1:
+    if status == "passed" and members:
         # 组合检查完整通过：仅在没有更新证据时移除占位，并记录同组合完整通过序号供晚到旧失败比对
         if not _superseded(session, key, revision, seq):
             checks.pop(key, None)
@@ -540,6 +541,7 @@ def revoke_pass(
     config: dict[str, Any] | None = None,
     *,
     fallback_chain_pass: dict[str, int] | None = None,
+    scope_commands: list[str] | None = None,
 ) -> None:
     """撤销指定 (revision, seq) 曾认证的通过结果（仅影响同版本同序号条目，不覆盖更新证据）。"""
     if config is not None:
@@ -547,8 +549,9 @@ def revoke_pass(
     if not commands:
         return
     checks = session["checks"]
-    if len(commands) > 1:
-        combo_key = identity(" && ".join(commands))
+    scope = list(scope_commands) if scope_commands else list(commands)
+    if len(scope) > 1:
+        combo_key = identity(" && ".join(scope))
         passes = session.get("chainPasses")
         if isinstance(passes, dict):
             prev = passes.get(combo_key)

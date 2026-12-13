@@ -488,7 +488,7 @@ _QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64}
 
 
 def _clean_members(raw: Any) -> list[list[str]] | None:
-    if isinstance(raw, list) and len(raw) > 1 and all(
+    if isinstance(raw, list) and raw and all(
         isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and isinstance(m[1], str) for m in raw
     ):
         return [[m[0], command_label(m[1])] for m in raw]

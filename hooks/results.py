@@ -11,20 +11,28 @@ from hooks.guards import is_test_or_verify_command, has_masked_exit_code
 from hooks.transcript_tail import NOT_EXECUTED_STATUSES, lookup_evidence, lookup_result
 
 
-def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
+def command_scope(cmd: str, config: dict) -> tuple[list[str], list[str], bool]:
+    """拆分命令的完整规范化执行范围（保留 cd 等前置/后置子命令）与其中可识别的检查成员。"""
     # 先剥离 `2>&1`、`>/dev/null` 等不影响退出码的重定向，再切分并判定可靠性
     cmd = verification.normalize_check_command(cmd)
-    parts = verification.split_chain(cmd)
+    all_parts = verification.split_chain(cmd)
     required = verification.required_commands(config)
 
     def tracked(value: str) -> bool:
         return value in required or is_test_or_verify_command(value, config)
 
-    if not parts or has_masked_exit_code(cmd):
+    if not all_parts or has_masked_exit_code(cmd):
         # A pipeline may report the exit of its last command. Never grant a pass.
         first = re.split(r"[;|&\n]", cmd, maxsplit=1)[0].strip()
-        return ([first] if tracked(first) else []), False
-    return [part for part in parts if tracked(part)], True
+        members = [first] if tracked(first) else []
+        return list(members), members, False
+    members = [part for part in all_parts if tracked(part)]
+    return (all_parts if members else []), members, True
+
+
+def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
+    _, members, reliable = command_scope(cmd, config)
+    return members, reliable
 
 
 IN_PROGRESS = frozenset({"RUNNING", "PENDING", "IN_PROGRESS", "QUEUED"})
@@ -185,20 +193,20 @@ def revoke_passed_call(
     remove_outcome: bool,
 ) -> None:
     """当已认证通过的调用收到冲突的失败或未执行终态回调时，撤销该次通过认证并同步结算流水。"""
-    parts, _ = check_parts(cmd, config or {})
+    scope, parts, _ = command_scope(cmd, config or {})
     log = session.get("outcomeLog")
     if isinstance(log, list) and remove_outcome:
         log[:] = [rec for rec in log if rec.get("seq") != seq]
     fallback_chain_pass: dict[str, int] | None = None
-    if len(parts) > 1 and isinstance(log, list):
-        combo_key = verification.identity(" && ".join(parts))
+    if len(scope) > 1 and isinstance(log, list):
+        combo_key = verification.identity(" && ".join(scope))
         for rec in reversed(log):
             if (rec.get("ok") is True and rec.get("ckey") == combo_key
-                    and len(rec.get("mkeys") or []) > 1 and rec.get("seq") != seq):
+                    and bool(rec.get("mkeys")) and rec.get("seq") != seq):
                 fallback_chain_pass = {"rev": rec["rev"], "seq": rec["seq"]}
                 break
     verification.revoke_pass(
-        session, parts, revision, seq, config, fallback_chain_pass=fallback_chain_pass
+        session, parts, revision, seq, config, fallback_chain_pass=fallback_chain_pass, scope_commands=scope
     )
     if remove_outcome:
         _settled_calls(session).pop(event_key, None)
@@ -240,7 +248,9 @@ def finish_command(
     event_key: str = "",
     claimed_step: int | None = None,
 ) -> None:
-    parts, reliable = check_parts(cmd, config)
+    scope, parts, reliable = command_scope(cmd, config)
+    is_group = len(scope) > 1
+    open_cmd = " && ".join(scope) if is_group else (parts[0] if parts else "")
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if type(seq) is not int or seq <= 0:
         seq = verification.next_seq(session)
@@ -268,10 +278,10 @@ def finish_command(
             reliable=reliable,
             seq=seq,
             event_key=event_key,
+            scope_commands=scope,
         )
     if error and not readonly:
-        label = command_label(" && ".join(parts)) if parts else command_label(cmd)
-        open_cmd = " && ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
+        label = command_label(open_cmd) if parts else command_label(cmd)
         dirty = bool(
             session.get("dirtySinceLastTest")
             or session.get("turnSourceEdited")
@@ -288,11 +298,10 @@ def finish_command(
             test=bool(parts),
             dirty=dirty,
             check_key=verification.identity(open_cmd) if open_cmd else "",
-            member_keys=[verification.identity(p) for p in parts] if len(parts) > 1 else [],
+            member_keys=[verification.identity(p) for p in parts] if is_group else [],
         )
     elif not error and reliable and status == "passed" and not readonly:
-        label = command_label(" && ".join(parts)) if parts else command_label(cmd)
-        open_cmd = " && ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
+        label = command_label(open_cmd) if parts else command_label(cmd)
         account_outcome(
             session,
             config,
@@ -303,7 +312,7 @@ def finish_command(
             test=bool(parts),
             dirty=False,
             check_key=verification.identity(open_cmd) if open_cmd else "",
-            member_keys=[verification.identity(p) for p in parts] if len(parts) > 1 else [],
+            member_keys=[verification.identity(p) for p in parts] if is_group else [],
         )
 
 
@@ -314,7 +323,7 @@ def _apply_virtual_check(virtual_checks: dict[str, dict[str, Any]], rec: dict[st
         return
     mkeys = rec.get("mkeys") or []
     rev, seq = rec["rev"], rec["seq"]
-    if rec["ok"] and len(mkeys) > 1:
+    if rec["ok"] and mkeys:
         virtual_checks.pop(ckey, None)
         for mk in mkeys:
             virtual_checks[mk] = {"name": mk, "revision": rev, "exitCode": 0, "status": "passed", "seq": seq}
@@ -536,7 +545,7 @@ def reconcile_pending(
         if not update_failures:
             continue
         members = item.get("members") or []
-        mkeys = [m[0] for m in members] if len(members) > 1 else []
+        mkeys = [m[0] for m in members] if members else []
         if status == "failed":
             dirty = bool(
                 session.get("dirtySinceLastTest")
