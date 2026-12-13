@@ -1610,6 +1610,7 @@ class RandomizedDifferentialTests(unittest.TestCase):
             "immediate",
             "delayed_id",
             "delayed_step",
+            "planner_step",
             "running_then_final",
             "missing_step",
             "bg_with_step",
@@ -1735,9 +1736,10 @@ class RandomizedDifferentialTests(unittest.TestCase):
                                                 transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx, exitCode=code), alt_data)
                         append({"step_index": ridx, "type": "GENERIC", "status": "DONE",
                                 "tool_call_id": f"c{idx}", "content": f"Command exited with code {code}.\n"})
-                    elif mode in ("delayed_id", "delayed_step"):
+                    elif mode in ("delayed_id", "delayed_step", "planner_step"):
+                        cb_step = pidx if mode == "planner_step" else ridx
                         process_hook_event(dict(hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
-                                                transcriptPath=str(alt_tp), toolCall=tc, stepIdx=ridx), alt_data)
+                                                transcriptPath=str(alt_tp), toolCall=tc, stepIdx=cb_step), alt_data)
                         rec = {"step_index": ridx, "type": "GENERIC", "status": "DONE",
                                "content": f"Command exited with code {code}.\n"}
                         if mode == "delayed_id":
@@ -1952,4 +1954,246 @@ class HostPayloadStatsTests(QueueCase):
                 "withExitCode": 0,
             },
         )
+
+
+class FourthRoundAuditRegressionTests(QueueCase):
+    """第四轮体检定向回归：证据独占认领、系统通知隔离、未执行状态统一、组合防复活、溢出保护与修改计数保持。"""
+
+    def _reset_case(self, tag: str, required: list[str] | None = None) -> None:
+        self.cid = f"r4-{tag}"
+        self.tp = self.root / f"r4_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            requiredChecks=required if required is not None else ["npm test"],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+        )
+        self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
+        self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
+        self._edit("e1")
+
+    def _planner(self, step: int, cmd: str = "npm test") -> None:
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+              "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(cmd)}}]}],
+        )
+
+    def _final(self, call_id: str, step: int, code: int, cmd: str = "npm test", status: str = "DONE") -> dict:
+        return self.event(
+            "PostToolUse",
+            transcriptPath=str(self.tp),
+            toolCall={"name": "run_command", "id": call_id, "args": {"CommandLine": cmd}},
+            stepIdx=step,
+            status=status,
+            exitCode=code,
+        )
+
+    def test_A_immediate_pass_step_is_claimed_and_never_reused_by_retry(self):
+        """场景 A：第一次已即时结算的日志步号必须登记，后续无步号重跑失败绝不能错认旧通过。"""
+        for ids in (True, False):
+            with self.subTest(ids=ids):
+                self._reset_case(f"a-{ids}")
+                self._planner(10)
+                self._run("c11", stepIdx=11, exitCode=0)
+                self._run("c21")
+                self._row(11, 0, "c11" if ids else "")
+                self._planner(20)
+                self._row(21, 1, "c21" if ids else "")
+                stop = self._stop()
+                st = self.state()
+                self.assertIn(11, st["claimedSteps"])
+                self.assertEqual(stop.get("decision"), "continue")
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+                if ids:
+                    self.assertEqual(self.rows()["npm test"], "failed")
+                else:
+                    self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_B_system_message_never_acts_as_command_result(self):
+        """场景 B：无关后台任务完成通知 SYSTEM_MESSAGE 不得充当普通命令结果行（无论是否传 stepIdx）。"""
+        for interleaved in (False, True):
+            with self.subTest(interleaved=interleaved):
+                self._reset_case(f"b-{interleaved}")
+                self._planner(10, "npm run lint")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 11, "type": "GENERIC", "status": "RUNNING",
+                      "content": "Tool is running as a background task with task id: demo/lint\n"}],
+                )
+                self._run("c11", cmd="npm run lint", stepIdx=11, status="RUNNING")
+                self._planner(20, "npm test")
+                self._run("c21", cmd="npm test")
+                notify = {"type": "SYSTEM_MESSAGE",
+                          "content": 'Task id "demo/lint" finished with result:\nCommand exited with code 0.\n'}
+                if interleaved:
+                    self._append_jsonl(self.tp, [{"step_index": 21, **notify}])
+                self._row(22 if interleaved else 21, 1)
+                if not interleaved:
+                    self._append_jsonl(self.tp, [{"step_index": 22, **notify}])
+                stop = self._stop()
+                self.assertEqual(stop.get("decision"), "continue")
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+                self.assertEqual(self.rows()["npm run lint"], "passed")
+                self.assertEqual(self.rows()["npm test"], "unknown")
+        # 纵深防御：即使显式传入指向 SYSTEM_MESSAGE 的 stepIdx，也不得认证通过
+        self._reset_case("b-direct-sys")
+        self._run("c30", stepIdx=30)
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 30, "type": "SYSTEM_MESSAGE",
+              "content": 'Task id "demo/other" finished with result:\nCommand exited with code 0.\n'}],
+        )
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_C_late_chain_failure_final_and_log_both_respect_newer_chain_pass(self):
+        """场景 C：旧组合检查失败通过显式最终回调或延迟日志到达时，均不得复活已被更新组合通过弹出的占位。"""
+        chain = "npm run lint && npm test"
+        for final_cb in (False, True):
+            with self.subTest(final_cb=final_cb):
+                self._reset_case(f"c-{final_cb}", required=["npm run lint", "npm test"])
+                self._run("c1", cmd=chain, stepIdx=1, status="RUNNING")
+                self._run("c2", cmd=chain, stepIdx=2, exitCode=0)
+                if final_cb:
+                    self._final("c1", 1, 1, cmd=chain)
+                self._row(1, 1, "c1")
+                self._row(2, 0, "c2")
+                stop = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertEqual(stop, {})
+                self.assertIs(rep["passed"], True)
+                self.assertEqual(self.rows(), {"npm run lint": "passed", "npm test": "passed"})
+                self.assertEqual(self.state()["consecutiveCmdFailures"], 0)
+
+    def test_D_not_executed_statuses_consistent_across_hook_immediate_and_delayed_log(self):
+        """场景 D + 状态对照：全部 7 种未执行状态带 exitCode=0 时，三条路径一致不认证通过且置 pauseRetries。"""
+        statuses = ("SKIPPED", "DENIED", "REJECTED", "BLOCKED", "ABORTED", "CANCELLED", "CANCELED")
+        for status in statuses:
+            for channel in ("hook", "immediate_log", "delayed_log"):
+                with self.subTest(status=status, channel=channel):
+                    self._reset_case(f"d-{status.lower()}-{channel}")
+                    if channel == "hook":
+                        self._run("c1", stepIdx=1, status=status, exitCode=0)
+                    elif channel == "immediate_log":
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 1, "type": "GENERIC", "status": status, "exitCode": 0, "tool_call_id": "c1"}],
+                        )
+                        self._run("c1", stepIdx=1)
+                    else:
+                        self._run("c1", stepIdx=1)
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 1, "type": "GENERIC", "status": status, "exitCode": 0, "tool_call_id": "c1"}],
+                        )
+                    self._stop()
+                    st = self.state()
+                    rep = build_verification_report(self.cid, self.data)
+                    self.assertIsNot(rep["passed"], True)
+                    self.assertTrue(st["pauseRetries"])
+                    self.assertEqual(st["consecutiveCmdFailures"], 0)
+                    self.assertEqual(st["pendingReconciles"], [])
+
+    def test_E_cross_stop_and_new_revision_isolation(self):
+        """场景 E：跨两次 Stop 与新源码版本，旧后台任务结果无论成败都不得污染新版本结论。"""
+        for old_code, new_code in ((0, 1), (1, 0)):
+            with self.subTest(old_code=old_code, new_code=new_code):
+                self._reset_case(f"e-{old_code}-{new_code}")
+                self._run("c1", stepIdx=1, status="RUNNING")
+                self.assertEqual(self._stop().get("decision"), "continue")
+                self._edit("e2")
+                self._run("c2", stepIdx=2, exitCode=new_code)
+                self._row(1, old_code, "c1")
+                stop = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertIs(rep["passed"], new_code == 0)
+                self.assertEqual(stop.get("decision"), "continue" if new_code else None)
+
+    def test_F_queue_boundary_and_general_overflow_conservatism(self):
+        """场景 F：无步号积压 64/65 条不发生错位认领；通用队列溢出时对当前版本被淘汰检查保守置 unknown 并计次。"""
+        for n in (64, 65):
+            with self.subTest(missing_step_n=n):
+                self._reset_case(f"f-missing-{n}")
+                for i in range(1, n + 1):
+                    self._run(f"c{i}")
+                for i in range(1, n + 1):
+                    self._planner(i * 2 - 1)
+                    self._row(i * 2, int(i == n))
+                stop = self._stop()
+                st = self.state()
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+                self.assertEqual(stop.get("decision"), "continue")
+                self.assertEqual(st["pendingQueueOverflows"], 1 if n == 65 else 0)
+
+        # 通用溢出 1：当前版本已有通过的 npm test 再次入队后被 64 条其他调用挤出，须保守保持 unknown 且不得放行
+        self._reset_case("f-general-overflow", required=["npm test"])
+        self._run("c0-pass", cmd="npm test", stepIdx=1, exitCode=0)
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+        self._run("c0-rerun", cmd="npm test", stepIdx=2)
+        for i in range(1, 65):
+            self._run(f"other-{i}", cmd="npm run lint", stepIdx=10 + i)
+        st = self.state()
+        self.assertEqual(st["pendingQueueOverflows"], 1)
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        # 即使被淘汰的第 2 步日志稍后落盘，也因队列溢出保持保守，需显式重跑才能放行
+        self._row(2, 0, "c0-rerun")
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        # 显式补跑当前版本检查通过后可正常放行
+        self._run("c-lint-ok", cmd="npm run lint", stepIdx=80, exitCode=0)
+        self._run("c-test-ok", cmd="npm test", stepIdx=81, exitCode=0)
+        self.assertEqual(self._stop(), {})
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+        # 通用溢出 2：旧版本队列溢出不卡死新版本正常通过
+        self._reset_case("f-old-rev-overflow", required=["npm test"])
+        for i in range(1, 66):
+            self._run(f"old-{i}", cmd="npm test", stepIdx=i)
+        self.assertEqual(self.state()["pendingQueueOverflows"], 1)
+        self._edit("e2")
+        self._run("c-new", cmd="npm test", stepIdx=200, exitCode=0)
+        self.assertEqual(self._stop(), {})
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_G_outcome_replay_preserves_repeated_patches_until_fresh_full_pass(self):
+        """场景 G：历史通过记录在重放失败流水时不得清空 repeatedPatches，直至最新完整通过才清零。"""
+        for history in (False, True):
+            with self.subTest(history=history):
+                self._reset_case(f"g-{history}")
+                if history:
+                    self._run("c0", stepIdx=1, exitCode=0)
+                for i in (1, 2):
+                    self.event(
+                        "PostToolUse",
+                        transcriptPath=str(self.tp),
+                        toolCall={
+                            "name": "edit_file",
+                            "id": f"edit-{i}",
+                            "args": {"Path": "app.ts", "Target": "x = 0", "Replacement": "x = 1"},
+                        },
+                    )
+                    self._run(f"c{i + 1}", stepIdx=i + 1, exitCode=1)
+                stop = self._stop()
+                st = self.state()
+                self.assertEqual(st["repeatedPatches"], 2)
+                self.assertIn("已重复同一修改", stop.get("reason") or "")
+                # 当前版本真正通过后应完整清零 repeatedPatches
+                self._run("c-pass", stepIdx=99, exitCode=0)
+                self.assertEqual(self.state()["repeatedPatches"], 0)
+
+    def test_H_duplicate_post_event_after_failure_is_ignored(self):
+        """场景 H：失败最终回调之后再收到重复 DONE/CANCELLED 回调，状态与失败计数保持不变。"""
+        for second in ("DONE", "CANCELLED"):
+            with self.subTest(second=second):
+                self._reset_case(f"h-{second.lower()}")
+                self._run("c1", stepIdx=1, status="RUNNING")
+                self._final("c1", 1, 1, status="DONE")
+                self._final("c1", 1, 0, status=second)
+                stop = self._stop()
+                st = self.state()
+                self.assertEqual(stop.get("decision"), "continue")
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], False)
+                self.assertEqual(st["consecutiveCmdFailures"], 1)
+
 
