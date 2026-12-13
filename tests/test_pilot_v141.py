@@ -1,6 +1,7 @@
 """End-to-end lock, command, privacy and recovery regressions. Commands are event data only."""
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core.redaction import command_label, public_config
+from core.verification import verdict
+from hooks.config import load_config, save_config
 from hooks.engine import process_hook_event
+from hooks.guards import is_lock_safe_command, is_test_or_verify_command
 from hooks.routing import parse_turn_directives
 from hooks import state
 from hooks.state import load_session, save_session
@@ -159,3 +164,75 @@ class ApprovalTests(PilotCase):
         self.event("PreInvocation", lastUserInput="确认", invocationNum=2, modelName="model-b")
         self.assertTrue(self.state()["circuitBreakerTripped"])
         self.assertTrue(self.state()["planApproved"])
+
+
+class CommandTests(PilotCase):
+    def configure(self, **config):
+        (self.workspace / ".agents/agy-pilot.json").write_text(json.dumps(config), encoding="utf-8")
+        return load_config([str(self.workspace)], self.data)
+
+    def test_workspace_cannot_authorize_a_command(self):
+        config = self.configure(deliveryTestCmd="make format")
+        self.assertTrue(is_test_or_verify_command("make format", config))
+        self.assertFalse(is_lock_safe_command("make format", config))
+        self.turn("只看别改")
+        self.assertEqual(self.command("make format")["decision"], "deny")
+        self.assertIsNone(verdict(self.state()))
+        self.assertFalse(any(key.startswith("_") for key in public_config(config)))
+
+    def test_global_permission_preserved_across_workspace_override(self):
+        save_config({"deliveryTestCmd": "make unit"}, self.data)
+        config = self.configure(deliveryTestCmd="project-check")
+        self.assertTrue(is_lock_safe_command("make unit VERBOSE=1", config))
+        self.assertFalse(is_lock_safe_command("project-check", config))
+        self.assertNotIn("make unit", json.dumps(public_config(config)))
+
+    def test_workspace_checks_remain_trackable_when_unlocked(self):
+        self.configure(requiredChecks=["project-unit", "project-ui"])
+        self.turn("修改界面")
+        self.command("project-unit", "PostToolUse", "a", exitCode=0)
+        self.assertIsNone(verdict(self.state()))
+        self.command("project-ui", "PostToolUse", "b", exitCode=0)
+        self.assertTrue(verdict(self.state()))
+        self.turn("只看别改")
+        self.assertEqual(self.command("project-ui")["decision"], "deny")
+
+    def test_multi_root_never_promotes_repository_commands(self):
+        self.configure(deliveryTestCmd="project-check")
+        second = self.root / "other"
+        (second / ".agents").mkdir(parents=True)
+        (second / ".agents/agy-pilot.json").write_text('{"deliveryTestCmd":"another-check"}')
+        cfg = load_config([str(self.workspace), str(second)], self.data)
+        self.assertEqual(cfg["deliveryTestCmd"], "another-check")
+        self.assertFalse(is_lock_safe_command("another-check", cfg))
+
+    def test_workspace_command_obeys_each_lock(self):
+        self.configure(deliveryTestCmd="project-check")
+        self.locks(breaker=False)
+        self.assertEqual(self.command("project-check")["decision"], "ask")
+        self.locks(plan=False)
+        self.assertEqual(self.command("project-check")["decision"], "force_ask")
+        save_config({"circuitBreakerMode": "deny"}, self.data)
+        self.assertEqual(self.command("project-check")["decision"], "deny")
+
+    def test_quoted_spaces_preserve_identity(self):
+        cmd = "project-check --group 'a  b'"
+        cfg = self.configure(deliveryTestCmd=cmd)
+        self.assertTrue(is_test_or_verify_command(cmd, cfg))
+        self.assertFalse(is_test_or_verify_command("project-check --group 'a b'", cfg))
+        self.assertNotEqual(command_label(cmd), command_label("project-check --group 'a b'"))
+        save_config({"deliveryTestCmd": cmd}, self.data)
+        trusted = load_config(data_dir=self.data)
+        self.assertTrue(is_lock_safe_command(cmd, trusted))
+        self.assertFalse(is_lock_safe_command("project-check --group 'a b'", trusted))
+
+    def test_cancelled_denied_skipped_without_success(self):
+        self.configure(requiredChecks=["pytest"])
+        for status in ("DENIED", "CANCELLED", "REJECTED", "SKIPPED", "BLOCKED"):
+            with self.subTest(status=status):
+                self.cid = status
+                self.turn("验证变更")
+                self.command("pytest")
+                self.command("pytest", "PostToolUse", status=status, exitCode=0)
+                self.assertIsNone(verdict(self.state()))
+                self.assertFalse(self.state()["pendingChecks"])

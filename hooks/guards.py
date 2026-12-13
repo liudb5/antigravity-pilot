@@ -614,7 +614,7 @@ def _split_shell_segments(cmd: str, *, reject_redirect: bool = False) -> list[st
 
 def _strip_env_prefix(segment: str) -> str:
     """剥离单个子命令起始的环境变量赋值及 env/time 修饰符。"""
-    cur = " ".join(segment.split())
+    cur = segment.strip()
     while cur:
         m = re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]+)\s+)+", cur)
         if m:
@@ -689,31 +689,27 @@ def is_readonly_shell_command(cmd: str) -> bool:
     return bool(segments) and all(seg and _is_readonly_segment(seg) for seg in segments)
 
 
-def matches_custom_test_cmd(command: str, config: dict[str, Any]) -> bool:
-    """判断命令是否为配置的自定义测试命令：用户全局配置允许追加参数，工作区来源仅允许整串精确匹配。"""
-    custom = " ".join(str(config.get("deliveryTestCmd") or "").split())
-    if not custom:
-        return False
-    norm = " ".join(command.split())
-    if norm == custom:
-        return True
-    return custom != config.get("_workspaceTestCmd") and norm.startswith(custom + " ")
+def _trusted_check(command: str, config: dict[str, Any]) -> bool:
+    """仅用户设置的命令可以带附加参数。保留引号内空白和 Windows 路径原文。"""
+    trusted = config.get("_trustedTestCmd", config.get("deliveryTestCmd")) or ""
+    return bool(trusted and (command == trusted or command.startswith(trusted + " ")))
+
+
+def _builtin_check(command: str) -> bool:
+    return any(pat.match(command) for pat in TEST_COMMAND_PATTERNS)
 
 
 def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
     """判断终端命令是否属于测试、构建或静态检查验证命令（仅在子命令起始位置匹配）。"""
     if not cmd:
         return False
-    segments = _split_shell_segments(cmd)
-    for seg in segments:
+    if cmd.strip() == config.get("deliveryTestCmd"):
+        return True
+    for seg in _split_shell_segments(cmd):
         clean = _strip_env_prefix(seg)
-        if not clean:
-            continue
-        if matches_custom_test_cmd(clean, config):
+        if (_builtin_check(clean) or _trusted_check(clean, config)):
             return True
-        if any(pat.match(clean) for pat in TEST_COMMAND_PATTERNS):
-            return True
-    return len(segments) > 1 and matches_custom_test_cmd(cmd, config)
+    return False
 
 
 # 锁内放行时允许剥离的无害重定向（2>&1、>/dev/null、&>/dev/null，严格限定边界防 >/dev/null.evil 绕过）
@@ -725,11 +721,10 @@ _HARMLESS_REDIRECT_RE = re.compile(
 def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
     """判定只读覆写/熔断锁/Plan 锁生效时可放行的终端命令：每个子命令均须为只读排查或测试验证命令。"""
     segments = _write_free_segments(cmd)
-    return bool(segments) and all(
-        seg and (
-            _is_readonly_segment(seg)
-            or any(pat.match(seg) for pat in TEST_COMMAND_PATTERNS)
-            or matches_custom_test_cmd(seg, config)
-        )
-        for seg in segments
-    )
+    for seg in segments:
+        if READONLY_COMMAND_RE.match(seg):
+            if not _is_readonly_segment(seg):
+                return False
+        elif not (_builtin_check(seg) or _trusted_check(seg, config)):
+            return False
+    return bool(segments)

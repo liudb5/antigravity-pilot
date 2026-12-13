@@ -538,6 +538,16 @@ def _handle_pre_tool_use(
     )
 
     def decide(decision: str, reason: str) -> dict[str, Any]:
+        if decision == "deny" and tool_name == "run_command" and tool_call_id and not is_subagent:
+            key = fingerprint(tool_call_id)
+
+            def mark_denied(current: dict) -> bool:
+                if key in current["recentCalls"]:
+                    return False
+                results.close_call(current, key)
+                return True
+
+            update_session(conv_id, mark_denied, data_dir=data_dir)
         append_audit("PreToolUse", decision, reason, conv_id, tool_name, data_dir)
         return {"decision": decision, "reason": reason}
 
@@ -717,11 +727,10 @@ def _handle_post_tool_use(
                     pending.pop(next(iter(pending)))
                 revision = pending.setdefault(event_key, revision)
             else:
-                session["recentCalls"] = (session["recentCalls"] + [event_key])[-128:]
-                revision = session["pendingChecks"].pop(event_key, revision)
+                revision = results.close_call(session, event_key)
             changed = True
         if (failure_tracker.cancelled(error) or failure_tracker.limited(error)
-                or host_status in ("CANCELLED", "CANCELED")):
+                or host_status in results.NOT_EXECUTED):
             session["pauseRetries"] = True
             changed = True
             if tool_call_id in session["pendingBreakerUnlockCallIds"]:

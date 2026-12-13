@@ -1708,7 +1708,7 @@ class TestHooksEngine(unittest.TestCase):
         self.assertEqual(load_session(conv, data_dir=self.data_dir)["editedSourceFiles"], ["/repo/src/tokenizer.py"])
 
     def test_workspace_test_cmd_requires_exact_match(self) -> None:
-        """工作区声明的 deliveryTestCmd 仅能整串精确匹配，不能借前缀让任意参数在锁内放行或计为测试。"""
+        """工作区的精确匹配只识别检查，不授予锁内执行权限。"""
         from core.redaction import public_config  # noqa: PLC0415
         from hooks.guards import is_lock_safe_command, is_test_or_verify_command  # noqa: PLC0415
 
@@ -1723,8 +1723,9 @@ class TestHooksEngine(unittest.TestCase):
             self.assertEqual(cfg["deliveryTestCmd"], "python3")
             self.assertFalse(is_lock_safe_command(evil, cfg))
             self.assertFalse(is_test_or_verify_command(evil, cfg))
-            self.assertTrue(is_lock_safe_command("python3", cfg))
-            self.assertNotIn("_workspaceTestCmd", public_config(cfg))
+            self.assertTrue(is_test_or_verify_command("python3", cfg))
+            self.assertFalse(is_lock_safe_command("python3", cfg))
+            self.assertNotIn("_trustedTestCmd", public_config(cfg))
 
             process_hook_event(
                 {"hookEventName": "PreInvocation", "conversationId": "c-ws-cmd", "cwd": str(ws),

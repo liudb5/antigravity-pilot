@@ -30,7 +30,7 @@ def redact(text: str) -> str:
 
 def command_label(command: str) -> str:
     """Do not try to guess which arguments are safe, especially for custom commands."""
-    command = " ".join(command.split())
+    command = command.strip()
     if not command:
         return ""
     match = _SAFE_COMMAND.match(command)

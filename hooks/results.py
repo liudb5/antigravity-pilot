@@ -25,6 +25,7 @@ def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
 
 
 IN_PROGRESS = frozenset({"RUNNING", "PENDING", "IN_PROGRESS", "QUEUED"})
+NOT_EXECUTED = frozenset({"CANCELLED", "CANCELED", "REJECTED", "DENIED", "SKIPPED", "BLOCKED", "ABORTED"})
 
 
 def host_status(payload: dict) -> str:
@@ -50,7 +51,7 @@ def outcome(payload: dict, path: Path | None, call_id: str) -> tuple[str, int | 
         if code is None and match:
             code = int(match[1])
         return error, code, "failed"
-    if state in IN_PROGRESS or state in ("CANCELLED", "CANCELED") or (
+    if state in IN_PROGRESS or state in NOT_EXECUTED or (
         state not in ("", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE") and code is None
     ) or (
         code is None and ((path and not payload.get("error")) or "exitCode" in payload or "exit_code" in payload)
@@ -68,6 +69,12 @@ def begin(session: dict, call_id: str) -> bool:
         pending.pop(next(iter(pending)))
     pending[key] = session["revision"]
     return True
+
+
+def close_call(session: dict, key: str) -> int:
+    """Finish or deny a call once. Delayed duplicate completions cannot certify an edit."""
+    session["recentCalls"] = (session["recentCalls"] + [key])[-128:]
+    return session["pendingChecks"].pop(key, session["revision"])
 
 
 def finish_command(session: dict, config: dict, cmd: str, revision: int,
