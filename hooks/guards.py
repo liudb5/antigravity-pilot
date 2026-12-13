@@ -628,19 +628,25 @@ _FIND_WRITE_ARGS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", 
 _BRANCH_LIST_FLAGS = {"--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
 _BRANCH_QUERY_FLAGS = {"--all", "--remotes", "--verbose", "--no-color", "--show-current",
                        "--format", "--sort", "--column", "--no-column", "--color", "--abbrev", "--no-abbrev"}
+# 这些查询选项始终带一个必需值（未用 = 拼接时消费下一个参数，避免把格式串或排序键误判成新分支名）
+_BRANCH_REQUIRED_VALUE_FLAGS = {"--format", "--sort", "--points-at"}
 
 
 def _branch_query(args: list[str]) -> bool:
     """裸名称会创建分支，仅显式查询形式允许额外的位置参数。"""
     listing = False
-    for arg in args:
+    tokens = iter(args)
+    for arg in tokens:
         flag = arg.split("=", 1)[0]
         if flag in _BRANCH_LIST_FLAGS or arg == "-l":
             listing = True
+            if arg in _BRANCH_REQUIRED_VALUE_FLAGS:
+                next(tokens, None)
         elif arg == "--":
             return listing
         elif flag in _BRANCH_QUERY_FLAGS or re.fullmatch(r"-[arv]+", arg):
-            continue
+            if arg in _BRANCH_REQUIRED_VALUE_FLAGS:
+                next(tokens, None)
         elif arg.startswith("-") or not listing:
             return False
     return True
@@ -724,15 +730,46 @@ def _check_writes(command: str) -> bool:
         return True
 
 
+def _lock_unsafe_check(command: str) -> bool:
+    """识别会写快照或输出编译产物的检查命令：仍可作验收项，但不得在只读/计划/熔断锁内放行。"""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return True
+    if not tokens:
+        return False
+    idx = 0
+    if tokens[0].lower() == "npx":
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+    if idx >= len(tokens):
+        return False
+    tool = tokens[idx].lower()
+    args = tokens[idx + 1 :]
+    if tool == "jest":
+        return any(a == "-u" or a.split("=", 1)[0].lower() in ("--updatesnapshot", "--update-snapshot") for a in args)
+    if tool == "vitest":
+        return any(
+            a == "-u" or a.split("=", 1)[0].lower() in ("--update", "--updatesnapshot", "--update-snapshot")
+            for a in args
+        )
+    if tool == "tsc":
+        # 不带 --noEmit 的 tsc 会输出编译产物；--noEmit=false 同样会写盘
+        return not any(a.lower() in ("--noemit", "--noemit=true") for a in args)
+    return False
+
+
 def _builtin_check(command: str) -> bool:
     return any(pat.match(command) for pat in TEST_COMMAND_PATTERNS)
 
 
 def is_test_or_verify_command(cmd: str, config: dict[str, Any]) -> bool:
     """判断终端命令是否属于测试、构建或静态检查验证命令（仅在子命令起始位置匹配）。"""
-    if not cmd:
+    stripped = cmd.strip() if cmd else ""
+    if not stripped:
         return False
-    if cmd.strip() == config.get("deliveryTestCmd"):
+    if stripped == config.get("deliveryTestCmd"):
         return True
     for seg in _split_shell_segments(cmd):
         clean = _strip_env_prefix(seg)
@@ -754,6 +791,6 @@ def is_lock_safe_command(cmd: str, config: dict[str, Any]) -> bool:
         if READONLY_COMMAND_RE.match(seg):
             if not _is_readonly_segment(seg):
                 return False
-        elif not (_builtin_check(seg) or _trusted_check(seg, config)) or _check_writes(seg):
+        elif not (_builtin_check(seg) or _trusted_check(seg, config)) or _check_writes(seg) or _lock_unsafe_check(seg):
             return False
     return bool(segments)

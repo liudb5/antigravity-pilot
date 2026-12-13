@@ -544,3 +544,36 @@ class LockInteractionTests(PilotCase):
         self.assertFalse(self.state()["circuitBreakerTripped"])
         self.assertTrue(self.state()["planLockActive"])
         self.assertEqual(self.write_decision(), "deny")
+
+
+class SupplementV141Tests(PilotCase):
+    """补充回归：快照/编译写入锁、自然语言路由误杀、损坏会话面板可见性、脱敏与查询参数。"""
+
+    def test_snapshot_updates_and_emitting_tsc_are_not_lock_safe(self):
+        self.turn("本轮只读")
+        for cmd in ("npx jest -u", "jest --updateSnapshot", "npx vitest -u",
+                    "vitest run --update", "npx tsc", "tsc -p tsconfig.json", "tsc --noEmit=false"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(is_test_or_verify_command(cmd, {}), f"仍应识别为测试/检查: {cmd}")
+                self.assertFalse(is_lock_safe_command(cmd, {}), f"锁内不得放行: {cmd}")
+                self.assertEqual(self.command(cmd)["decision"], "deny", cmd)
+        # 锁内应放行只读类型检查、普通测试以及其他工具的 -u（如 git diff -u）
+        for cmd in ("npx tsc --noEmit", "tsc --noEmit -p tsconfig.json", "npm run typecheck",
+                    "git diff -u", "npx jest --watchAll=false", "npx vitest run", "pytest -q"):
+            with self.subTest(allowed=cmd):
+                self.assertTrue(is_lock_safe_command(cmd, {}), f"锁内应放行: {cmd}")
+                self.assertEqual(self.command(cmd)["decision"], "allow", cmd)
+
+    def test_whitespace_command_is_never_a_test(self):
+        self.assertFalse(is_test_or_verify_command("   ", {"deliveryTestCmd": ""}))
+        self.assertFalse(is_test_or_verify_command("\t\n", {}))
+
+    def test_branch_query_allows_separated_option_values(self):
+        for cmd in ("git branch --format '%(refname:short)'", "git branch --sort -committerdate",
+                    "git branch --points-at HEAD", "git branch --contains main"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(is_readonly_shell_command(cmd), cmd)
+        for cmd in ("git branch --format '%(refname)' new-branch", "git branch --sort -committerdate new-branch",
+                    "git branch --contains -D victim"):
+            with self.subTest(blocked=cmd):
+                self.assertFalse(is_lock_safe_command(cmd, {}), cmd)
