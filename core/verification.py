@@ -29,8 +29,8 @@ MAX_PENDING_RECONCILES = 64
 MAX_CLAIMED_STEPS = 128
 # 按源码版本保存的最大水位记录数，供步号版本归属与区间计算使用
 MAX_REVISION_STEPS = 32
-# 组合检查完整通过记录上限（comboKey -> {"rev": int, "seq": int}）
-MAX_CHAIN_PASSES = 32
+# 组合检查完整通过记录上限（与待对账队列容量对齐，淘汰时优先避开仍有在途调用的组合键）
+MAX_CHAIN_PASSES = MAX_PENDING_RECONCILES
 
 
 def normalize_check_command(command: str) -> str:
@@ -118,20 +118,29 @@ def verdict(session: dict) -> bool | None:
     return True
 
 
-def record_revision_step(session: dict[str, Any], revision: int, step: int) -> None:
-    """记录指定源码版本开始时的日志步号水位，并按版本号保留最近记录。"""
+def record_revision_step(
+    session: dict[str, Any],
+    revision: int,
+    step: int,
+    *,
+    explicit_edit_step: int | None = None,
+) -> None:
+    """记录指定源码版本开始时的日志步号水位，并按版本号保留最近记录（显式编辑步号单独记录）。"""
     session["revisionStep"] = step
     session["revisionStepRev"] = revision
-    rev_steps = session.get("revisionSteps")
-    if not isinstance(rev_steps, dict):
-        rev_steps = session["revisionSteps"] = {}
-    rev_steps[str(revision)] = step
-    if len(rev_steps) > MAX_REVISION_STEPS:
-        ordered = sorted(
-            ((k, v) for k, v in rev_steps.items() if isinstance(k, str) and k.isdigit() and type(v) is int),
-            key=lambda kv: int(kv[0]),
-        )[-MAX_REVISION_STEPS:]
-        session["revisionSteps"] = dict(ordered)
+    for field, val in (("revisionSteps", step), ("revisionEditSteps", explicit_edit_step)):
+        if type(val) is not int:
+            continue
+        rev_map = session.get(field)
+        if not isinstance(rev_map, dict):
+            rev_map = session[field] = {}
+        rev_map[str(revision)] = val
+        if len(rev_map) > MAX_REVISION_STEPS:
+            ordered = sorted(
+                ((k, v) for k, v in rev_map.items() if isinstance(k, str) and k.isdigit() and type(v) is int),
+                key=lambda kv: int(kv[0]),
+            )[-MAX_REVISION_STEPS:]
+            session[field] = dict(ordered)
 
 
 def launch_floor(session: dict[str, Any], revision: int) -> int | None:
@@ -150,10 +159,10 @@ def launch_floor(session: dict[str, Any], revision: int) -> int | None:
 
 
 def revision_for_step(session: dict[str, Any], step: int | None) -> int:
-    """结合各源码版本修改时的步号水位，推断未预先登记且无调用 ID 的调用所属源码版本。
+    """结合各源码版本修改时的步号水位与编辑自身步号，推断未预先登记且无调用 ID 的调用所属源码版本。
 
-    从当前版本向前回溯：若某版本的修改步号水位严格大于 step，说明该调用发生在修改之前，
-    不得认证该版本；返回第一个满足 step >= 水位的版本。无可用水位时沿用当前版本。
+    若编辑自身显式携带 stepIdx，则 step <= edit_step（含同规划步无法证明先后）保守归到更早版本；
+    仅有日志估算水位 floor 时，step < floor 归到更早版本，step >= floor 归属当前版本。
     """
     cur_rev = int(session.get("revision") or 0)
     if type(step) is not int or cur_rev <= 0:
@@ -167,10 +176,22 @@ def revision_for_step(session: dict[str, Any], step: int | None) -> int:
     rs, rsr = session.get("revisionStep"), session.get("revisionStepRev")
     if type(rs) is int and type(rsr) is int and rs >= 0 and rsr not in known:
         known[rsr] = rs
-    if not known:
+    explicit: dict[int, int] = {}
+    rev_edit_steps = session.get("revisionEditSteps")
+    if isinstance(rev_edit_steps, dict):
+        for k, v in rev_edit_steps.items():
+            if isinstance(k, str) and k.isdigit() and type(v) is int:
+                explicit[int(k)] = v
+    if not known and not explicit:
         return cur_rev
     rev = cur_rev
     while rev > 0:
+        edit_step = explicit.get(rev)
+        if edit_step is not None:
+            if step > edit_step:
+                return rev
+            rev -= 1
+            continue
         floor = known.get(rev)
         if floor is None:
             break
@@ -444,7 +465,12 @@ def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: in
         if prev_rev > revision or (prev_rev == revision and type(prev_seq) is int and prev_seq >= seq):
             return
     if key not in passes and len(passes) >= MAX_CHAIN_PASSES:
-        passes.pop(next(iter(passes)))
+        # 优先淘汰已无在途待对账调用的旧组合，避免仍有旧调用未结算的组合通过记录被提前挤出
+        active_keys = {
+            it.get("key") for it in _queue(session) if isinstance(it, dict) and isinstance(it.get("key"), str)
+        }
+        victim = next((k for k in passes if k not in active_keys), None)
+        passes.pop(victim if victim is not None else next(iter(passes)), None)
     passes[key] = {"rev": revision, "seq": seq}
 
 

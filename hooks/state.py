@@ -44,8 +44,10 @@ DEFAULT_SESSION: dict[str, Any] = {
     # 最近一次源码修改时的 transcript 步号水位及其对应版本（-1 表示未知），用于后台任务归属判定
     "revisionStep": -1,
     "revisionStepRev": -1,
-    # 按源码版本号记录的步号水位（str(revision) -> step），用于无步号指纹回填的上下界约束
+    # 按源码版本号记录的步号水位（str(revision) -> step），用于步号版本归属与区间约束
     "revisionSteps": {},
+    # 源码修改调用自身显式携带的 stepIdx（str(revision) -> step），用于阻止同规划步旧测试误认证新版本
+    "revisionEditSteps": {},
     # 会话内单调递增的检查序号，禁止延迟回填的旧结果覆盖更新的同版本证据
     "checkSeq": 0,
     # 调用级待对账队列：每次结果未知的可靠调用独立一条，按 seq 顺序结算
@@ -598,19 +600,20 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             session["stateRecovered"] = True
     clean_outcomes.sort(key=lambda it: it["seq"])
     session["outcomeLog"] = clean_outcomes[-64:]
-    raw_rev_steps = session.get("revisionSteps")
-    if isinstance(raw_rev_steps, dict):
-        clean_rev_steps: dict[str, int] = {}
-        for k, v in raw_rev_steps.items():
-            if isinstance(k, str) and k.isdigit() and type(v) is int:
-                clean_rev_steps[k] = v
-            else:
-                session["stateRecovered"] = True
-        ordered = sorted(clean_rev_steps.items(), key=lambda kv: int(kv[0]))[-MAX_REVISION_STEPS:]
-        session["revisionSteps"] = dict(ordered)
-    else:
-        session["revisionSteps"] = {}
-        session["stateRecovered"] = True
+    for map_key in ("revisionSteps", "revisionEditSteps"):
+        raw_rev_steps = session.get(map_key)
+        if isinstance(raw_rev_steps, dict):
+            clean_rev_steps: dict[str, int] = {}
+            for k, v in raw_rev_steps.items():
+                if isinstance(k, str) and k.isdigit() and type(v) is int:
+                    clean_rev_steps[k] = v
+                else:
+                    session["stateRecovered"] = True
+            ordered = sorted(clean_rev_steps.items(), key=lambda kv: int(kv[0]))[-MAX_REVISION_STEPS:]
+            session[map_key] = dict(ordered)
+        else:
+            session[map_key] = {}
+            session["stateRecovered"] = True
 
 
 def _downgrade_damaged(session: dict[str, Any]) -> None:
