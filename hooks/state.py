@@ -71,6 +71,9 @@ DEFAULT_SESSION: dict[str, Any] = {
     "pendingChecks": {},
     # 进行中调用的身份表（fingerprint(callId) -> {"rev": int, "seq": int}），确保同一次调用共享版本与序号
     "calls": {},
+    # 调用表达到上限被迫淘汰的在途检查调用指纹（最多 64 条）及溢出计次，确保丢失身份时保守不认证新版本
+    "evictedCalls": [],
+    "callsOverflows": 0,
     # 已结算调用的脱敏摘要（eventKey -> {"rev": int, "seq": int, "ok": bool}），供冲突终态回调撤销认证
     "settledCalls": {},
     "recentCalls": [],
@@ -104,6 +107,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastInvocationNum": None,
     # 最近一次已消费的显式用户输入步号，用于结合 transcript 区分同文案新回合与系统异步唤醒
     "lastUserInputStep": None,
+    # 因输入文本变化已启动新回合但对应显式 USER_INPUT 行尚未落盘，待补齐步号避免二次重置
+    "userRowPending": False,
     "sessionPredictionsOverride": None,
     "sessionQuotaSaverOverride": None,
     "lastInjectedPolicyKey": "",
@@ -301,6 +306,18 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["stateRecovered"] = True
     if session.get("pendingQueueOverflows", 0) < 0:
         session["pendingQueueOverflows"] = 0
+        session["stateRecovered"] = True
+    if session.get("callsOverflows", 0) < 0:
+        session["callsOverflows"] = 0
+        session["stateRecovered"] = True
+    raw_evicted = session.get("evictedCalls")
+    if isinstance(raw_evicted, list):
+        clean_evicted = [k for k in raw_evicted if isinstance(k, str) and k and len(k) <= 64]
+        if len(clean_evicted) != len(raw_evicted):
+            session["stateRecovered"] = True
+        session["evictedCalls"] = clean_evicted[-64:]
+    else:
+        session["evictedCalls"] = []
         session["stateRecovered"] = True
     anchor = session.get("scopeAnchor", "")
     if not isinstance(anchor, str) or len(anchor) > 64 or any(c.isspace() for c in anchor):

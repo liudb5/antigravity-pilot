@@ -384,9 +384,24 @@ def _handle_pre_invocation(
                 )
             )
         )
+        input_changed = bool(user_input) and input_hash != session.get("lastTurnInputHash")
+        continuing_same_turn = (
+            (isinstance(invocation_num, int) and isinstance(last_invocation, int) and invocation_num > last_invocation)
+            or has_system_notice_in_tail
+        )
+        # 因新输入文本已启动新回合、但对应显式 USER_INPUT 日志行晚落盘时，后续同回合调用只补齐步号，不二次重置
+        delayed_user_row_catchup = (
+            bool(user_input)
+            and not input_changed
+            and bool(session.get("userRowPending"))
+            and has_new_explicit_user
+            and continuing_same_turn
+        )
         # 优先按显式 USER_INPUT 步号是否推进区分“同文案新回合”与“系统唤醒”，不受倒序落盘或后续通知干扰；
         # 窗口内无用户输入行（如超大截断或无日志）时才退回 invocationNum 重启规则。
-        if latest_user_step is not None and type(last_user_step) is int:
+        if delayed_user_row_catchup:
+            same_input_new_round = False
+        elif latest_user_step is not None and type(last_user_step) is int:
             same_input_new_round = has_new_explicit_user
         else:
             same_input_new_round = has_new_explicit_user or (
@@ -399,9 +414,7 @@ def _handle_pre_invocation(
                 )
                 and not has_system_notice_in_tail
             )
-        is_new_turn = bool(user_input) and (
-            input_hash != session.get("lastTurnInputHash") or same_input_new_round
-        )
+        is_new_turn = bool(user_input) and (input_changed or same_input_new_round)
         session_dirty, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         if results.ensure_scope_anchor(session, payload):
             session_dirty = True
@@ -417,6 +430,9 @@ def _handle_pre_invocation(
                 session.get("planLockActive") and not session.get("planApproved")
             ):
                 directives["isApproval"] = False
+            had_prev_turn = bool(session.get("lastTurnInputHash"))
+            user_row_seen = has_new_explicit_user if had_prev_turn else (latest_user_step is not None)
+            session["userRowPending"] = bool(input_changed and not user_row_seen)
             session["lastTurnInputHash"] = input_hash
             if isinstance(initial_steps, int):
                 session["lastTurnInitialSteps"] = initial_steps
@@ -496,8 +512,11 @@ def _handle_pre_invocation(
             if isinstance(initial_steps, int) and initial_steps != last_initial_steps:
                 session["lastTurnInitialSteps"] = initial_steps
                 session_dirty = True
-            if latest_user_step is not None and session.get("lastUserInputStep") is None:
+            if latest_user_step is not None and (
+                session.get("lastUserInputStep") is None or delayed_user_row_catchup
+            ):
                 session["lastUserInputStep"] = latest_user_step
+                session["userRowPending"] = False
                 session_dirty = True
             if model_switched and config.get("hookNoticeMode", "all") != "off":
                 inject_steps.append(
@@ -865,12 +884,23 @@ def _handle_post_tool_use(
                 return changed
             if tool_name == "run_command":
                 # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本；
-                # 首次结果未确认（RUNNING 或无状态无日志）时保持调用开放，允许后续明确终态正常结算
+                # 仅可识别检查或已登记的在途调用在结果未确认时保持开放，普通命令绝不占用调用身份表
                 inferred_step = None if tool_call_id else step_int
+                is_tracked_cmd = bool(
+                    (cmd_text and results.check_parts(cmd_text, config)[0])
+                    or results.has_open_call(session, event_key, tool_call_id)
+                )
                 if in_progress or (status == "unknown" and not is_not_exec):
-                    revision, call_seq = results.call_identity(session, event_key, step=inferred_step)
+                    if is_tracked_cmd:
+                        revision, call_seq = results.call_identity(
+                            session, event_key, step=inferred_step, call_id=tool_call_id
+                        )
+                    else:
+                        revision, call_seq = session["revision"], verification.next_seq(session)
                 else:
-                    revision, call_seq = results.close_call_identity(session, event_key, step=inferred_step)
+                    revision, call_seq = results.close_call_identity(
+                        session, event_key, step=inferred_step, call_id=tool_call_id
+                    )
             elif in_progress:
                 pending = session["pendingChecks"]
                 if event_key not in pending and len(pending) >= 128:

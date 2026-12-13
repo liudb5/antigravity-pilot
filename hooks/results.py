@@ -303,11 +303,75 @@ def outcome(
     return error, code, status
 
 
-def _calls(session: dict) -> dict[str, dict[str, int]]:
+def _calls(session: dict) -> dict[str, dict[str, Any]]:
     calls = session.get("calls")
     if not isinstance(calls, dict):
         calls = session["calls"] = {}
     return calls
+
+
+def _active_pending_event_keys(session: dict) -> set[str]:
+    """返回待对账队列中所有仍在等待日志结算的调用事件键集合。"""
+    keys: set[str] = set()
+    for it in session.get("pendingReconciles") or []:
+        if isinstance(it, dict):
+            ev = _item_event_key(it)
+            if ev:
+                keys.add(ev)
+    return keys
+
+
+def _remember_evicted_call(session: dict, key: str) -> None:
+    """记录被迫从调用表淘汰的在途检查调用，后续若该 ID 再次返回则保守不认证新源码版本。"""
+    if not key:
+        return
+    evicted = session.get("evictedCalls")
+    if not isinstance(evicted, list):
+        evicted = session["evictedCalls"] = []
+    if key not in evicted:
+        evicted.append(key[:64])
+        if len(evicted) > 64:
+            del evicted[:-64]
+    session["callsOverflows"] = int(session.get("callsOverflows") or 0) + 1
+
+
+def _evict_call_slot(session: dict, table: dict[str, Any], *, track_eviction: bool = False) -> None:
+    """容量达 128 时优先淘汰已不在待对账队列中的旧条目；若仍淘汰在途调用则登记溢出保护。"""
+    if len(table) < 128:
+        return
+    active = _active_pending_event_keys(session)
+    victim = next((k for k in table if k not in active), None)
+    if victim is None:
+        victim = next(iter(table))
+    table.pop(victim, None)
+    if track_eviction:
+        _remember_evicted_call(session, victim)
+
+
+def _find_pending_identity(
+    session: dict, key: str, call_id: str = ""
+) -> tuple[int, int] | None:
+    """重建调用身份前，先在待对账队列中按事件键或调用 ID 找回原 (源码版本, 执行序号)。"""
+    for it in session.get("pendingReconciles") or []:
+        if not isinstance(it, dict):
+            continue
+        if (key and _item_event_key(it) == key) or (call_id and str(it.get("callId") or "") == call_id):
+            rev, seq = it.get("revision"), it.get("seq")
+            if type(rev) is int and type(seq) is int:
+                return rev, seq
+    return None
+
+
+def has_open_call(session: dict, event_key: str, call_id: str = "") -> bool:
+    """判断给定调用是否已在开放检查身份表、待对账队列或溢出淘汰记录中。"""
+    if not event_key and not call_id:
+        return False
+    if event_key:
+        if event_key in _calls(session) or event_key in (session.get("pendingChecks") or {}):
+            return True
+        if event_key in (session.get("evictedCalls") or []):
+            return True
+    return _find_pending_identity(session, event_key, call_id) is not None
 
 
 def begin_key(session: dict, key: str) -> bool:
@@ -317,14 +381,12 @@ def begin_key(session: dict, key: str) -> bool:
     pending = session["pendingChecks"]
     if key in pending or key in session["recentCalls"]:
         return False
-    if len(pending) >= 128:
-        pending.pop(next(iter(pending)))
+    _evict_call_slot(session, pending, track_eviction=False)
     rev = session["revision"]
     pending[key] = rev
     calls = _calls(session)
     if key not in calls:
-        if len(calls) >= 128:
-            calls.pop(next(iter(calls)))
+        _evict_call_slot(session, calls, track_eviction=True)
         calls[key] = {"rev": rev, "seq": verification.next_seq(session)}
     return True
 
@@ -333,22 +395,36 @@ def begin(session: dict, call_id: str) -> bool:
     return begin_key(session, fingerprint(call_id)) if call_id else False
 
 
-def call_identity(session: dict, key: str, *, step: int | None = None) -> tuple[int, int]:
-    """查询或首次分配进行中调用的 (源码版本, 执行序号)，同一次调用的所有回调共享同一身份。"""
+def call_identity(
+    session: dict, key: str, *, step: int | None = None, call_id: str = ""
+) -> tuple[int, int]:
+    """查询或首次分配进行中检查调用的 (源码版本, 执行序号)，同一次调用的所有回调共享同一身份。"""
     if not key:
         return verification.revision_for_step(session, step), verification.next_seq(session)
     calls = _calls(session)
     info = calls.get(key)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
         return info["rev"], info["seq"]
+    pending_hit = _find_pending_identity(session, key, call_id)
+    if pending_hit is not None:
+        rev, seq = pending_hit
+        pending = session["pendingChecks"]
+        if key not in pending:
+            _evict_call_slot(session, pending, track_eviction=False)
+            pending[key] = rev
+        _evict_call_slot(session, calls, track_eviction=True)
+        calls[key] = {"rev": rev, "seq": seq}
+        return rev, seq
+    if key in (session.get("evictedCalls") or []):
+        # 该调用身份因容量溢出丢失原版本，保守返回 -1 避免认证当前源码版本
+        return -1, verification.next_seq(session)
     pending = session["pendingChecks"]
-    if key not in pending and len(pending) >= 128:
-        pending.pop(next(iter(pending)))
+    if key not in pending:
+        _evict_call_slot(session, pending, track_eviction=False)
     default_rev = verification.revision_for_step(session, step)
     rev = pending.setdefault(key, default_rev)
     seq = verification.next_seq(session)
-    if len(calls) >= 128:
-        calls.pop(next(iter(calls)))
+    _evict_call_slot(session, calls, track_eviction=True)
     calls[key] = {"rev": rev, "seq": seq}
     return rev, seq
 
@@ -364,8 +440,10 @@ def close_call(session: dict, key: str) -> int:
     return rev if type(rev) is int else session["revision"]
 
 
-def close_call_identity(session: dict, key: str, *, step: int | None = None) -> tuple[int, int]:
-    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；未预先登记时结合步号水位推断版本。"""
+def close_call_identity(
+    session: dict, key: str, *, step: int | None = None, call_id: str = ""
+) -> tuple[int, int]:
+    """关闭调用并返回其首次分配的 (源码版本, 执行序号)；未预先登记时先回查队列与淘汰表再推断版本。"""
     if not key:
         return verification.revision_for_step(session, step), verification.next_seq(session)
     if key not in session["recentCalls"]:
@@ -374,6 +452,13 @@ def close_call_identity(session: dict, key: str, *, step: int | None = None) -> 
     rev = session["pendingChecks"].pop(key, None)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
         return info["rev"], info["seq"]
+    pending_hit = _find_pending_identity(session, key, call_id)
+    if pending_hit is not None:
+        return pending_hit
+    evicted = session.get("evictedCalls")
+    if isinstance(evicted, list) and key in evicted:
+        evicted.remove(key)
+        return -1, verification.next_seq(session)
     resolved_rev = rev if type(rev) is int else verification.revision_for_step(session, step)
     return resolved_rev, verification.next_seq(session)
 
