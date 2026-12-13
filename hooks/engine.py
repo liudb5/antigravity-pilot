@@ -745,9 +745,20 @@ def _handle_pre_tool_use(
         pre_step_int = pre_step if type(pre_step) is int else None
         pre_key = _call_event_key(tool_call_id, pre_step_int, tool_name, cmd)
         if pre_key and results.check_parts(cmd, config)[0]:
+            pre_exec_dir = results.resolve_exec_dir(payload, args)
+
             def _register_pre(current: dict[str, Any]) -> bool:
                 anchored = results.ensure_scope_anchor(current, payload)
-                began = results.begin_key(current, pre_key)
+                open_key, open_label, member_pairs, _, _, _ = results.resolve_command_targets(
+                    cmd, config, exec_dir=pre_exec_dir, anchor_fp=str(current.get("scopeAnchor") or "")
+                )
+                began = results.begin_key(
+                    current,
+                    pre_key,
+                    check_key=open_key,
+                    member_keys=[m[0] for m in member_pairs],
+                    label=open_label,
+                )
                 return anchored or began
 
             update_session(conv_id, _register_pre, data_dir=data_dir)
@@ -842,6 +853,11 @@ def _handle_post_tool_use(
             or failure_tracker.limited(error)
             or host_status in results.NOT_EXECUTED
         )
+        known_key, known_members, known_label = (
+            results.lookup_open_target(session, event_key, tool_call_id)
+            if tool_name == "run_command"
+            else ("", [], "")
+        )
         if event_key:
             if event_key in session["recentCalls"]:
                 # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
@@ -892,8 +908,21 @@ def _handle_post_tool_use(
                 )
                 if in_progress or (status == "unknown" and not is_not_exec):
                     if is_tracked_cmd:
+                        t_key, t_label, t_mpairs, _, t_parts, _ = (
+                            results.resolve_command_targets(
+                                cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+                            )
+                            if cmd_text
+                            else ("", "", [], [], [], True)
+                        )
                         revision, call_seq = results.call_identity(
-                            session, event_key, step=inferred_step, call_id=tool_call_id
+                            session,
+                            event_key,
+                            step=inferred_step,
+                            call_id=tool_call_id,
+                            check_key=t_key if t_parts else "",
+                            member_keys=[m[0] for m in t_mpairs] if t_parts else (),
+                            label=t_label if t_parts else "",
                         )
                     else:
                         revision, call_seq = session["revision"], verification.next_seq(session)
@@ -1045,6 +1074,9 @@ def _handle_post_tool_use(
                 claimed_step=matched_step,
                 exec_dir=exec_dir,
                 anchor_fp=anchor_fp,
+                fallback_key=known_key,
+                fallback_members=known_members,
+                fallback_label=known_label,
             )
             changed = True
 

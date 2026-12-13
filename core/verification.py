@@ -483,19 +483,33 @@ def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: in
     passes[key] = {"rev": revision, "seq": seq}
 
 
-def _superseded(session: dict[str, Any], key: str, revision: int, seq: int) -> bool:
+def _superseded(
+    session: dict[str, Any],
+    key: str,
+    revision: int,
+    seq: int,
+    *,
+    ignore_seq: int | None = None,
+) -> bool:
     """判断检查项是否已有比该调用更新的证据：更新版本、同版本更晚结果、同组合更晚完整通过或更晚未结算调用。"""
     old = session["checks"].get(key)
     if isinstance(old, dict):
         if old.get("revision", -1) > revision:
             return True
         old_seq = old.get("seq")
-        if old.get("revision") == revision and type(old_seq) is int and old_seq > seq:
+        if (
+            old.get("revision") == revision
+            and type(old_seq) is int
+            and old_seq != ignore_seq
+            and old_seq > seq
+        ):
             return True
     cpass = (session.get("chainPasses") or {}).get(key)
     if isinstance(cpass, dict):
         c_rev, c_seq = cpass.get("rev", -1), cpass.get("seq", -1)
-        if c_rev > revision or (c_rev == revision and type(c_seq) is int and c_seq > seq):
+        if c_rev > revision or (
+            c_rev == revision and type(c_seq) is int and c_seq != ignore_seq and c_seq > seq
+        ):
             return True
     return newer_pending_covers(session, key, seq)
 
@@ -596,6 +610,44 @@ def apply_settled_failure(
     _sync_verdict(session)
 
 
+def capture_prior_evidence(
+    session: dict[str, Any],
+    *,
+    key: str,
+    revision: int,
+    member_keys: list[str] | tuple[str, ...] = (),
+) -> tuple[dict[str, dict[str, Any]], dict[str, int] | None]:
+    """在写入通过认证前，抓拍将被本次通过替换的同版本脱敏证据快照与先前组合通过记录，供跨回合撤销恢复。"""
+    checks = session.get("checks") or {}
+    candidates = [key, *[mk for mk in member_keys if mk != key]] if member_keys else [key]
+    prior: dict[str, dict[str, Any]] = {}
+    # 优先保留主检查键与既有失败项，总计最多 8 条避免会话体积膨胀
+    ordered = sorted(
+        (k for k in dict.fromkeys(candidates) if k),
+        key=lambda k: (0 if k == key else 1, 0 if (checks.get(k) or {}).get("status") == "failed" else 1),
+    )
+    for k in ordered:
+        if len(prior) >= 8:
+            break
+        entry = checks.get(k)
+        if (isinstance(entry, dict) and entry.get("revision") == revision
+                and type(entry.get("seq")) is int
+                and entry.get("status") in ("passed", "failed", "unknown")):
+            prior[k[:64]] = {
+                "rev": entry["revision"],
+                "seq": entry["seq"],
+                "status": entry["status"],
+                "exitCode": entry.get("exitCode"),
+                "name": command_label(entry.get("name") or "")[:120],
+            }
+    prior_cp: dict[str, int] | None = None
+    if member_keys and key:
+        cp = (session.get("chainPasses") or {}).get(key)
+        if isinstance(cp, dict) and type(cp.get("rev")) is int and type(cp.get("seq")) is int:
+            prior_cp = {"rev": cp["rev"], "seq": cp["seq"]}
+    return prior, prior_cp
+
+
 def revoke_pass(
     session: dict[str, Any],
     *,
@@ -606,8 +658,9 @@ def revoke_pass(
     config: dict[str, Any] | None = None,
     fallback_chain_pass: dict[str, int] | None = None,
     restore_failure: dict[str, Any] | None = None,
+    prior_snapshot: dict[str, dict[str, Any]] | None = None,
 ) -> None:
-    """撤销指定 (revision, seq) 曾认证的通过结果，并在需要时恢复同版本仍有效的先前失败。"""
+    """撤销指定 (revision, seq) 曾认证的通过结果，并在排除刚撤销记录后恢复同版本仍有效的先前证据。"""
     if config is not None:
         sync_requirements(session, config)
     if not check_key:
@@ -630,15 +683,50 @@ def revoke_pass(
         if (isinstance(entry, dict) and entry.get("revision") == revision
                 and entry.get("seq") == seq and entry.get("status") == "passed"):
             entry.update(exitCode=None, status="unknown")
-    if isinstance(restore_failure, dict):
+
+    restored_keys: set[str] = set()
+    if isinstance(prior_snapshot, dict):
+        for p_key, snap in prior_snapshot.items():
+            if not (isinstance(p_key, str) and p_key and isinstance(snap, dict)):
+                continue
+            r_rev = snap.get("rev")
+            r_seq = snap.get("seq")
+            r_status = snap.get("status")
+            r_code = snap.get("exitCode")
+            r_name = str(snap.get("name") or "")
+            if not (type(r_rev) is int and type(r_seq) is int
+                    and r_rev == session["revision"]
+                    and r_status in ("passed", "failed", "unknown")
+                    and (r_code is None or type(r_code) is int)):
+                continue
+            if _superseded(session, p_key, r_rev, r_seq, ignore_seq=seq):
+                continue
+            cur = checks.get(p_key)
+            can_replace = cur is None or (
+                isinstance(cur, dict) and cur.get("revision") == revision and cur.get("seq") == seq
+            )
+            if can_replace and _reserve_slot(session, p_key):
+                checks[p_key] = {
+                    "name": command_label(r_name),
+                    "revision": r_rev,
+                    "exitCode": r_code,
+                    "status": r_status,
+                    "seq": r_seq,
+                }
+                restored_keys.add(p_key)
+
+    if isinstance(restore_failure, dict) and check_key not in restored_keys:
         r_rev = restore_failure.get("rev")
         r_seq = restore_failure.get("seq")
         r_label = str(restore_failure.get("label") or "")
         if (type(r_rev) is int and type(r_seq) is int
                 and r_rev == session["revision"]
-                and not _superseded(session, check_key, r_rev, r_seq)):
+                and not _superseded(session, check_key, r_rev, r_seq, ignore_seq=seq)):
             cur = checks.get(check_key)
-            if (cur is None or (isinstance(cur, dict) and cur.get("seq") == seq)) and _reserve_slot(session, check_key):
+            can_replace = cur is None or (
+                isinstance(cur, dict) and cur.get("revision") == revision and cur.get("seq") == seq
+            )
+            if can_replace and _reserve_slot(session, check_key):
                 checks[check_key] = {
                     "name": command_label(r_label),
                     "revision": r_rev,

@@ -247,11 +247,31 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     session["pendingChecks"] = {k: v for k, v in session["pendingChecks"].items() if type(v) is int}
     raw_calls = session.get("calls")
     if isinstance(raw_calls, dict):
-        clean_calls: dict[str, dict[str, int]] = {}
+        clean_calls: dict[str, dict[str, Any]] = {}
         for k, v in list(raw_calls.items())[-128:]:
             if (isinstance(k, str) and k and isinstance(v, dict)
                     and type(v.get("rev")) is int and type(v.get("seq")) is int):
-                clean_calls[k] = {"rev": v["rev"], "seq": v["seq"]}
+                entry: dict[str, Any] = {"rev": v["rev"], "seq": v["seq"]}
+                if "ckey" in v:
+                    if isinstance(v["ckey"], str):
+                        if v["ckey"]:
+                            entry["ckey"] = v["ckey"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                if "mkeys" in v:
+                    raw_mk = v["mkeys"]
+                    if isinstance(raw_mk, list) and all(isinstance(mk, str) for mk in raw_mk):
+                        if raw_mk:
+                            entry["mkeys"] = [mk[:64] for mk in raw_mk[:32]]
+                    else:
+                        session["stateRecovered"] = True
+                if "label" in v:
+                    if isinstance(v["label"], str):
+                        if v["label"]:
+                            entry["label"] = command_label(v["label"])[:120]
+                    else:
+                        session["stateRecovered"] = True
+                clean_calls[k] = entry
             else:
                 session["stateRecovered"] = True
         session["calls"] = clean_calls
@@ -284,6 +304,36 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 else:
                     entry["members"] = []
                     session["stateRecovered"] = True
+                if "prior" in v:
+                    raw_prior = v["prior"]
+                    if isinstance(raw_prior, dict):
+                        clean_prior: dict[str, dict[str, Any]] = {}
+                        for pk, pv in list(raw_prior.items())[:8]:
+                            if (isinstance(pk, str) and pk and isinstance(pv, dict)
+                                    and type(pv.get("rev")) is int and type(pv.get("seq")) is int
+                                    and isinstance(pv.get("status"), str) and pv["status"] in STATES
+                                    and (pv.get("exitCode") is None or type(pv.get("exitCode")) is int)
+                                    and isinstance(pv.get("name", ""), str)):
+                                clean_prior[pk[:64]] = {
+                                    "rev": pv["rev"],
+                                    "seq": pv["seq"],
+                                    "status": pv["status"],
+                                    "exitCode": pv.get("exitCode"),
+                                    "name": command_label(pv.get("name", ""))[:120],
+                                }
+                            else:
+                                session["stateRecovered"] = True
+                        if clean_prior:
+                            entry["prior"] = clean_prior
+                    else:
+                        session["stateRecovered"] = True
+                if "priorChainPass" in v:
+                    raw_cp = v["priorChainPass"]
+                    if (isinstance(raw_cp, dict) and type(raw_cp.get("rev")) is int
+                            and type(raw_cp.get("seq")) is int):
+                        entry["priorChainPass"] = {"rev": raw_cp["rev"], "seq": raw_cp["seq"]}
+                    else:
+                        session["stateRecovered"] = True
                 clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True

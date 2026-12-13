@@ -374,8 +374,53 @@ def has_open_call(session: dict, event_key: str, call_id: str = "") -> bool:
     return _find_pending_identity(session, event_key, call_id) is not None
 
 
-def begin_key(session: dict, key: str) -> bool:
-    """以脱敏事件键登记启动中检查调用的源码版本与执行序号（支持有 ID 与无 ID 带步号调用）。"""
+def _attach_call_target(
+    info: dict[str, Any],
+    check_key: str = "",
+    member_keys: list[str] | tuple[str, ...] = (),
+    label: str = "",
+) -> None:
+    """为进行中调用附着脱敏检查目标（仅当尚无检查目标时补齐）。"""
+    if check_key and not info.get("ckey"):
+        info["ckey"] = str(check_key)[:64]
+    if member_keys and not info.get("mkeys"):
+        info["mkeys"] = [str(mk)[:64] for mk in member_keys[:32]]
+    if label and not info.get("label"):
+        info["label"] = command_label(label)[:120]
+
+
+def lookup_open_target(
+    session: dict, event_key: str, call_id: str = ""
+) -> tuple[str, list[str], str]:
+    """按 calls 登记 -> 待对账队列项 的顺序还原在途检查的脱敏目标，供无参数终态回调结算。"""
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict) and isinstance(info.get("ckey"), str) and info["ckey"]:
+            mkeys = [str(mk) for mk in (info.get("mkeys") or []) if isinstance(mk, str) and mk]
+            return info["ckey"], mkeys, str(info.get("label") or "")
+    for it in session.get("pendingReconciles") or []:
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            key = str(it.get("key") or "")
+            if key:
+                members = it.get("members") or []
+                mkeys = [str(m[0]) for m in members if isinstance(m, list) and m and isinstance(m[0], str)]
+                return key, mkeys, str(it.get("label") or "")
+    return "", [], ""
+
+
+def begin_key(
+    session: dict,
+    key: str,
+    *,
+    check_key: str = "",
+    member_keys: list[str] | tuple[str, ...] = (),
+    label: str = "",
+) -> bool:
+    """以脱敏事件键登记启动中检查调用的源码版本、执行序号与脱敏检查目标。"""
     if not key:
         return False
     pending = session["pendingChecks"]
@@ -387,7 +432,11 @@ def begin_key(session: dict, key: str) -> bool:
     calls = _calls(session)
     if key not in calls:
         _evict_call_slot(session, calls, track_eviction=True)
-        calls[key] = {"rev": rev, "seq": verification.next_seq(session)}
+        entry: dict[str, Any] = {"rev": rev, "seq": verification.next_seq(session)}
+        _attach_call_target(entry, check_key, member_keys, label)
+        calls[key] = entry
+    else:
+        _attach_call_target(calls[key], check_key, member_keys, label)
     return True
 
 
@@ -396,7 +445,14 @@ def begin(session: dict, call_id: str) -> bool:
 
 
 def call_identity(
-    session: dict, key: str, *, step: int | None = None, call_id: str = ""
+    session: dict,
+    key: str,
+    *,
+    step: int | None = None,
+    call_id: str = "",
+    check_key: str = "",
+    member_keys: list[str] | tuple[str, ...] = (),
+    label: str = "",
 ) -> tuple[int, int]:
     """查询或首次分配进行中检查调用的 (源码版本, 执行序号)，同一次调用的所有回调共享同一身份。"""
     if not key:
@@ -404,6 +460,7 @@ def call_identity(
     calls = _calls(session)
     info = calls.get(key)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
+        _attach_call_target(info, check_key, member_keys, label)
         return info["rev"], info["seq"]
     pending_hit = _find_pending_identity(session, key, call_id)
     if pending_hit is not None:
@@ -413,7 +470,9 @@ def call_identity(
             _evict_call_slot(session, pending, track_eviction=False)
             pending[key] = rev
         _evict_call_slot(session, calls, track_eviction=True)
-        calls[key] = {"rev": rev, "seq": seq}
+        entry: dict[str, Any] = {"rev": rev, "seq": seq}
+        _attach_call_target(entry, check_key, member_keys, label)
+        calls[key] = entry
         return rev, seq
     if key in (session.get("evictedCalls") or []):
         # 该调用身份因容量溢出丢失原版本，保守返回 -1 避免认证当前源码版本
@@ -425,7 +484,9 @@ def call_identity(
     rev = pending.setdefault(key, default_rev)
     seq = verification.next_seq(session)
     _evict_call_slot(session, calls, track_eviction=True)
-    calls[key] = {"rev": rev, "seq": seq}
+    entry = {"rev": rev, "seq": seq}
+    _attach_call_target(entry, check_key, member_keys, label)
+    calls[key] = entry
     return rev, seq
 
 
@@ -480,14 +541,16 @@ def remember_settled(
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
+    prior: dict[str, dict[str, Any]] | None = None,
+    prior_chain_pass: dict[str, int] | None = None,
 ) -> None:
-    """登记已结算调用的脱敏结论摘要与检查键，供冲突终态回调（即使省略 args）撤销认证。"""
+    """登记已结算调用的脱敏结论摘要、检查键与替换前证据快照，供跨回合冲突终态回调撤销恢复。"""
     if not event_key:
         return
     settled = _settled_calls(session)
     if event_key not in settled and len(settled) >= 128:
         settled.pop(next(iter(settled)))
-    settled[event_key] = {
+    entry: dict[str, Any] = {
         "rev": revision,
         "seq": seq,
         "ok": bool(ok),
@@ -495,6 +558,11 @@ def remember_settled(
         "members": [str(mk)[:64] for mk in member_keys[:32]],
         "label": command_label(label)[:120],
     }
+    if prior:
+        entry["prior"] = prior
+    if isinstance(prior_chain_pass, dict):
+        entry["priorChainPass"] = prior_chain_pass
+    settled[event_key] = entry
 
 
 def _resolve_settled_target(
@@ -538,19 +606,22 @@ def revoke_passed_call(
     log = session.get("outcomeLog")
     if isinstance(log, list) and remove_outcome:
         log[:] = [rec for rec in log if rec.get("seq") != seq]
-    fallback_chain_pass: dict[str, int] | None = None
+    fallback_chain_pass: dict[str, int] | None = (
+        settled.get("priorChainPass") if isinstance(settled.get("priorChainPass"), dict) else None
+    )
     restore_failure: dict[str, Any] | None = None
     if check_key and isinstance(log, list):
         for rec in reversed(log):
             if rec.get("seq") == seq or rec.get("ckey") != check_key or rec.get("rev") != revision:
                 continue
             if rec.get("ok") is True:
-                if member_keys and bool(rec.get("mkeys")):
+                if fallback_chain_pass is None and member_keys and bool(rec.get("mkeys")):
                     fallback_chain_pass = {"rev": rec["rev"], "seq": rec["seq"]}
             elif remove_outcome:
                 # 取消撤销后，若该检查在同版本中先前仍有未消除的失败，恢复原失败记录
                 restore_failure = {"rev": rec["rev"], "seq": rec["seq"], "label": label}
             break
+    prior_snapshot = settled.get("prior") if isinstance(settled.get("prior"), dict) else None
     verification.revoke_pass(
         session,
         check_key=check_key,
@@ -560,6 +631,7 @@ def revoke_passed_call(
         config=config,
         fallback_chain_pass=fallback_chain_pass,
         restore_failure=restore_failure,
+        prior_snapshot=prior_snapshot,
     )
     if remove_outcome:
         _settled_calls(session).pop(event_key, None)
@@ -672,6 +744,9 @@ def finish_command(
     claimed_step: int | None = None,
     exec_dir: str = "",
     anchor_fp: str = "",
+    fallback_key: str = "",
+    fallback_members: list[str] | tuple[str, ...] = (),
+    fallback_label: str = "",
 ) -> None:
     open_key, open_label, member_pairs, scope, parts, reliable = resolve_command_targets(
         cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
@@ -686,40 +761,82 @@ def finish_command(
             verification.remember_claim(session, used_step)
     effective_status = status if reliable or error else "unknown"
     open_members = [m[0] for m in member_pairs]
-    if effective_status in ("passed", "failed") and event_key:
-        remember_settled(
+    # 无命令参数的明确失败终态：按登记的检查目标直接结算并清理待对账队列，防止迟到成功日志翻盘；
+    # 无参数的成功终态绝不直接认证通过，保持保守。
+    settled_via_fallback = (
+        not parts
+        and bool(fallback_key)
+        and (effective_status == "failed" or bool(error))
+    )
+    if settled_via_fallback:
+        open_key = fallback_key
+        open_members = list(fallback_members)
+        open_label = command_label(fallback_label) if fallback_label else command_label(cmd)
+        verification.drop_pending_call(session, str(call_id or ""), str(event_key or ""))
+        if event_key:
+            remember_settled(
+                session,
+                event_key,
+                revision,
+                seq,
+                ok=False,
+                check_key=open_key,
+                member_keys=open_members,
+                label=open_label,
+            )
+        verification.apply_settled_failure(
             session,
-            event_key,
-            revision,
-            seq,
-            ok=(effective_status == "passed"),
-            check_key=open_key,
-            member_keys=open_members,
+            key=open_key,
             label=open_label,
-        )
-    if parts:
-        verification.record(
-            session,
-            cmd,
-            effective_status,
-            code if reliable else None,
-            revision,
-            config,
-            parts,
-            step=step,
-            call_id=call_id,
-            cmd_hash=cmd_hash,
-            min_step=min_step,
-            reliable=reliable,
+            revision=revision,
             seq=seq,
-            event_key=event_key,
-            scope_commands=scope,
-            check_key=open_key,
-            check_label=open_label,
-            member_pairs=member_pairs,
+            code=code,
+            config=config,
         )
-    if error and not readonly:
-        label = open_label if parts else command_label(cmd)
+    else:
+        prior_snap: dict[str, dict[str, Any]] | None = None
+        prior_cp: dict[str, int] | None = None
+        if parts and effective_status == "passed" and event_key:
+            prior_snap, prior_cp = verification.capture_prior_evidence(
+                session, key=open_key, revision=revision, member_keys=open_members
+            )
+        if effective_status in ("passed", "failed") and event_key:
+            remember_settled(
+                session,
+                event_key,
+                revision,
+                seq,
+                ok=(effective_status == "passed"),
+                check_key=open_key,
+                member_keys=open_members,
+                label=open_label,
+                prior=prior_snap,
+                prior_chain_pass=prior_cp,
+            )
+        if parts:
+            verification.record(
+                session,
+                cmd,
+                effective_status,
+                code if reliable else None,
+                revision,
+                config,
+                parts,
+                step=step,
+                call_id=call_id,
+                cmd_hash=cmd_hash,
+                min_step=min_step,
+                reliable=reliable,
+                seq=seq,
+                event_key=event_key,
+                scope_commands=scope,
+                check_key=open_key,
+                check_label=open_label,
+                member_pairs=member_pairs,
+            )
+    is_test_outcome = bool(parts) or settled_via_fallback
+    if error and (is_test_outcome or not readonly):
+        label = open_label if is_test_outcome else command_label(cmd)
         dirty = bool(
             session.get("dirtySinceLastTest")
             or session.get("turnSourceEdited")
@@ -733,7 +850,7 @@ def finish_command(
             ok=False,
             command=label,
             error=error,
-            test=bool(parts),
+            test=is_test_outcome,
             dirty=dirty,
             check_key=open_key,
             member_keys=open_members,
@@ -979,6 +1096,15 @@ def reconcile_pending(
         close_call(session, ev_key)
         members = item.get("members") or []
         mkeys = [m[0] for m in members] if members else []
+        prior_snap: dict[str, dict[str, Any]] | None = None
+        prior_cp: dict[str, int] | None = None
+        if status == "passed" and ev_key:
+            prior_snap, prior_cp = verification.capture_prior_evidence(
+                session,
+                key=str(item.get("key") or ""),
+                revision=item["revision"],
+                member_keys=mkeys,
+            )
         remember_settled(
             session,
             ev_key,
@@ -988,6 +1114,8 @@ def reconcile_pending(
             check_key=str(item.get("key") or ""),
             member_keys=mkeys,
             label=str(item.get("label") or ""),
+            prior=prior_snap,
+            prior_chain_pass=prior_cp,
         )
         verification.settle(session, item, status, code, config)
         changed = True
