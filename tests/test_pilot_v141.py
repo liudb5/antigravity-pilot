@@ -51,6 +51,40 @@ class PilotCase(unittest.TestCase):
 
 
 class ApprovalTests(PilotCase):
+    def test_short_reply_preserves_tripped_breaker(self):
+        self.turn("先制定计划，我审查通过再执行")
+        for i in range(3):
+            self.command("pytest", "PostToolUse", str(i), exitCode=1)
+        self.assertTrue(self.state()["circuitBreakerTripped"])
+        self.turn("确认")
+        self.assertTrue(self.state()["planApproved"])
+        self.assertTrue(self.state()["circuitBreakerTripped"])
+        self.assertEqual(self.state()["consecutiveCmdFailures"], 3)
+        self.assertEqual(self.write_decision(), "force_ask")
+
+    def test_plan_approval_and_skip_do_not_reset_failures(self):
+        for text in ("OK!", "LGTM", "可以，开始吧", "同意，按计划执行", "跳过审批", "approve the plan"):
+            with self.subTest(text=text):
+                self.locks()
+                self.turn(text)
+                state = self.state()
+                self.assertFalse(state["planLockActive"])
+                self.assertTrue(state["circuitBreakerTripped"])
+                self.assertEqual(state["consecutiveCmdFailures"], 3)
+
+    def test_unlock_only_preserves_plan(self):
+        self.locks()
+        self.turn("解除熔断")
+        self.assertFalse(self.state()["circuitBreakerTripped"])
+        self.assertEqual(self.write_decision(), "deny")
+
+    def test_both_can_be_authorized_explicitly(self):
+        self.locks()
+        self.turn("批准计划并解除熔断")
+        self.assertTrue(self.state()["planApproved"])
+        self.assertFalse(self.state()["circuitBreakerTripped"])
+        self.assertEqual(self.write_decision(), "allow")
+
     def test_declining_or_deferring_overrides_approval(self):
         for text in ("OK，先别执行", "确认，暂不批准", "按计划执行，但暂时不要修改",
                      "先别执行，跳过审批", "approve the plan, but do not proceed"):
@@ -118,3 +152,10 @@ class ApprovalTests(PilotCase):
         self.turn("重构视图")
         self.assertEqual(self.state()["lastRoute"], "L2")
         self.assertFalse(self.state()["planLockActive"])
+
+    def test_model_switch_does_not_apply_previous_confirmation_twice(self):
+        self.locks()
+        self.event("PreInvocation", lastUserInput="确认", invocationNum=1, modelName="model-a")
+        self.event("PreInvocation", lastUserInput="确认", invocationNum=2, modelName="model-b")
+        self.assertTrue(self.state()["circuitBreakerTripped"])
+        self.assertTrue(self.state()["planApproved"])

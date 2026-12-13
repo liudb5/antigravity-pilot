@@ -1496,8 +1496,8 @@ class TestHooksEngine(unittest.TestCase):
         self.assertEqual(self._pre_tool("c-free", "sed -i 's/a/b/' a.py"), {"decision": "allow"})
 
     def test_breaker_requires_explicit_unlock(self) -> None:
-        """熔断锁不随普通“继续”自动解除；回复“解除熔断”或批准方案后才解锁。"""
-        for unlock_text in ("解除熔断", "同意，按计划执行", "跳过审批"):
+        """只有明确的熔断解锁指令会在新回合清掉历史失败。"""
+        for unlock_text in ("解除熔断", "解锁熔断", "unlock the circuit breaker"):
             conv = f"c-unlock-{unlock_text}"
             sess = load_session(conv, data_dir=self.data_dir)
             sess["circuitBreakerTripped"] = True

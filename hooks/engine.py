@@ -89,6 +89,11 @@ def _breaker_mode(config: dict[str, Any]) -> str:
     return mode if mode in ("force_ask", "deny", "off") else "force_ask"
 
 
+def _plan_locked(session: dict[str, Any], config: dict[str, Any]) -> bool:
+    return bool(config.get("planApprovalGuard", True) and session.get("planLockActive")
+                and not session.get("planApproved"))
+
+
 def _is_user_rejection_error(error: str | None) -> bool:
     """识别工具因用户在弹窗中拒绝/取消而产生的错误，防止拒绝操作被误判为放行解锁。"""
     text = str(error or "").strip()
@@ -236,6 +241,8 @@ def _build_pre_invocation_notice(
     pred, quota = directives.get("nextPromptPredictions"), directives.get("quotaSaverMode")
     breaker_mode = _breaker_mode(config)
     breaker_on = bool(session.get("circuitBreakerTripped") and breaker_mode != "off")
+    plan_on = _plan_locked(session, config)
+    can_prompt = breaker_mode == "force_ask" and not plan_on and not directives.get("readOnlyOnly")
     candidates = (
         (directives.get("skipTests"), "⏭️ 本轮跳过测试门禁"),
         ("maxRetries" in directives, f"🔁 重试上限={directives.get('maxRetries')}"),
@@ -245,9 +252,9 @@ def _build_pre_invocation_notice(
         (isinstance(pred, bool), f"💡 已{on_off.get(pred)}下一条预测"),
         (isinstance(quota, bool), f"💰 已{on_off.get(quota)}省额保缓存"),
         (directives.get("breakerUnlocked"), "🔓 已解除熔断锁"),
-        (breaker_on and breaker_mode == "force_ask", "🛡️ 熔断待确认（下次写操作将弹窗确认解锁，也可回复「解除熔断」）"),
-        (breaker_on and breaker_mode != "force_ask", "🛡️ 熔断锁激活（回复「解除熔断」或在面板解锁）"),
-        (not breaker_on and session.get("planLockActive") and not session.get("planApproved"), "🗺️ Plan 锁等待批准"),
+        (breaker_on and can_prompt, "🛡️ 熔断待确认（下次写操作将弹窗确认解锁，也可回复「解除熔断」）"),
+        (breaker_on and not can_prompt, "🛡️ 熔断锁激活（回复「解除熔断」或在面板解锁）"),
+        (plan_on, "🗺️ Plan 锁等待批准"),
         (directives.get("noAgents"), "仅主会话"),
         # 基于 Hook 原生 modelName 字段的零 Token 缓存与档位预警
         (prev_model_name and model_name and model_name != prev_model_name,
@@ -385,17 +392,12 @@ def _handle_pre_invocation(
             ):
                 session["compactCarryoverDirty"] = True
             session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[])
-            # 熔断锁仅在用户显式解锁（解除熔断 / 批准方案 / 跳过审批）或模式关闭时于新回合解除，普通“继续”不会自动解锁
+            # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
             breaker_mode = _breaker_mode(config)
-            explicit_unlock = bool(
-                directives.get("unlockBreaker")
-                or directives.get("isApproval")
-                or directives.get("skipApproval")
-            )
             if session.get("circuitBreakerTripped"):
                 if breaker_mode == "off":
                     clear_breaker_state(session)
-                elif explicit_unlock:
+                elif directives.get("unlockBreaker"):
                     clear_breaker_state(session)
                     directives["breakerUnlocked"] = True
                 else:
@@ -458,7 +460,7 @@ def _handle_pre_invocation(
         ro_active = bool(overrides.get("readOnlyOnly"))
         breaker_mode = _breaker_mode(config)
         breaker_active = bool(session.get("circuitBreakerTripped") and breaker_mode != "off")
-        plan_active = bool(session.get("planLockActive") and not session.get("planApproved"))
+        plan_active = _plan_locked(session, config)
         # 锁状态指纹去重：同一回合内锁状态未变时不再重复注入 systemMessage，遵循官方防上下文膨胀建议
         lock_key = (
             f"{session.get('lastTurnInputHash', '')}|ro={int(ro_active)}"
@@ -472,7 +474,11 @@ def _handle_pre_invocation(
             if ro_active:
                 messages.append("[AGY Pilot] 本轮已启用只读覆写：严禁修改任何文件，仅输出分析结论。")
             if breaker_active:
-                if breaker_mode == "force_ask":
+                if breaker_mode == "force_ask" and (ro_active or plan_active):
+                    messages.append(
+                        "[AGY Pilot 熔断确认] 请保持只读并汇报排查结果。回复「解除熔断」仅清除熔断，其他限制继续生效。"
+                    )
+                elif breaker_mode == "force_ask":
                     messages.append(
                         "[AGY Pilot 熔断确认] 连续失败已达阈值：请先简短只读核查真实根因（切忌盲猜乱改），"
                         "明确修复方案后请直接发起修改/写入工具调用——本地 Hook 会自动弹出确认框由用户当场决定是否解除熔断并继续"
@@ -481,9 +487,9 @@ def _handle_pre_invocation(
                 else:
                     messages.append(
                         "[AGY Pilot 熔断中] 写操作（含终端写入命令）已锁定，请切只读视角排查根因并向用户汇报方案；"
-                        "告知用户确认方案后可回复「解除熔断」或「同意，按计划执行」，或在控制面板解锁。"
+                        "用户可回复「解除熔断」或在控制面板解锁。批准计划只解除计划锁。"
                     )
-            elif plan_active:
+            if plan_active:
                 plan_msg = "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
                 if config.get("prePlanReview") and not overrides.get("skipPlanReview") and not overrides.get("noAgents"):
                     plan_msg += "（已开启写前计划冷审：提交方案前可先派 1 轮内置只读 research 查跨文件引用方遗漏。）"
@@ -523,13 +529,7 @@ def _handle_pre_tool_use(
     )
     # 只读覆写 / Plan 锁仅约束主会话
     read_only = bool(not is_subagent and overrides.get("readOnlyOnly"))
-    plan_locked = bool(
-        not is_subagent
-        and config.get("planApprovalGuard", True)
-        and session.get("planLockActive")
-        and not session.get("planApproved")
-        and not overrides.get("skipApproval")
-    )
+    plan_locked = not is_subagent and _plan_locked(session, config) and not overrides.get("skipApproval")
     bypass_sandbox = args.get("BypassSandbox") is True or args.get("bypassSandbox") is True
     threshold = int(config.get("circuitBreakerThreshold") or 3)
     fail_count = max(
@@ -922,6 +922,11 @@ def _handle_stop(
             if (breaker_mode == "force_ask" and session.get("breakerAskTriggered")) or session.get("breakerPrompted"):
                 return False
             session["breakerPrompted"] = True
+            if _plan_locked(session, config):
+                return pull_back(
+                    "[AGY Pilot] 当前计划待批准，且熔断已触发。请只读排查后提交方案，分别等待批准和解除熔断。",
+                    audit=False,
+                )
             if breaker_mode == "force_ask":
                 return pull_back(
                     "[AGY Pilot 熔断确认] 连续失败次数已触及阈值。"
