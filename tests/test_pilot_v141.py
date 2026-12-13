@@ -1320,3 +1320,29 @@ class StepClaimTests(QueueCase):
         self.assertEqual(self.rows()["npm test"], "passed")
         self.assertIn(11, self.state()["claimedSteps"])
         self.assertIn(21, self.state()["claimedSteps"])
+
+
+class RequiredCheckNormalizationTests(ReconcileCase):
+    """必需检查与实际执行命令使用同一规范化逻辑。"""
+
+    def setUp(self):
+        super().setUp()
+        self.turn("修复接口")
+        self.event("PostToolUse", toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+
+    def test_required_check_with_redirect_matches_exact_run(self):
+        """体检场景 D：requiredChecks 配置 `npm test >/dev/null`，原样执行返回 0 即通过，且只产生一条记录。"""
+        from hooks.config import validate_config_patch  # noqa: PLC0415
+
+        patch, errors = validate_config_patch({"requiredChecks": ["npm test >/dev/null"]})
+        self.assertFalse(errors)
+        self.save(deliveryTestGate=True, **patch)
+        self.command("npm test >/dev/null", "PostToolUse", "c1", exitCode=0)
+        self.assertEqual(self.rows(), {"npm test": "passed"})
+        self.assertIs(self.state()["lastTestPassed"], True)
+
+    def test_equivalent_required_checks_are_deduplicated(self):
+        self.save(deliveryTestGate=True, requiredChecks=["npm test", "npm test >/dev/null"])
+        self.command("npm test", "PostToolUse", "c1", exitCode=0)
+        self.assertEqual(self.rows(), {"npm test": "passed"})
+        self.assertIs(self.state()["lastTestPassed"], True)

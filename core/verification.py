@@ -64,7 +64,8 @@ def identity(command: str) -> str:
 
 
 def required_commands(config: dict) -> list[str]:
-    explicit = config.get("requiredChecks") or []
+    # 必需检查与实际执行命令走同一规范化，`npm test >/dev/null` 与 `npm test` 视为同一检查项
+    explicit = [c for c in (normalize_check_command(str(cmd)) for cmd in config.get("requiredChecks") or []) if c]
     legacy = normalize_check_command(config.get("deliveryTestCmd") or "")
     return list(dict.fromkeys(explicit or (split_chain(legacy) or ([legacy] if legacy else []))))
 
