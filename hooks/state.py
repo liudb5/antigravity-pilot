@@ -13,6 +13,7 @@ from typing import Any, Callable
 from core.failure_tracker import reset as reset_failures
 from core.redaction import command_label, redact, safe_path
 from core.verification import (
+    MAX_CLAIMED_STEPS,
     MAX_PENDING_RECONCILES,
     STATES,
     clear_pending_meta,
@@ -36,6 +37,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "checkSeq": 0,
     # 调用级待对账队列：每次结果未知的可靠调用独立一条，按 seq 顺序结算
     "pendingReconciles": [],
+    # 已被调用认领的 transcript 结果行步号，防止旧版本结果被新版本重跑复用
+    "claimedSteps": [],
     # 最近一次计入失败计数 / 清零计数的调用序号，保证延迟回填按执行顺序计数
     "lastFailSeq": 0,
     "lastPassSeq": 0,
@@ -429,6 +432,7 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
         clear_pending_meta(check)
     queue.sort(key=lambda it: it["seq"])
     session["pendingReconciles"] = queue[-MAX_PENDING_RECONCILES:]
+    session["claimedSteps"] = [s for s in session.get("claimedSteps") or [] if type(s) is int][-MAX_CLAIMED_STEPS:]
 
 
 def _downgrade_damaged(session: dict[str, Any]) -> None:

@@ -25,6 +25,8 @@ PENDING_META_KEYS = (
 )
 # 旧版会话把待对账定位写在检查项上，新版统一迁移到调用级队列 pendingReconciles
 MAX_PENDING_RECONCILES = 64
+# 已被调用认领的 transcript 结果行步号（仅存数字），防止旧版本结果被新版本复用
+MAX_CLAIMED_STEPS = 128
 
 
 def normalize_check_command(command: str) -> str:
@@ -148,12 +150,31 @@ def drop_pending_call(session: dict[str, Any], call_id: str) -> None:
 
 
 def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
-    """按调用独立入队；超出上限时淘汰最早的记录。"""
+    """按调用独立入队；超出上限时淘汰最早的记录，其已绑定的步号仍保留为认领。"""
     queue = _queue(session)
     queue.append(item)
     queue.sort(key=lambda it: it["seq"])
     while len(queue) > MAX_PENDING_RECONCILES:
-        queue.pop(0)
+        remember_claim(session, queue.pop(0).get("step"))
+
+
+def remember_claim(session: dict[str, Any], step: Any) -> None:
+    """记录已被某次调用认领的结果行步号。"""
+    if type(step) is not int:
+        return
+    steps = session.get("claimedSteps")
+    if not isinstance(steps, list):
+        steps = session["claimedSteps"] = []
+    if step not in steps:
+        steps.append(step)
+        del steps[:-MAX_CLAIMED_STEPS]
+
+
+def claimed_steps(session: dict[str, Any]) -> set[int]:
+    """已认领步号：历史已结算调用的步号 + 仍在队列中绑定了步号的调用。"""
+    steps = {s for s in (session.get("claimedSteps") or []) if type(s) is int}
+    steps.update(it["step"] for it in _queue(session) if type(it.get("step")) is int)
+    return steps
 
 
 def item_keys(item: dict[str, Any]) -> list[str]:
@@ -216,9 +237,6 @@ def record(
     checks = session["checks"]
     # 同一调用的最终结果到达时，移除其此前的待对账记录（结果以本次为准，避免重复计次）
     drop_pending_call(session, str(call_id or ""))
-    # A job started before a write cannot certify the new revision or erase newer evidence.
-    if revision != session["revision"]:
-        return
     # 同一会话内按执行先后分配序号，延迟回填时据此拒绝旧结果覆盖新证据
     seq = int(session.get("checkSeq") or 0) + 1
     session["checkSeq"] = seq
@@ -228,20 +246,15 @@ def record(
     # A failed AND chain does not establish which member failed. Keep one open
     # result for the chain, resolved only by a full successful rerun.
     group = len(commands) > 1
-    if group:
-        group_id = identity(" && ".join(commands))
-        if status == "passed":
-            checks.pop(group_id, None)
-        else:
-            commands = [" && ".join(commands)]
+    open_command = " && ".join(commands) if group else commands[0]
 
     # 仅对可靠命令的 unknown 状态按调用独立入队，供后续日志落盘后逐条回填
     item: dict[str, Any] | None = None
     if status == "unknown" and reliable and (
         type(step) is int or bool(call_id) or bool(cmd_hash)
     ):
-        item = {"seq": seq, "revision": revision, "key": identity(commands[0]),
-                "label": command_label(commands[0])}
+        item = {"seq": seq, "revision": revision, "key": identity(open_command),
+                "label": command_label(open_command)}
         if type(step) is int:
             item["step"] = step
         if call_id:
@@ -255,6 +268,18 @@ def record(
                 item["launchFloor"] = floor
         if group:
             item["members"] = [[identity(part), command_label(part)] for part in original_commands]
+
+    # A job started before a write cannot certify the new revision or erase newer evidence.
+    if revision != session["revision"]:
+        # 旧版本调用仍入队：结果不认证当前版本，但须认领其日志步号，防止被新版本重跑复用
+        if item is not None:
+            enqueue_pending(session, item)
+        return
+    if group:
+        if status == "passed":
+            checks.pop(identity(open_command), None)
+        else:
+            commands = [open_command]
 
     for part in commands:
         key = identity(part)
@@ -307,13 +332,23 @@ def settle(
         if not _superseded(session, key, revision, seq):
             checks.pop(key, None)
         for m_key, m_label in members:
-            if _superseded(session, m_key, revision, seq) or not _reserve_slot(session, m_key):
+            if _superseded(session, m_key, revision, seq):
+                continue
+            old_m = checks.get(m_key)
+            # 旧版本调用只更新同版本的既有记录，不为当前版本补建成员结果
+            if revision != session["revision"] and not (
+                    isinstance(old_m, dict) and old_m.get("revision") == revision):
+                continue
+            if not _reserve_slot(session, m_key):
                 continue
             checks[m_key] = {"name": command_label(m_label), "revision": revision,
                              "exitCode": code, "status": "passed", "seq": seq}
-    elif not _superseded(session, key, revision, seq) and _reserve_slot(session, key):
+    elif not _superseded(session, key, revision, seq):
         entry = checks.get(key)
-        if not isinstance(entry, dict):
-            entry = checks[key] = {"name": item.get("label") or "", "revision": revision}
-        entry.update(revision=revision, exitCode=code, status=status, seq=seq)
+        if isinstance(entry, dict) and entry.get("revision") == revision:
+            entry.update(exitCode=code, status=status, seq=seq)
+        elif entry is None and revision == session["revision"] and _reserve_slot(session, key):
+            # 占位记录已被淘汰时仅为当前版本补建；旧版本调用的结果只用于认领与计数
+            checks[key] = {"name": item.get("label") or "", "revision": revision,
+                           "exitCode": code, "status": status, "seq": seq}
     _sync_verdict(session)

@@ -8,7 +8,7 @@ from typing import Any
 from core import failure_tracker, verification
 from core.redaction import fingerprint
 from hooks.guards import is_test_or_verify_command, has_masked_exit_code
-from hooks.transcript_tail import lookup_result
+from hooks.transcript_tail import lookup_evidence, lookup_result
 
 
 def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
@@ -167,19 +167,30 @@ def reconcile_pending(
         return False
     queue = session["pendingReconciles"]
     changed = False
+    # 已认领的结果行：历史已结算调用的步号 + 仍在队列中绑定了步号的调用
+    claimed = verification.claimed_steps(session)
     for item in sorted(list(queue), key=lambda it: it["seq"]):
         if item not in queue:
             continue
-        err, code = lookup_result(
+        own_step = item.get("step")
+        err, code, matched = lookup_evidence(
             path,
-            item.get("step"),
+            own_step,
             str(item.get("callId") or ""),
             cmd_hash=str(item.get("cmdHash") or ""),
             min_step=item.get("minStep"),
             launch_floor=item.get("launchFloor"),
+            exclude_steps=claimed - {own_step},
         )
+        if type(matched) is int:
+            # 命中结果行（哪怕仍在 RUNNING）即绑定并认领，执行更晚的调用不得再用
+            if matched != own_step:
+                item["step"] = matched
+                changed = True
+            claimed.add(matched)
         if failure_tracker.cancelled(err):
             queue.remove(item)
+            verification.remember_claim(session, item.get("step"))
             if update_failures:
                 session["pauseRetries"] = True
             changed = True
@@ -191,6 +202,7 @@ def reconcile_pending(
         else:
             continue
         queue.remove(item)
+        verification.remember_claim(session, item.get("step"))
         verification.settle(session, item, status, code, config)
         changed = True
         if not update_failures:

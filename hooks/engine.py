@@ -839,11 +839,13 @@ def _handle_post_tool_use(
             paths = extract_file_paths(args)
             if any(is_source_file(p) for p in paths):
                 verification.edited(session, config)
-                # 记录本次修改的步号水位：此前启动的后台任务不得为新版本作证
+                # 记录本次修改的步号水位：此前启动的后台任务不得为新版本作证。
+                # 除已落盘步号外，还纳入待对账队列中已知的调用步号（其日志可能尚未落盘）
                 known_steps = [
                     s for s in (
                         step_int,
                         latest_step_index(transcript_path) if transcript_path else None,
+                        *(it.get("step") for it in session.get("pendingReconciles") or []),
                     ) if type(s) is int
                 ]
                 if known_steps:

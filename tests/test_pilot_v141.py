@@ -1133,8 +1133,8 @@ class RedirectNormalizationTests(ReconcileCase):
         self.assertEqual(self.rows(), {"npm test": "passed"})
 
 
-class PendingQueueTests(ReconcileCase):
-    """调用级待对账队列：每次调用独立入队，按执行顺序结算结果与失败计数。"""
+class QueueCase(ReconcileCase):
+    """待对账队列类用例的公共场景与辅助方法（不含用例）。"""
 
     def setUp(self):
         super().setUp()
@@ -1161,6 +1161,10 @@ class PendingQueueTests(ReconcileCase):
 
     def _stop(self):
         return self.event("Stop", transcriptPath=str(self.tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+
+
+class PendingQueueTests(QueueCase):
+    """调用级待对账队列：每次调用独立入队，按执行顺序结算结果与失败计数。"""
 
     def test_late_chain_cannot_override_newer_pending_retry(self):
         """体检场景 A：历史失败后组合检查与单项重跑都待回填，组合先落盘通过、单项随后失败，最终不得放行。"""
@@ -1246,3 +1250,73 @@ class PendingQueueTests(ReconcileCase):
         self._row(30, 0)
         self.assertEqual(self._stop(), {})
         self.assertEqual(self.rows()["npm test"], "passed")
+
+
+class StepClaimTests(QueueCase):
+    """日志结果行由最先命中的调用独占认领，修改前启动（含回调晚到）的旧任务结果不得被新版本复用。"""
+
+    def _planner(self, step):
+        self._append_jsonl(self.tp, [{"step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+                                      "tool_calls": [{"name": "run_command",
+                                                      "args": {"CommandLine": '"npm test"'}}]}])
+
+    def _running(self, step, task):
+        self._append_jsonl(self.tp, [{"step_index": step, "type": "GENERIC", "status": "RUNNING",
+                                      "content": f"Tool is running as a background task with task id: demo/{task}\n"}])
+
+    def _done(self, step, task, code=0):
+        self._append_jsonl(self.tp, [{"step_index": step, "type": "SYSTEM_MESSAGE",
+                                      "content": f'Task id "demo/{task}" finished with result:\n'
+                                                 f'Command exited with code {code}.\n'}])
+
+    def test_known_step_of_old_job_is_claimed_when_running_record_lands_late(self):
+        """体检场景 C：r1 带 stepIdx 启动后台任务，其 RUNNING 日志在修改源码后才落盘，r2 不得领用。"""
+        self._planner(10)
+        self._run("c11", stepIdx=11)
+        self._edit("e2")
+        self._running(11, "task-11")
+        self._run("c15")
+        self._done(12, "task-11")
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_old_job_without_step_idx_is_claimed_before_newer_rerun(self):
+        """X1：r1 未带 stepIdx，其 RUNNING 日志在 r2 重跑之后才落盘：按执行顺序由 r1 认领。"""
+        self._planner(10)
+        self._run("c11")
+        self._edit("e2")
+        self._run("c15")
+        self._running(11, "task-11")
+        self._done(12, "task-11")
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_old_callback_arriving_after_edit_is_still_queued_for_claiming(self):
+        """X2：r1 的 RUNNING 回调在修改源码后才到达：结果不认证 r2，但调用仍入队认领其日志。"""
+        call = {"name": "run_command", "id": "c11", "args": {"CommandLine": "npm test"}}
+        self.event("PreToolUse", toolCall=call, transcriptPath=str(self.tp))
+        self._planner(10)
+        self._edit("e2")
+        self.event("PostToolUse", toolCall=call, transcriptPath=str(self.tp), status="RUNNING")
+        queue = self.state()["pendingReconciles"]
+        self.assertEqual([(it["callId"], it["revision"]) for it in queue], [("c11", 1)])
+        self._run("c15")
+        self._running(11, "task-11")
+        self._done(12, "task-11")
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_newer_rerun_still_resolves_from_its_own_result_row(self):
+        """反向用例：旧任务结果被认领后，r2 自己的结果行落盘仍能正常回填通过。"""
+        self._planner(10)
+        self._run("c11")
+        self._edit("e2")
+        self._run("c15")
+        self._running(11, "task-11")
+        self._done(12, "task-11")
+        self._planner(20)
+        self._row(21, 0)
+        self.assertEqual(self._stop(), {})
+        self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertIn(11, self.state()["claimedSteps"])
+        self.assertIn(21, self.state()["claimedSteps"])

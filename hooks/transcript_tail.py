@@ -291,8 +291,27 @@ def lookup_result(
     min_step: int | None = None,
     launch_floor: int | None = None,
 ) -> tuple[str, int | None]:
+    """按 call ID、精确步号或唯一命令指纹偏移定位结果（兼容旧接口，不返回命中步号）。"""
+    error, code, _ = lookup_evidence(
+        path, step, call_id, cmd_hash=cmd_hash, min_step=min_step, launch_floor=launch_floor
+    )
+    return error, code
+
+
+def lookup_evidence(
+    path: Path,
+    step: int | None,
+    call_id: str,
+    *,
+    cmd_hash: str = "",
+    min_step: int | None = None,
+    launch_floor: int | None = None,
+    exclude_steps: frozenset[int] | set[int] = frozenset(),
+) -> tuple[str, int | None, int | None]:
     """按 call ID、精确步号或唯一命令指纹偏移定位结果，绝不借用相邻其他工具的结果。
 
+    返回 (错误摘要, 退出码, 命中的结果行步号)。命中尚未完成的 RUNNING 行时也返回步号，
+    供调用方提前认领。exclude_steps 为已被其他调用认领的步号，指纹回退匹配时一律跳过。
     launch_floor 为待回填版本最近一次源码修改时的步号水位：快照前启动的后台任务
     仅当其启动步号严格晚于该水位时才可作为本版本的证据；水位未知时一律不放行。
     """
@@ -319,10 +338,11 @@ def lookup_result(
                 continue
         elif step is None or rec.get("step_index") != step:
             continue
-        return _extract_result_from_record(rec, bg_results)
+        rec_step = rec.get("step_index")
+        return (*_extract_result_from_record(rec, bg_results), rec_step if type(rec_step) is int else None)
 
     if not cmd_hash or not scanned:
-        return "", None
+        return "", None, None
 
     # 回退：当 step 指向 PLANNER_RESPONSE 或宿主省略 stepIdx 时，按唯一命令指纹定位对应 GENERIC 行
     by_step: dict[int, dict[str, Any]] = {}
@@ -342,6 +362,9 @@ def lookup_result(
         if offset is None:
             continue
         target_step = pidx + 1 + offset
+        # 已被其他调用（含旧版本调用）认领的结果行不得复用
+        if target_step in exclude_steps:
+            continue
         target = by_step.get(target_step)
         if not target:
             continue
@@ -367,8 +390,8 @@ def lookup_result(
         actual_id = target.get("tool_call_id") or target.get("toolCallId")
         if actual_id and call_id and actual_id != call_id:
             continue
-        return _extract_result_from_record(target, bg_results)
-    return "", None
+        return (*_extract_result_from_record(target, bg_results), target_step)
+    return "", None, None
 
 
 def inspect_stop_brakes(transcript_path: Path | None) -> dict[str, bool]:
