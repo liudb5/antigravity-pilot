@@ -39,6 +39,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "assertionFindings": [],
     "lastRoute": "",
     "editedSourceFiles": [],
+    "turnSourceEdited": False,
+    "hasHiddenEdits": False,
     "dirtySinceLastTest": False,
     "lastTestPassed": None,
     "lastTestCmd": "",
@@ -101,7 +103,12 @@ def _sanitize_state(session: dict) -> None:
     for key in ("lastTestCmd", "sessionLastTestCmd"):
         session[key] = command_label(session.get(key, ""))
     for key in ("editedSourceFiles", "sessionEditedFiles"):
-        session[key] = [p for p in session.get(key, []) if isinstance(p, str) and safe_path(p)]
+        paths = session.get(key, [])
+        session[key] = [p for p in paths if isinstance(p, str) and safe_path(p)]
+        if len(session[key]) < len(paths):
+            session["hasHiddenEdits"] = True
+            if key == "editedSourceFiles":
+                session["turnSourceEdited"] = True
 
 
 def _load(path: Path, safe_id: str) -> dict:
@@ -570,7 +577,11 @@ def build_session_handoff_markdown(
         f"- 源码版本 r{session['revision']} · 最近路由 {session['lastRoute'] or '未记录'}", "",
         f"## 3. 已修改文件（{len(edited_files)} 个）",
     ]
-    lines += [f"  - `{fpath}`" for fpath in shown_files] or ["  - 暂无记录"]
+    lines += [f"  - `{fpath}`" for fpath in shown_files]
+    if session["hasHiddenEdits"]:
+        lines.append("  - 部分修改的路径已隐藏，仍计入源码版本和验收。")
+    elif not shown_files:
+        lines.append("  - 暂无记录")
     if len(edited_files) > len(shown_files):
         lines.append(f"  - … 其余 {len(edited_files) - len(shown_files)} 个文件已省略")
 

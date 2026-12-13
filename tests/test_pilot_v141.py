@@ -17,7 +17,7 @@ from hooks.engine import process_hook_event
 from hooks.guards import is_lock_safe_command, is_readonly_shell_command, is_test_or_verify_command
 from hooks.routing import parse_turn_directives
 from hooks import state
-from hooks.state import load_session, save_session
+from hooks.state import build_session_handoff_markdown, build_verification_report, load_session, save_session
 
 
 class PilotCase(unittest.TestCase):
@@ -290,3 +290,54 @@ class CommandTests(PilotCase):
         self.locks(plan=False)
         save_config({"circuitBreakerMode": "deny"}, self.data)
         self.assertEqual(self.command("printenv")["decision"], "deny")
+
+
+class EditPrivacyTests(PilotCase):
+    def setUp(self):
+        super().setUp()
+        save_config({"deliveryTestGate": True}, self.data)
+        self.turn("帮我看看这段代码")
+
+    def edit(self, path, uid="edit"):
+        self.event("PostToolUse", exitCode=0, toolCall={
+            "name": "edit_file", "id": uid, "args": {"Path": path, "Target": "a", "Replacement": "b"}})
+
+    def test_hidden_edit_still_requires_verification_on_question_turn(self):
+        self.edit("config/secrets.json")
+        self.assertEqual(self.state()["editedSourceFiles"], [])
+        self.assertEqual(self.state()["revision"], 1)
+        self.assertIn("门禁", self.event("Stop")["reason"])
+        self.command("pytest", "PostToolUse", exitCode=0)
+        self.assertEqual(self.event("Stop"), {})
+        self.assertTrue(verdict(self.state()))
+
+    def test_new_private_edit_invalidates_previous_success(self):
+        self.edit("source.ts")
+        self.command("pytest", "PostToolUse", exitCode=0)
+        self.turn("帮我看看配置")
+        self.edit("config/secrets.json", "private")
+        report = build_verification_report(self.cid, self.data)
+        self.assertEqual(report["checks"][0]["status"], "stale")
+        self.assertEqual(self.event("Stop")["decision"], "continue")
+
+    def test_private_edit_still_triggers_review_after_success(self):
+        save_config({"postPlanBlindReview": True}, self.data)
+        self.turn("按计划执行")
+        self.edit("config/secrets.json")
+        self.command("pytest", "PostToolUse", exitCode=0)
+        self.assertIn("盲审", self.event("Stop")["reason"])
+
+    def test_private_edit_survives_compact_without_recording_path(self):
+        self.edit("config/secrets.json")
+        self.turn("/compact")
+        self.assertEqual(self.event("Stop")["decision"], "continue")
+        handoff = build_session_handoff_markdown(self.cid, self.data)["markdown"]
+        self.assertNotIn("secrets.json", handoff)
+        self.assertIn("路径已隐藏", handoff)
+
+    def test_doc_and_new_question_do_not_inherit_gate(self):
+        self.edit("docs/note.md")
+        self.assertEqual(self.event("Stop"), {})
+        self.edit("config/secrets.json", "edit-2")
+        self.turn("查看验收报告")
+        self.assertEqual(self.event("Stop"), {})

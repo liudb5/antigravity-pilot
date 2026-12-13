@@ -66,6 +66,7 @@ _USER_REJECT_ERROR_RE = re.compile(
 
 # 新一轮用户输入时重置的回合级标量状态（列表字段在调用处单独新建，避免共享可变对象）
 _TURN_RESET: dict[str, Any] = {
+    "turnSourceEdited": False,
     "dirtySinceLastTest": False, "lastTestPassed": None, "testWeakeningPrompted": False,
     "lastStopActionCount": -1, "pauseRetries": False, "postPlanReviewDone": False,
     "postPlanReviewPrompted": False,
@@ -917,7 +918,9 @@ def _handle_stop(
         audit_reason = None
         overrides = session.get("turnOverrides") or {}
 
-        if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not session["editedSourceFiles"]:
+        # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。
+        has_source_edits = bool(session["turnSourceEdited"] or session["editedSourceFiles"] or session["dirtySinceLastTest"])
+        if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not has_source_edits:
             return False
         if session["pauseRetries"] or overrides.get("skipTests") or overrides.get("readOnlyOnly"):
             return False
@@ -977,7 +980,6 @@ def _handle_stop(
                 "请核对最终差异和修改依据。"
             )
 
-        has_source_edits = bool(session.get("editedSourceFiles") or session["dirtySinceLastTest"])
         carryover_dirty = bool(session.get("compactCarryoverDirty"))
 
         # 仅在当前回合确实修改了源码（或存在跨 /compact 延续的未验证源码修改）时触发测试门禁

@@ -41,6 +41,7 @@ def sync_requirements(session: dict, config: dict) -> None:
 
 def edited(session: dict, config: dict) -> None:
     session["revision"] += 1
+    session["turnSourceEdited"] = True
     sync_requirements(session, config)
     session["dirtySinceLastTest"] = session["sessionDirtySinceLastTest"] = True
     session["lastTestPassed"] = session["sessionLastTestPassed"] = None
@@ -116,7 +117,7 @@ def record(session: dict, command: str, status: str, code: int | None, revision:
     if result is True:
         session["dirtySinceLastTest"] = session["sessionDirtySinceLastTest"] = False
         session["compactCarryoverDirty"] = False
-    elif session["editedSourceFiles"] or session["sessionEditedFiles"]:
+    elif session["revision"] or session["editedSourceFiles"] or session["sessionEditedFiles"]:
         session["sessionDirtySinceLastTest"] = True
-        if session["editedSourceFiles"]:
+        if session.get("turnSourceEdited") or session["editedSourceFiles"]:
             session["dirtySinceLastTest"] = True
