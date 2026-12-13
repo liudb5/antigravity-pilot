@@ -474,10 +474,13 @@ def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: in
         if prev_rev > revision or (prev_rev == revision and type(prev_seq) is int and prev_seq >= seq):
             return
     if key not in passes and len(passes) >= MAX_CHAIN_PASSES:
-        # 优先淘汰已无在途待对账调用的旧组合，避免仍有旧调用未结算的组合通过记录被提前挤出
+        # 优先淘汰已无在途待对账或启动登记调用的旧组合，避免仍有旧调用未结算的组合通过记录被提前挤出
         active_keys = {
             it.get("key") for it in _queue(session) if isinstance(it, dict) and isinstance(it.get("key"), str)
         }
+        for info in (session.get("calls") or {}).values():
+            if isinstance(info, dict) and isinstance(info.get("ckey"), str) and info["ckey"]:
+                active_keys.add(info["ckey"])
         victim = next((k for k in passes if k not in active_keys), None)
         passes.pop(victim if victim is not None else next(iter(passes)), None)
     passes[key] = {"rev": revision, "seq": seq}
