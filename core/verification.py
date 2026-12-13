@@ -9,6 +9,10 @@ from core.redaction import command_label, fingerprint
 
 MAX_CHECKS = 96
 STATES = frozenset({"passed", "failed", "unknown", "untested", "stale"})
+# 不影响退出码的输出重定向（文件描述符复制与丢弃到 /dev/null），须以空白与前文分隔
+_EXIT_NEUTRAL_REDIRECT_RE = re.compile(
+    r"\s+(?:&>\s*/dev/null|\d*>&\d+|\d*>\s*/dev/null)(?=$|\s|[;|&)])"
+)
 PENDING_META_KEYS = (
     "pendingStep",
     "pendingCallId",
@@ -19,6 +23,22 @@ PENDING_META_KEYS = (
     "pendingLaunchFloor",
     "pendingSeq",
 )
+
+
+def normalize_check_command(command: str) -> str:
+    """剥离不影响退出码的重定向，使 `pytest 2>&1` 与 `pytest` 归为同一检查项，
+    且管道回退切分时不会把 `2>&1` 从中间断开成无法重跑的残缺命令。"""
+    pieces: list[str] = []
+    last = 0
+    for match in _EXIT_NEUTRAL_REDIRECT_RE.finditer(command):
+        before = command[:match.start()]
+        # 位于引号内的文本属于参数值，保持原样（宁可按不可靠命令保守处理）
+        if before.count("'") % 2 or before.count('"') % 2:
+            continue
+        pieces.append(command[last:match.start()])
+        last = match.end()
+    pieces.append(command[last:])
+    return "".join(pieces).strip()
 
 
 def split_chain(command: str) -> list[str]:
@@ -41,7 +61,7 @@ def identity(command: str) -> str:
 
 def required_commands(config: dict) -> list[str]:
     explicit = config.get("requiredChecks") or []
-    legacy = config.get("deliveryTestCmd") or ""
+    legacy = normalize_check_command(config.get("deliveryTestCmd") or "")
     return list(dict.fromkeys(explicit or (split_chain(legacy) or ([legacy] if legacy else []))))
 
 

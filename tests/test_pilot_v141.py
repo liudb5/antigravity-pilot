@@ -1073,3 +1073,54 @@ class PanelListOpTests(PilotCase):
             t.join()
         self.assertEqual(sorted(load_config(data_dir=self.data)["sensitivePathAllowlist"]), sorted(values))
 
+
+class RedirectNormalizationTests(ReconcileCase):
+    """`2>&1`、`>/dev/null` 等不影响退出码的重定向不得把检查项切成无法重跑的残缺命令。"""
+
+    def setUp(self):
+        super().setUp()
+        self.turn("修复接口")
+        self.event("PostToolUse", toolCall={"name": "edit_file", "id": "e1", "args": {"Path": "app.ts"}})
+
+    def test_normalize_keeps_quoted_values_and_real_writes(self):
+        from core.verification import normalize_check_command  # noqa: PLC0415
+
+        cases = {
+            "pytest -q 2>&1": "pytest -q",
+            "pytest 2>&1 -q": "pytest -q",
+            "npm test >/dev/null 2>&1": "npm test",
+            "npm test &> /dev/null": "npm test",
+            "npm test 1>&2 | tail -5": "npm test | tail -5",
+            'pytest -k "a 2>&1"': 'pytest -k "a 2>&1"',
+            "pytest > out.log": "pytest > out.log",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_check_command(raw), expected)
+
+    def test_piped_run_stays_unknown_and_plain_rerun_resolves_it(self):
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        self.command("pytest -q 2>&1 | tail -5", "PostToolUse", "c1", exitCode=0)
+        self.assertEqual(self.rows(), {"pytest -q": "unknown"})
+        self.command("pytest -q", "PostToolUse", "c2", exitCode=0)
+        self.assertEqual(self.rows(), {"pytest -q": "passed"})
+        self.assertIs(self.state()["lastTestPassed"], True)
+
+    def test_redirect_without_pipe_is_reliable_evidence(self):
+        self.save(deliveryTestGate=True, requiredChecks=["npm test", "npm run lint"])
+        self.command("npm test 2>&1", "PostToolUse", "c1", exitCode=1)
+        self.assertEqual(self.rows()["npm test"], "failed")
+        self.command("npm test >/dev/null 2>&1 && npm run lint", "PostToolUse", "c2", exitCode=0)
+        self.assertEqual(self.rows(), {"npm test": "passed", "npm run lint": "passed"})
+        self.assertIs(self.state()["lastTestPassed"], True)
+
+    def test_masked_exit_code_with_redirect_never_passes(self):
+        self.save(deliveryTestGate=True, requiredChecks=["pytest"])
+        self.command("pytest 2>&1 || true", "PostToolUse", "c1", exitCode=0)
+        self.assertEqual(self.rows(), {"pytest": "unknown"})
+        self.assertIsNot(self.state()["lastTestPassed"], True)
+
+    def test_legacy_delivery_command_with_redirect_matches_plain_check(self):
+        self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd="npm test 2>&1")
+        self.command("npm test", "PostToolUse", "c1", exitCode=0)
+        self.assertEqual(self.rows(), {"npm test": "passed"})

@@ -11,6 +11,8 @@ from hooks.transcript_tail import lookup_result
 
 
 def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
+    # 先剥离 `2>&1`、`>/dev/null` 等不影响退出码的重定向，再切分并判定可靠性
+    cmd = verification.normalize_check_command(cmd)
     parts = verification.split_chain(cmd)
     required = verification.required_commands(config)
 
