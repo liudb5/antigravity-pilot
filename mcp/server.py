@@ -15,11 +15,15 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 from core.redaction import public_config  # noqa: E402
 from hooks.config import (  # noqa: E402
+    LIST_OP_ACTIONS,
+    LIST_OP_FIELDS,
+    apply_list_op,
     load_config,
     reset_sensitive_patterns,
     resolve_data_dir,
     save_config,
     validate_config_patch,
+    validate_list_op,
 )
 from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa: E402
 from hooks.state import (  # noqa: E402
@@ -146,9 +150,17 @@ class PilotMcpServer:
                  }),
             tool("pilot_get_dashboard", "读取控制面板数据",
                  "读取 AGY Pilot 本地配置、统计数据、会话锁状态与脱敏审计日志。"),
-            tool("pilot_update_config", "更新 AGY Pilot 配置", "原子更新 AGY Pilot 本地护栏与路由配置。",
-                 {"patch": {"type": "object", "description": "需要更新的配置键值对"}},
-                 required=["patch"], strict=False),
+            tool("pilot_update_config", "更新 AGY Pilot 配置",
+                 "原子更新 AGY Pilot 本地护栏与路由配置；传入 listOp 时在服务端持锁增删单条敏感路径规则。",
+                 {"patch": {"type": "object", "description": "需要更新的配置键值对"},
+                  "listOp": {"type": "object", "description": "单条列表规则增删，与 patch 互斥",
+                             "properties": {
+                                 "key": {"type": "string", "enum": sorted(LIST_OP_FIELDS)},
+                                 "op": {"type": "string", "enum": list(LIST_OP_ACTIONS)},
+                                 "value": {"type": "string"},
+                             },
+                             "required": ["key", "op", "value"]}},
+                 strict=False),
             tool("pilot_reset_session", "重置会话锁或默认规则",
                  "解除本地会话熔断锁/Plan 锁、清空脱敏审计日志或恢复默认敏感路径规则。",
                  {"action": {"type": "string", "enum": list(_RESET_ACTIONS)}, **conversation},
@@ -180,6 +192,17 @@ class PilotMcpServer:
             return _result("dashboard_loaded", self.build_dashboard(refresh_privacy=False))
 
         if name == "pilot_update_config":
+            if "listOp" in args:
+                if "patch" in args:
+                    return _error("listOp 与 patch 不能同时提供")
+                list_op, errors = validate_list_op(args["listOp"])
+                if errors:
+                    return _error("配置校验失败: " + "; ".join(errors))
+                _, changed = apply_list_op(list_op["key"], list_op["op"], list_op["value"],
+                                           data_dir=self.data_dir)
+                summary = {"updatedKeys": [list_op["key"]] if changed else [], "changed": changed}
+                return _result(json.dumps(summary, ensure_ascii=False),
+                               self.build_dashboard(refresh_privacy=False))
             cleaned, errors = validate_config_patch(args["patch"] if "patch" in args else args)
             if errors:
                 return _error("配置校验失败: " + "; ".join(errors))

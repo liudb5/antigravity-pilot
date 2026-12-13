@@ -1027,3 +1027,49 @@ class HealthCheckRegressionTests(ReconcileCase):
                                     and row.get("conversationId") == self.cid
                                     for row in read_audit(self.data)))
 
+
+class PanelListOpTests(PilotCase):
+    """面板列表规则由服务端持锁执行单条增删，避免并发整表提交互相覆盖。"""
+
+    def call(self, server, args):
+        return server.handle_message({"id": 1, "method": "tools/call", "params": {
+            "name": "pilot_update_config", "arguments": args}})
+
+    def test_list_ops_merge_against_latest_config(self):
+        server = PilotMcpServer(data_dir=self.data)
+        for value in ("docs/rule-a", "docs/rule-b", "docs/rule-a"):
+            resp = self.call(server, {"listOp": {"key": "sensitivePathAllowlist", "op": "add", "value": value}})
+            self.assertFalse(resp["result"].get("isError"), resp)
+        self.assertEqual(load_config(data_dir=self.data)["sensitivePathAllowlist"], ["docs/rule-a", "docs/rule-b"])
+        self.call(server, {"listOp": {"key": "sensitivePathAllowlist", "op": "remove", "value": "docs/rule-a"}})
+        self.assertEqual(load_config(data_dir=self.data)["sensitivePathAllowlist"], ["docs/rule-b"])
+        resp = self.call(server, {"listOp": {"key": "sensitivePathPatterns", "op": "add", "value": "*.custom"}})
+        self.assertIn("*.custom", resp["result"]["structuredContent"]["config"]["sensitivePathPatterns"])
+
+    def test_invalid_list_ops_are_rejected(self):
+        server = PilotMcpServer(data_dir=self.data)
+        for args in (
+            {"listOp": {"key": "requiredChecks", "op": "add", "value": "npm test"}},
+            {"listOp": {"key": "sensitivePathAllowlist", "op": "replace", "value": "docs/x"}},
+            {"listOp": {"key": "sensitivePathAllowlist", "op": "add", "value": "  "}},
+            {"listOp": "add"},
+            {"listOp": {"key": "sensitivePathAllowlist", "op": "add", "value": "docs/x"}, "patch": {}},
+        ):
+            with self.subTest(args=args):
+                self.assertTrue(self.call(server, args)["result"].get("isError"))
+        self.assertEqual(load_config(data_dir=self.data)["sensitivePathAllowlist"], [])
+
+    def test_concurrent_adds_keep_every_rule(self):
+        import threading  # noqa: PLC0415
+
+        from hooks.config import apply_list_op  # noqa: PLC0415
+
+        values = [f"docs/rule-{i}" for i in range(16)]
+        threads = [threading.Thread(target=apply_list_op, args=("sensitivePathAllowlist", "add", v, self.data))
+                   for v in values]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(load_config(data_dir=self.data)["sensitivePathAllowlist"]), sorted(values))
+

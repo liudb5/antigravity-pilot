@@ -443,6 +443,61 @@ def save_config(patch: dict[str, Any], data_dir: str | Path | None = None) -> di
         return normalized
 
 
+# 支持单条原子增删的列表配置项（面板标签式规则）
+LIST_OP_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist"})
+LIST_OP_ACTIONS: tuple[str, ...] = ("add", "remove")
+
+
+def validate_list_op(op: Any) -> tuple[dict[str, str], list[str]]:
+    """校验单条列表增删操作，返回 (规范化操作, 错误列表)。"""
+    if not isinstance(op, dict):
+        return {}, ["listOp 必须是 JSON 对象"]
+    errors: list[str] = []
+    key, action, value = op.get("key"), op.get("op"), op.get("value")
+    if key not in LIST_OP_FIELDS:
+        errors.append(f"listOp.key 必须是以下之一: {', '.join(sorted(LIST_OP_FIELDS))}")
+    if action not in LIST_OP_ACTIONS:
+        errors.append(f"listOp.op 必须是以下之一: {', '.join(LIST_OP_ACTIONS)}")
+    if not isinstance(value, str) or not value.strip():
+        errors.append("listOp.value 必须是非空字符串")
+    if errors:
+        return {}, errors
+    return {"key": key, "op": action, "value": value.strip()}, []
+
+
+def apply_list_op(
+    key: str, action: str, value: str, data_dir: str | Path | None = None
+) -> tuple[dict[str, Any], bool]:
+    """在配置文件锁内基于最新落盘内容增删单条规则，避免并发整表提交互相覆盖。
+
+    返回 (规范化后配置, 是否发生变更)。重复添加或删除不存在的条目为幂等空操作。
+    """
+    if key not in LIST_OP_FIELDS or action not in LIST_OP_ACTIONS:
+        raise ValueError("不支持的列表操作")
+    text = value.strip()
+    resolved_dir = resolve_data_dir(data_dir)
+    cfg_path = resolved_dir / "config.json"
+    lock_path = resolved_dir / ".config.lock"
+    with file_lock(lock_path):
+        current = _read_json_file(cfg_path)
+        base = normalize_config(current)
+        items = list(base[key])
+        if action == "add":
+            changed = bool(text) and text not in items
+            if changed:
+                items.append(text)
+        else:
+            changed = text in items
+            items = [item for item in items if item != text]
+        if not changed:
+            return base, False
+        updated = dict(current)
+        updated[key] = items
+        normalized = normalize_config(updated)
+        atomic_write_json(cfg_path, normalized)
+        return normalized, True
+
+
 def reset_sensitive_patterns(data_dir: str | Path | None = None) -> dict[str, Any]:
     """将敏感路径匹配规则恢复为出厂默认列表。"""
     return save_config(

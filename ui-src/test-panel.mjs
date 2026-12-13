@@ -36,6 +36,15 @@ const errors = [];
 const current = 'checkout-revision-28';
 const shots = process.env.PILOT_SCREENSHOTS;
 let browser;
+let listGate = null;
+
+async function expectSoon(check, timeout = 4000) {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeout) throw new Error('Condition not met in time');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
 
 async function open(page, html, theme) {
   await page.setContent('<style>body{margin:0}iframe{width:100%;height:100%;border:0;display:block}</style><iframe title="Pilot"></iframe>');
@@ -67,9 +76,17 @@ try {
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text().slice(0, 140)); });
   await page.route(/^https?:/, route => { requests.push(route.request().url()); route.abort(); });
-  await page.exposeFunction('pilotTestRpc', params => rpc('tools/call', {
-    ...params, _meta:{'antigravity.google/root_conversation_id':current}
-  }));
+  await page.exposeFunction('pilotTestRpc', async params => {
+    // 可控闸门：挂起首个列表规则请求，模拟保存响应尚未返回时继续添加规则
+    const args = params.arguments || {};
+    if (listGate && params.name === 'pilot_update_config' && (args.listOp || args.patch?.sensitivePathAllowlist)) {
+      listGate.seen.push(args.listOp?.value ?? args.patch.sensitivePathAllowlist);
+      if (listGate.seen.length === 1) await listGate.wait;
+    }
+    return rpc('tools/call', {
+      ...params, _meta:{'antigravity.google/root_conversation_id':current}
+    });
+  });
   const response = await rpc('resources/read', {uri:'ui://agy-pilot/panel.html'});
   const html = response.result.contents[0].text;
   let view = await open(page, html, 'light');
@@ -119,6 +136,24 @@ for conv in ("docs-update", "checkout-revision-28"):
   await view.locator('#cfg-auditRetentionDays').fill('14');
   await view.locator('#btn-save-days').click();
   await view.locator('#toast-bar').filter({hasText:'已保存'}).waitFor();
+  // 首次保存响应返回前连续添加两条白名单规则，重载后两条都必须保留
+  let release;
+  listGate = {seen: [], wait: new Promise(resolve => { release = resolve; })};
+  await view.locator('#input-allow-pattern').fill('panel-first.key');
+  await view.locator('#btn-add-allow').click();
+  await expectSoon(() => listGate.seen.length === 1);
+  await view.locator('#input-allow-pattern').fill('panel-second.key');
+  await view.locator('#input-allow-pattern').press('Enter');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  release();
+  await view.locator('#allowlist-tags').filter({hasText:'panel-second.key'}).waitFor();
+  listGate = null;
+  const allowlist = async () => (await rpc('tools/call', {name:'pilot_get_dashboard', arguments:{}}))
+    .result.structuredContent.config.sensitivePathAllowlist;
+  assert.deepEqual(await allowlist(), ['panel-first.key', 'panel-second.key']);
+  await view.locator('#allowlist-tags .tag-item').filter({hasText:'panel-first.key'}).locator('.tag-remove').click();
+  await view.locator('#allowlist-tags .tag-item').filter({hasText:'panel-first.key'}).waitFor({state:'detached'});
+  assert.deepEqual(await allowlist(), ['panel-second.key']);
   view = await open(page, html, 'dark');
   assert.equal(await view.locator('#cfg-requiredChecks').inputValue(),'npm test\nnpm run lint');
   assert.equal(await view.locator('#cfg-auditRetentionDays').inputValue(),'14');

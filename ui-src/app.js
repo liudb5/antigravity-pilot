@@ -119,8 +119,7 @@ function renderTagList(containerId, items, configKey) {
     btn.textContent = '×';
     btn.title = '移除规则';
     btn.addEventListener('click', () => {
-      const next = items.filter((entry) => entry !== item);
-      updateConfig({ [configKey]: next });
+      updateListRule(configKey, 'remove', item);
     });
     tag.append(text, btn);
     container.appendChild(tag);
@@ -494,6 +493,26 @@ async function updateConfig(patch, toastMessage = '配置已保存到本地') {
   return ok;
 }
 
+// 列表规则增删：服务端持锁按最新落盘内容执行单条操作，前端再串行排队作为双保险，
+// 避免连续操作基于同一份旧列表整表提交而互相覆盖。
+let listOpQueue = Promise.resolve();
+
+function updateListRule(configKey, op, value, toastMessage = '配置已保存到本地') {
+  const run = async () => {
+    const reqSeq = ++configReqSeq;
+    const ok = await callServer(
+      'pilot_update_config',
+      { listOp: { key: configKey, op, value } },
+      { expectedConfigSeq: reqSeq }
+    );
+    if (ok && toastMessage) showToast(toastMessage);
+    return ok;
+  };
+  const task = listOpQueue.then(run, run);
+  listOpQueue = task.catch(() => false);
+  return task;
+}
+
 async function syncContextHint(text) {
   const caps = app.getHostCapabilities?.();
   if (!caps?.updateModelContext) return;
@@ -777,8 +796,8 @@ function bindEvents() {
       input.value = '';
       return;
     }
-    updateConfig({ [configKey]: [...prev, val] });
     input.value = '';
+    updateListRule(configKey, 'add', val);
   };
 
   bindInputSubmit('input-allow-pattern', 'btn-add-allow', () =>
