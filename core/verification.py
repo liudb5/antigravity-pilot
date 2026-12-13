@@ -421,9 +421,22 @@ def record(
 
     # A job started before a write cannot certify the new revision or erase newer evidence.
     if revision != session["revision"]:
-        # 旧版本调用仍入队：结果不认证当前版本，但须认领其日志步号，防止被新版本重跑复用
+        # 旧版本调用仍入队认领步号；若为有效旧版本的确定结果（且未被新版本覆盖），按其真实旧版本号记录，
+        # 使延迟晚到的旧失败在当前版本保持 stale(priorFailure) 阻塞，与同步执行严格一致且绝不认证新版本。
         if item is not None:
             enqueue_pending(session, item)
+        if status in ("passed", "failed") and revision >= 0:
+            _apply_result(
+                session,
+                key=resolved_key,
+                label=resolved_label,
+                revision=revision,
+                seq=seq,
+                status=status,
+                code=code,
+                members=members_pairs,
+            )
+            _sync_verdict(session)
         return
     if status in ("passed", "failed"):
         _apply_result(
@@ -554,10 +567,10 @@ def _apply_result(
             if revision == session["revision"] or entry.get("revision") == revision:
                 entry.update(name=label or entry.get("name") or "",
                              revision=revision, exitCode=code, status=status, seq=seq)
-        elif entry is None and revision == session["revision"]:
-            # 只有同组合更晚完整通过（已在 _superseded 拦截）才能消除组合失败，单项成功不得吞掉组合失败
+        elif entry is None and (revision == session["revision"] or (revision >= 0 and status == "failed")):
+            # 只有同组合更晚完整通过（已在 _superseded 拦截）才能消除组合失败，单项成功不得吞掉组合失败；
+            # 有效旧版本的延迟失败同样须以旧版本号落盘（在当前版本显示为 stale + priorFailure），避免被静默丢弃。
             if _reserve_slot(session, key):
-                # 占位记录不存在时仅为当前版本补建；旧版本调用的结果只用于认领与计数
                 checks[key] = {"name": label, "revision": revision,
                                "exitCode": code, "status": status, "seq": seq}
 

@@ -3243,3 +3243,26 @@ class SeventhRoundAuditRegressionTests(_AuditRegressionBase):
         self.assertEqual(repaired["calls"]["c1"], {"rev": 1, "seq": 2})
         self.assertEqual(list(repaired["settledCalls"]["s1"]["prior"].keys()), ["p2"])
         self.assertNotIn("priorChainPass", repaired["settledCalls"]["s1"])
+
+    def test_I_late_prior_revision_failure_still_blocks_until_rerun(self):
+        """随机压测 seed=487 回归：旧版本启动的组合失败若延迟到新版本才回调，仍须保留旧版本 stale 失败阻塞。"""
+        lint, test = "npm run lint", "npm test"
+        chain = f"{lint} && {test}"
+        self._reset_case("r7-i-late-old-fail", required=[lint, test])
+        old_tc = self._tc(f"cd . && {chain}", "c_r1")
+        self._pre(old_tc)
+        # 源码修改切到 r2，在 r2 上仅跑通裸组合
+        self._post({"name": "edit_file", "id": "e2", "args": {"Path": str(self.workspace / "app.ts")}}, stepIdx=2)
+        self._logged(3, chain, 0)
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+        # 随后 r1 的旧组合失败晚到（回调+日志均晚于 r2）
+        self._row(1, 1, "c_r1")
+        self._post(old_tc, stepIdx=1)
+        rep = build_verification_report(self.cid, self.data)
+        self.assertIsNone(rep["passed"])
+        self.assertTrue(any(r["status"] == "stale" and r["priorFailure"] and r["blocking"] for r in rep["checks"]))
+        self.assertEqual(self._stop().get("decision"), "continue")
+        # 在 r2 重跑原范围组合通过后解除阻塞
+        self._logged(4, f"cd . && {chain}", 0)
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+        self.assertEqual(self._stop(), {})
