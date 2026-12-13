@@ -35,24 +35,27 @@ def host_status(payload: dict) -> str:
     return str(payload.get("status") or "").strip().upper()
 
 
-def outcome(
+def outcome_with_step(
     payload: dict, path: Path | None, call_id: str, cmd: str = ""
-) -> tuple[str, int | None, str]:
-    """Host success without a log is valid for legacy synchronous PostToolUse."""
+) -> tuple[str, int | None, str, int | None]:
+    """解析宿主回调结果，同时返回本次实际消耗的结果行步号供即时认领。"""
     state = host_status(payload)
+    step = payload.get("stepIdx", payload.get("step_idx"))
+    step_int = step if type(step) is int else None
     if state in NOT_EXECUTED:
-        return "", None, "unknown"
+        return "", None, "unknown", step_int
     error = str(payload.get("error") or "").strip()
     code = payload.get("exitCode", payload.get("exit_code"))
     if type(code) is not int:
         code = None
-    step = payload.get("stepIdx", payload.get("step_idx"))
-    step_int = step if type(step) is int else None
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
+    matched_step = step_int
     if not error and code is None and path:
         # 仅在传入 stepIdx 时尝试用命令指纹对齐 PLANNER_RESPONSE 步号，避免未落盘时误中历史步骤
         lookup_hash = cmd_hash if step_int is not None else ""
-        error, code = lookup_result(path, step_int, call_id, cmd_hash=lookup_hash)
+        error, code, found_step = lookup_evidence(path, step_int, call_id, cmd_hash=lookup_hash)
+        if type(found_step) is int:
+            matched_step = found_step
     if state in ("ERROR", "FAILED", "FAILURE") and not error:
         error = "tool execution failed"
     if code and not error:
@@ -61,14 +64,22 @@ def outcome(
         match = re.search(r"(?:exit status|exited with code|exit code)\s+(-?\d+)", error, re.I)
         if code is None and match:
             code = int(match[1])
-        return error, code, "failed"
+        return error, code, "failed", matched_step
     if state in IN_PROGRESS or state in NOT_EXECUTED or (
         state not in ("", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE") and code is None
     ) or (
         code is None and ((path and not payload.get("error")) or "exitCode" in payload or "exit_code" in payload)
     ):
-        return "", None, "unknown"
-    return "", code, "passed"
+        return "", None, "unknown", matched_step
+    return "", code, "passed", matched_step
+
+
+def outcome(
+    payload: dict, path: Path | None, call_id: str, cmd: str = ""
+) -> tuple[str, int | None, str]:
+    """Host success without a log is valid for legacy synchronous PostToolUse."""
+    error, code, status, _ = outcome_with_step(payload, path, call_id, cmd)
+    return error, code, status
 
 
 def _calls(session: dict) -> dict[str, dict[str, int]]:
@@ -167,11 +178,17 @@ def finish_command(
     min_step: int | None = None,
     seq: int | None = None,
     event_key: str = "",
+    claimed_step: int | None = None,
 ) -> None:
     parts, reliable = check_parts(cmd, config)
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if type(seq) is not int or seq <= 0:
         seq = verification.next_seq(session)
+    if status in ("passed", "failed"):
+        # 即时结算时同步登记已消耗的结果行步号，防止后续调用重复认领
+        used_step = claimed_step if type(claimed_step) is int else step
+        if type(used_step) is int:
+            verification.remember_claim(session, used_step)
     if parts:
         verification.record(
             session,

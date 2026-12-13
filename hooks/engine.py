@@ -721,7 +721,7 @@ def _handle_post_tool_use(
         return {}
     transcript_path = resolve_transcript_path(payload)
     cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
-    error, code, status = results.outcome(payload, transcript_path, tool_call_id, cmd_text)
+    error, code, status, matched_step = results.outcome_with_step(payload, transcript_path, tool_call_id, cmd_text)
     host_status = results.host_status(payload)
     in_progress = host_status in results.IN_PROGRESS and not error
     if in_progress and tool_name != "run_command":
@@ -789,6 +789,8 @@ def _handle_post_tool_use(
         if (failure_tracker.cancelled(error) or failure_tracker.limited(error)
                 or host_status in results.NOT_EXECUTED):
             verification.drop_pending_call(session, tool_call_id, event_key)
+            if type(matched_step) is int:
+                verification.remember_claim(session, matched_step)
             session["pauseRetries"] = True
             changed = True
             if tool_call_id in session["pendingBreakerUnlockCallIds"]:
@@ -809,6 +811,7 @@ def _handle_post_tool_use(
                 min_step=min_step,
                 seq=call_seq,
                 event_key=event_key,
+                claimed_step=matched_step,
             )
             return True
         if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
@@ -913,6 +916,7 @@ def _handle_post_tool_use(
                 min_step=min_step,
                 seq=call_seq,
                 event_key=event_key,
+                claimed_step=matched_step,
             )
             changed = True
 

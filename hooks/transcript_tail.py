@@ -323,13 +323,12 @@ def lookup_evidence(
     max_planner_step: int | None = None,
     exclude_steps: frozenset[int] | set[int] = frozenset(),
 ) -> tuple[str, int | None, int | None]:
-    """按 call ID、精确步号或唯一命令指纹偏移定位结果，绝不借用相邻其他工具的结果。
+    """按 call ID、精确步号或显式规划步加唯一命令指纹偏移定位结果，绝不借用相邻或归属不明的结果。
 
     返回 (错误摘要, 退出码, 命中的结果行步号)。命中尚未完成的 RUNNING 行或尚未落盘的
-    合法候选结果行时也返回步号，供调用方先占位认领，避免日志乱序落盘时串号。
-    exclude_steps 为已被其他调用认领的步号，指纹回退匹配时一律跳过。
-    无步号回退按规划步从早到晚查找，要求规划步严格晚于本版本水位 launch_floor，且不超过
-    后续版本水位 max_planner_step；水位未知时不做无步号指纹匹配。
+    显式规划结果行时也返回步号，供调用方先占位认领。
+    exclude_steps 为已被其他调用认领的步号，规划偏移匹配时一律跳过。
+    当宿主既未提供 stepIdx 且日志又无匹配的 tool_call_id 时，无法确认归属，一律返回空并保持 unknown。
     """
     bg_results: dict[str, tuple[int | None, str]] = {}
     scanned: list[dict[str, Any]] = []
@@ -347,7 +346,7 @@ def lookup_evidence(
                 )
             # SYSTEM_MESSAGE 仅用于按任务 ID 匹配后台完成通知，绝不作为普通命令结果行候选
             continue
-        if cmd_hash and deferred_hit is None:
+        if step is not None and cmd_hash and deferred_hit is None:
             scanned.append(rec)
         if deferred_hit is not None or rec_type in _NON_RESULT_TYPES:
             continue
@@ -371,69 +370,40 @@ def lookup_evidence(
     if deferred_hit is not None:
         return (*_extract_result_from_record(deferred_hit[0], bg_results), deferred_hit[1])
 
-    if not cmd_hash or not scanned:
+    # 方案 A：仅当宿主显式传入规划步号 step 时，才允许按唯一命令指纹偏移定位结果行；
+    # 既无 stepIdx 又无匹配 tool_call_id 时无法确认归属，绝不凭指纹猜认结果。
+    if step is None or not cmd_hash or not scanned:
         return "", None, None
 
-    # 回退：当 step 指向 PLANNER_RESPONSE 或宿主省略 stepIdx 时，按唯一命令指纹从早到晚定位对应结果行
     by_step: dict[int, dict[str, Any]] = {}
-    planners: list[tuple[int, dict[str, Any]]] = []
+    planner_rec: dict[str, Any] | None = None
     for rec in scanned:
         idx = rec.get("step_index")
         if type(idx) is not int:
             continue
         if idx not in by_step:
             by_step[idx] = rec
-        if str(rec.get("type", "")).upper() == "PLANNER_RESPONSE":
-            planners.append((idx, rec))
-    # 按规划步升序（从早到晚）匹配，避免较早的待对账调用倒序抢走较晚版本的结果行
-    planners.sort(key=lambda pair: pair[0])
+        if idx == step and str(rec.get("type", "")).upper() == "PLANNER_RESPONSE":
+            planner_rec = rec
 
-    for pidx, rec in planners:
-        if step is not None and pidx != step:
-            continue
-        if step is None:
-            # 无步号指纹匹配必须具备明确的版本水位下界；水位未知或规划步早于修改则拒绝归属
-            if min_step is None or launch_floor is None or pidx <= launch_floor:
-                continue
-            if max_planner_step is not None and pidx > max_planner_step:
-                continue
-        offset = _match_planner_tool_offset(rec, cmd_hash)
-        if offset is None:
-            continue
-        target_step = pidx + 1 + offset
-        # 已被其他调用（含旧版本调用）认领的结果行不得复用
-        if target_step in exclude_steps:
-            continue
-        target = by_step.get(target_step)
-        if not target:
-            # 候选结果行尚未落盘时先占位认领，防止较早调用跳过该槽位误抢更晚候选的结果
-            if step is not None or (min_step is not None and target_step > min_step):
-                return "", None, target_step
-            continue
-        if str(target.get("type", "")).upper() in _NON_RESULT_TYPES:
-            continue
-        actual_id = target.get("tool_call_id") or target.get("toolCallId")
-        if actual_id and call_id and actual_id != call_id:
-            continue
-        if step is None and min_step is not None and target_step <= min_step:
-            # 快照前已落盘的结果行：仅放行后台任务 RUNNING 行（已完成于快照前的历史任务排除）
-            t_status = str(target.get("status") or "").upper()
-            bg_m = (
-                _BG_TASK_ID_RE.search(str(target.get("content") or ""))
-                if t_status in ("RUNNING", "PENDING", "QUEUED", "IN_PROGRESS")
-                else None
-            )
-            if not bg_m:
-                continue
-            done_entry = bg_results.get(bg_m.group(1))
-            if done_entry is not None:
-                if not (type(done_entry[0]) is int and done_entry[0] > min_step):
-                    continue
-            else:
-                # 仍在运行的合法后台任务行：先占位认领，等待完成通知落盘
-                return "", None, target_step
-        return (*_extract_result_from_record(target, bg_results), target_step)
-    return "", None, None
+    if planner_rec is None:
+        return "", None, None
+    offset = _match_planner_tool_offset(planner_rec, cmd_hash)
+    if offset is None:
+        return "", None, None
+    target_step = step + 1 + offset
+    if target_step in exclude_steps:
+        return "", None, None
+    target = by_step.get(target_step)
+    if not target:
+        # 显式规划步对应的结果行尚未落盘：先占位认领该步号，等待落盘后结算
+        return "", None, target_step
+    if str(target.get("type", "")).upper() in _NON_RESULT_TYPES:
+        return "", None, None
+    actual_id = target.get("tool_call_id") or target.get("toolCallId")
+    if actual_id and call_id and actual_id != call_id:
+        return "", None, None
+    return (*_extract_result_from_record(target, bg_results), target_step)
 
 
 def inspect_stop_brakes(transcript_path: Path | None) -> dict[str, bool]:

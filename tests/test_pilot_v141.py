@@ -788,7 +788,7 @@ class DelayedReconcileTests(ReconcileCase):
         self.assertEqual(self.rows()["npm test"], "passed")
 
     def test_delayed_reconcile_handles_planner_step_offset_and_missing_step_idx(self):
-        """当 stepIdx 指向 PLANNER_RESPONSE 或缺失时，应按唯一命令指纹精确对应各自结果行且不串号。"""
+        """stepIdx 指向 PLANNER_RESPONSE 时按唯一命令指纹偏移回填；省略 stepIdx 且无调用 ID 时保守保持 unknown。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"])
         tp = self.root / "planner_offset.jsonl"
         self._append_jsonl(tp, [
@@ -816,7 +816,7 @@ class DelayedReconcileTests(ReconcileCase):
         stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
         self.assertEqual(stop.get("decision"), "continue")
         self.assertEqual(self.rows()["npm run lint"], "passed")
-        self.assertEqual(self.rows()["npm test"], "failed")
+        self.assertEqual(self.rows()["npm test"], "unknown")
 
     def test_delayed_reconcile_resolves_prior_failure_and_and_chain(self):
         """先失败后重跑未落盘期间保留失败状态，落盘成功后再翻绿；AND 链回填后展开为各成员通过。"""
@@ -845,7 +845,7 @@ class DelayedReconcileTests(ReconcileCase):
         self.assertIs(self.state()["lastTestPassed"], True)
 
     def test_delayed_reconcile_missing_step_idx_with_faster_parallel_tool_and_retry_meta_reset(self):
-        """省略 stepIdx 且同批其他工具先落盘时仍能回填且不借用旧轮；连续两次重跑各自独立入队、互不串号。"""
+        """连续两次重跑独立入队：带 stepIdx 的 c42a 正常结算并认领步号，省略 stepIdx 且无 ID 的 c44 保守滞留不放行。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
         tp = self.root / "parallel_min_step.jsonl"
         self._append_jsonl(tp, [
@@ -878,7 +878,7 @@ class DelayedReconcileTests(ReconcileCase):
                          [("c42a", 42, None), ("c44", None, 41)])
         # 在两次重跑落盘前，绝不能借用历史 step 11 的通过结果
         self.assertEqual(self.rows()["npm test"], "failed")
-        # 两次重跑各自落盘后：c42a 对应 step 42；c44 经 step 43 规划偏移精准对应 step 44
+        # 落盘后：c42a 凭借显式 stepIdx=42 正常结算并认领 42；c44 无步号无 ID 无法确认归属，阻断放行
         self._append_jsonl(tp, [
             {"step_index": 42, "source": "MODEL", "type": "GENERIC", "status": "DONE",
              "content": "Command exited with code 0.\n"},
@@ -888,9 +888,10 @@ class DelayedReconcileTests(ReconcileCase):
              "content": "Command exited with code 0.\n"},
         ])
         stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
-        self.assertEqual(stop, {})
-        self.assertEqual(self.rows()["npm test"], "passed")
-        self.assertEqual(self.state()["pendingReconciles"], [])
+        self.assertEqual(stop.get("decision"), "continue")
+        self.assertIsNot(self.state()["lastTestPassed"], True)
+        self.assertIn(42, self.state()["claimedSteps"])
+        self.assertEqual([it.get("callId") for it in self.state()["pendingReconciles"]], ["c44"])
 
     def test_readonly_report_reconciles_healthy_session_only(self):
         """面板/CLI 只读视图应对健康会话按需回填日志结果，但损坏会话降级后绝不翻绿。"""
@@ -960,8 +961,8 @@ class HealthCheckRegressionTests(ReconcileCase):
         self.assertEqual(self.rows()["npm test"], "unknown")
         self.assertIsNot(self.state()["lastTestPassed"], True)
 
-    def test_background_job_started_after_edit_still_reconciles_without_step_idx(self):
-        """修改之后才启动、且宿主省略 stepIdx 的后台任务，完成通知落盘后仍应正常回填为通过。"""
+    def test_background_job_started_after_edit_stays_unknown_without_step_idx(self):
+        """修改之后启动但宿主省略 stepIdx 且日志无调用 ID 的后台任务，无法确认归属须保持 unknown；带 stepIdx 时正常通过。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
         tp = self.root / "fresh_bg.jsonl"
         self._append_jsonl(tp, [
@@ -981,8 +982,35 @@ class HealthCheckRegressionTests(ReconcileCase):
             {"step_index": 22, "type": "SYSTEM_MESSAGE",
              "content": 'Task id "demo/task-21" finished with result:\nCommand exited with code 0.\n'},
         ])
-        self.assertEqual(self._stop(tp), {})
-        self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertEqual(self._stop(tp).get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+
+    def test_background_job_started_after_edit_reconciles_with_step_idx(self):
+        """对照用例：修改之后启动且带显式 stepIdx（结果步号或规划步号）的后台任务，完成后正常回填通过。"""
+        for step_idx in (21, 20):
+            with self.subTest(step_idx=step_idx):
+                self.cid = f"fresh-bg-{step_idx}"
+                self.save(deliveryTestGate=True, requiredChecks=["npm test"])
+                tp = self.root / f"fresh_bg_{step_idx}.jsonl"
+                self._append_jsonl(tp, [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
+                ])
+                self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(tp))
+                self._edit(tp, "e1")
+                self._append_jsonl(tp, [
+                    {"step_index": 20, "type": "PLANNER_RESPONSE", "status": "DONE",
+                     "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"npm test"'}}]},
+                    {"step_index": 21, "type": "GENERIC", "status": "RUNNING",
+                     "content": "Tool is running as a background task with task id: demo/task-21\n"},
+                ])
+                self.command("npm test", "PostToolUse", "c21", transcriptPath=str(tp), stepIdx=step_idx)
+                self.assertEqual(self.rows()["npm test"], "unknown")
+                self._append_jsonl(tp, [
+                    {"step_index": 22, "type": "SYSTEM_MESSAGE",
+                     "content": 'Task id "demo/task-21" finished with result:\nCommand exited with code 0.\n'},
+                ])
+                self.assertEqual(self._stop(tp), {})
+                self.assertEqual(self.rows()["npm test"], "passed")
 
     def test_late_chain_success_cannot_override_newer_single_failure(self):
         """组合检查结果延迟落盘，期间单项明确失败：旧组合结果不得覆盖较新的单项失败。"""
@@ -1309,7 +1337,7 @@ class StepClaimTests(QueueCase):
         self.assertEqual(self.rows()["npm test"], "unknown")
 
     def test_newer_rerun_still_resolves_from_its_own_result_row(self):
-        """反向用例：旧任务结果被认领后，r2 自己的结果行落盘仍能正常回填通过。"""
+        """方案 A：r1 与 r2 均缺少 stepIdx 且日志无调用 ID 时，不得凭指纹认证通过，保持 unknown。"""
         self._planner(10)
         self._run("c11")
         self._edit("e2")
@@ -1318,13 +1346,12 @@ class StepClaimTests(QueueCase):
         self._done(12, "task-11")
         self._planner(20)
         self._row(21, 0)
-        self.assertEqual(self._stop(), {})
-        self.assertEqual(self.rows()["npm test"], "passed")
-        self.assertIn(11, self.state()["claimedSteps"])
-        self.assertIn(21, self.state()["claimedSteps"])
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        self.assertIsNot(self.state()["lastTestPassed"], True)
 
     def test_opposite_outcomes_without_ids_claim_in_chronological_order(self):
-        """体检 A 与对照实验：r1 通过、r2 失败，缺少调用 ID 与步号时必须按时间先后认领 [11, 21]。"""
+        """体检 A 方案 A：r1 通过、r2 失败，缺少调用 ID 与步号时保守保持 unknown 且绝不放行。"""
         self._planner(10)
         self._run("c11")
         self._edit("e2")
@@ -1335,12 +1362,11 @@ class StepClaimTests(QueueCase):
         self._row(21, 1)
         stop = self._stop()
         self.assertEqual(stop.get("decision"), "continue")
-        self.assertEqual(self.rows()["npm test"], "failed")
-        self.assertIs(self.state()["lastTestPassed"], False)
-        self.assertEqual(self.state()["claimedSteps"], [11, 21])
+        self.assertEqual(self.rows()["npm test"], "unknown")
+        self.assertIsNot(self.state()["lastTestPassed"], True)
 
     def test_unflushed_earlier_candidate_reserves_slot_without_stealing_later_result(self):
-        """先占位原则：较早候选的结果行尚未落盘时先绑定其步号，不跳去抢更晚候选的结果。"""
+        """方案 A：无步号且无调用 ID 时，无论结果落盘先后都不凭指纹认领，保持 unknown 阻断放行。"""
         self._planner(10)
         self._run("c11")
         self._planner(20)
@@ -1349,14 +1375,12 @@ class StepClaimTests(QueueCase):
         self._row(21, 0)
         self.event("PostToolUse", transcriptPath=str(self.tp),
                    toolCall={"name": "view_file", "id": "v1", "args": {"Path": "app.ts"}})
-        # c11 占位 step 11 等待落盘，c21 准确拿到 step 21
         pending = self.state()["pendingReconciles"]
-        self.assertEqual([(it["callId"], it.get("step")) for it in pending], [("c11", 11)])
-        self.assertEqual(self.rows()["npm test"], "passed")
+        self.assertEqual([(it["callId"], it.get("step")) for it in pending], [("c11", None), ("c21", None)])
+        self.assertEqual(self.rows()["npm test"], "unknown")
         self._row(11, 1)
-        self.assertEqual(self._stop(), {})
-        self.assertEqual(self.rows()["npm test"], "passed")
-        self.assertEqual(self.state()["claimedSteps"], [21, 11])
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
 
     def test_planner_before_edit_stays_unknown_without_step_idx(self):
         """下界原则：规划步在修改源码之前落盘、回调省略 stepIdx 时无法确定归属，保持 unknown。"""
@@ -1368,16 +1392,15 @@ class StepClaimTests(QueueCase):
         self.assertEqual(self.rows()["npm test"], "unknown")
 
     def test_old_revision_call_respects_upper_bound_and_leaves_new_result_for_r2(self):
-        """上界原则：r1 未落盘但 r2 水位已推进，r1 不越界抢走 r2 的规划结果。"""
+        """方案 A：无步号且无调用 ID 时，r2 同样无法仅凭指纹认证通过，保持 unknown。"""
         self._append_jsonl(self.tp, [{"step_index": 10, "type": "GENERIC", "status": "DONE", "content": "ok"}])
         self._run("c11")
         self._edit("e2")
         self._planner(20)
         self._run("c21")
         self._row(21, 0)
-        self.assertEqual(self._stop(), {})
-        self.assertEqual(self.rows()["npm test"], "passed")
-        self.assertEqual(self.state()["claimedSteps"], [21])
+        self.assertEqual(self._stop().get("decision"), "continue")
+        self.assertEqual(self.rows()["npm test"], "unknown")
 
 
 class RequiredCheckNormalizationTests(ReconcileCase):
@@ -1756,7 +1779,41 @@ class RandomizedDifferentialTests(unittest.TestCase):
             process_hook_event(dict(hookEventName="Stop", conversationId="demo", cwd=str(root),
                                     transcriptPath=str(alt_tp), terminationReason="NO_TOOL_CALL", fullyIdle=True), alt_data)
             alt = capture(alt_data)
-            self.assertEqual(alt, ref, f"seed={seed} multi={multi} ops={ops}")
+            # 独立业务不变式 I1 / I2（不依赖实现，直接从 ops 计算当前版本各必需检查的最新开始调用）
+            last_edit = max((i for i, op in enumerate(ops) if op[0] == "edit"), default=-1)
+            latest_for_req: dict[str, tuple[bool, int]] = {}
+            for op in ops[last_edit + 1:]:
+                if op[0] != "run":
+                    continue
+                _, actual, code, mode = op
+                # 独立于生产代码实现，直接剥离测试重定向后缀并切分 AND 链
+                norm = actual
+                for suffix in (" >/dev/null", " 2>&1"):
+                    if norm.endswith(suffix):
+                        norm = norm[: -len(suffix)]
+                parts = [p.strip() for p in norm.split("&&")]
+                identifiable = mode not in ("missing_step", "bg_missing_step")
+                for req in required:
+                    if req in parts:
+                        latest_for_req[req] = (identifiable, code)
+            all_latest_verified_pass = all(
+                req in latest_for_req and latest_for_req[req][0] and latest_for_req[req][1] == 0
+                for req in required
+            )
+            if alt["passed"] is True:
+                # I1：判通过时，每个必需检查当前版本最新开始的调用都必须是可确认归属的成功
+                self.assertTrue(all_latest_verified_pass, f"I1 violated: seed={seed} multi={multi} ops={ops} alt={alt}")
+            if not all_latest_verified_pass:
+                # I2：任一必需检查未运行、最新调用失败或无法确认归属时，结论不得为 True
+                self.assertIsNot(alt["passed"], True, f"I2 violated: seed={seed} multi={multi} ops={ops} alt={alt}")
+
+            has_unidentifiable = any(op[0] == "run" and op[3] in ("missing_step", "bg_missing_step") for op in ops)
+            if not has_unidentifiable:
+                self.assertEqual(alt, ref, f"seed={seed} multi={multi} ops={ops}")
+            else:
+                # 含无步号模式时，异步路径结论绝不能比即时基准更宽松
+                if ref["passed"] is not True:
+                    self.assertIsNot(alt["passed"], True, f"looser than ref: seed={seed} multi={multi} ops={ops} alt={alt} ref={ref}")
 
     def test_differential_async_and_out_of_order_matches_immediate_reference(self):
         """固定种子运行 120 组随机单/多检查序列，断言延迟与乱序结果和即时基准严格一致。"""
