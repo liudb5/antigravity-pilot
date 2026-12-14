@@ -348,8 +348,12 @@ def _reset_turn_state(
     *,
     directives: dict[str, Any] | None = None,
     cutoff_step: int | None = None,
+    stepless_floor_seq: int | None = None,
 ) -> None:
-    """重置本回合源码编辑与失败计数；若指定晚落盘用户输入步号 cutoff_step，则回溯保留其后本回合的编辑与失败。"""
+    """重置本回合源码编辑与失败计数；若指定晚落盘用户输入步号 cutoff_step，则回溯保留其后本回合的编辑与失败。
+
+    stepless_floor_seq：歧义回合开始时的调用序号水位。无步号的结算流水若序号更大，可确认发生在新回合内，同样保留。
+    """
     if type(cutoff_step) is int:
         old_steps = session.get("turnEditSteps") if isinstance(session.get("turnEditSteps"), dict) else {}
         kept_steps = {
@@ -364,7 +368,15 @@ def _reset_turn_state(
         old_outcomes = session.get("outcomeLog") if isinstance(session.get("outcomeLog"), list) else []
         kept_outcomes = [
             rec for rec in old_outcomes
-            if isinstance(rec, dict) and type(rec.get("step")) is int and rec["step"] > cutoff_step
+            if isinstance(rec, dict) and (
+                (type(rec.get("step")) is int and rec["step"] > cutoff_step)
+                or (
+                    type(rec.get("step")) is not int
+                    and type(stepless_floor_seq) is int
+                    and type(rec.get("seq")) is int
+                    and rec["seq"] > stepless_floor_seq
+                )
+            )
         ]
         session.update(_TURN_RESET, editedSourceFiles=kept_files, testWeakeningEvents=[], turnEditSteps=kept_steps)
         if kept_files or kept_hidden:
@@ -502,16 +514,15 @@ def _handle_pre_invocation(
                 directives["isApproval"] = False
             had_prev_turn = bool(session.get("lastTurnInputHash"))
             user_row_seen = has_new_explicit_user if had_prev_turn else (latest_user_step is not None)
-            # 若显式 USER_INPUT 步号不晚于上一次 PreInvocation 起始步号，说明是晚落盘用户行补到，按该步号回溯重置
+            # 显式 USER_INPUT 步号推进时，步号更大的编辑与结算必然发生在该用户输入之后，属于新回合：
+            # 统一按该步号回溯重置（与 Stop 的晚到用户行确认采用同一规则，不再依赖 initialNumSteps 水位）
             retroactive_cutoff: int | None = None
-            if (
-                not input_changed
-                and has_new_explicit_user
-                and type(latest_user_step) is int
-                and isinstance(last_initial_steps, int)
-                and latest_user_step <= last_initial_steps
-            ):
+            if has_new_explicit_user and type(latest_user_step) is int:
                 retroactive_cutoff = latest_user_step
+            # 此前处于歧义待确认状态时，无步号结算按歧义重启时的调用序号水位归属
+            stepless_floor = (
+                int(session.get("turnPendingSeq") or 0) if session.get("turnPendingConfirm") else None
+            )
             session["userRowPending"] = bool(not user_row_seen)
             session["turnPendingConfirm"] = False
             session["lastTurnInputHash"] = input_hash
@@ -536,7 +547,10 @@ def _handle_pre_invocation(
                 session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
             ):
                 session["compactCarryoverDirty"] = True
-            _reset_turn_state(session, config, directives=directives, cutoff_step=retroactive_cutoff)
+            _reset_turn_state(
+                session, config, directives=directives,
+                cutoff_step=retroactive_cutoff, stepless_floor_seq=stepless_floor,
+            )
 
             if directives.get("planRequested"):
                 session.update(planApproved=False, planLockActive=True)
@@ -580,8 +594,11 @@ def _handle_pre_invocation(
             if ambiguous_restart:
                 if not session.get("turnPendingConfirm"):
                     session["turnPendingConfirm"] = True
+                    # 记录歧义重启时的调用序号水位，确认为新回合后据此保留无步号的本回合结算
+                    session["turnPendingSeq"] = int(session.get("checkSeq") or 0)
                     session_dirty = True
-            elif session.get("turnPendingConfirm"):
+            elif is_system_wakeup_now and session.get("turnPendingConfirm"):
+                # 只有明确的系统唤醒信号才能确认为同一回合；普通后续调用保留待确认状态，等待晚到用户行或 Stop
                 session["turnPendingConfirm"] = False
                 session_dirty = True
             if isinstance(invocation_num, int) and invocation_num != last_invocation:
@@ -1296,7 +1313,10 @@ def _handle_stop(
             if has_late_user:
                 session["lastUserInputStep"] = latest_u
                 session["userRowPending"] = False
-                _reset_turn_state(session, config, cutoff_step=latest_u)
+                _reset_turn_state(
+                    session, config, cutoff_step=latest_u,
+                    stepless_floor_seq=int(session.get("turnPendingSeq") or 0),
+                )
         overrides = session.get("turnOverrides") or {}
 
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。

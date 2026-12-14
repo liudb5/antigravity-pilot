@@ -40,6 +40,30 @@ def _norm_abs_dir(raw: Any) -> str:
     return norm
 
 
+def _has_check_evidence(session: dict[str, Any]) -> bool:
+    """判断会话是否已产生与检查目标关联的证据（普通命令如 pwd、git status 的调用/结算记录不计入）。
+
+    - checks / pendingReconciles / evidenceLog 只会由检查命令写入，任一非空即视为已有证据；
+    - calls 仅统计已锁定检查目标（ckey）的在途调用，保护已登记检查的启动目录；
+    - settledCalls 仅统计关联了检查键（key）的结算摘要。
+    """
+    if session.get("checks") or session.get("pendingReconciles") or session.get("evidenceLog"):
+        return True
+    calls = session.get("calls")
+    if isinstance(calls, dict) and any(
+        isinstance(info, dict) and isinstance(info.get("ckey"), str) and info["ckey"]
+        for info in calls.values()
+    ):
+        return True
+    settled = session.get("settledCalls")
+    if isinstance(settled, dict) and any(
+        isinstance(info, dict) and isinstance(info.get("key"), str) and info["key"]
+        for info in settled.values()
+    ):
+        return True
+    return False
+
+
 def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None) -> bool:
     """初始化或按来源分级升级会话执行目录锚点指纹（仅存单向指纹，不存原始路径）。
 
@@ -59,13 +83,7 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
                 if ws_root:
                     break
     if existing:
-        has_evidence = bool(
-            session.get("checks")
-            or session.get("calls")
-            or session.get("pendingReconciles")
-            or session.get("settledCalls")
-            or session.get("evidenceLog")
-        )
+        has_evidence = _has_check_evidence(session)
         if source == "cwd" and ws_root and not has_evidence:
             session["scopeAnchor"] = fingerprint(ws_root)
             session["scopeAnchorSource"] = "ws"
