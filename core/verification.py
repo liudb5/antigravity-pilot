@@ -440,6 +440,7 @@ def record(
                 status=status,
                 code=code,
                 members=members_pairs,
+                event_key=event_key,
             )
             _sync_verdict(session)
         return
@@ -453,6 +454,7 @@ def record(
             status=status,
             code=code,
             members=members_pairs,
+            event_key=event_key,
         )
     else:
         target_entries = [(resolved_key, resolved_label)] if (group or check_key) else [
@@ -567,13 +569,22 @@ def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> Non
     if isinstance(prev, dict) and (prev.get("rev", -1), prev.get("seq", -1)) > rank:
         return
     floor.pop(key, None)
-    floor[key] = {
+    entry: dict[str, Any] = {
         "rev": cand["rev"],
         "seq": cand["seq"],
         "kind": cand["kind"],
         "code": cand.get("code") if type(cand.get("code")) is int else None,
         "label": command_label(str(cand.get("label") or ""))[:120],
     }
+    ekey = cand.get("ekey")
+    if isinstance(ekey, str) and ekey:
+        entry["ekey"] = ekey[:64]
+    raw_members = cand.get("members")
+    if isinstance(raw_members, (list, tuple)):
+        mkeys = [str(mk)[:64] for mk in raw_members[:32] if isinstance(mk, str) and mk]
+        if mkeys:
+            entry["members"] = mkeys
+    floor[key] = entry
     while len(floor) > MAX_EVIDENCE_FLOOR:
         # 水位表溢出：丢弃最旧的一条并标记历史不完整，此后撤销重算一律保守（绝不恢复通过）
         victim = min(floor, key=lambda k: (floor[k].get("rev", -1), floor[k].get("seq", -1)))
@@ -582,26 +593,82 @@ def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> Non
 
 
 def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """把一条账本记录展开为 (检查键, 候选证据)：自身键按状态/组合区分，组合通过另为每个成员生成成员通过。"""
+    """把一条账本记录展开为 (检查键, 候选证据)：自身键按状态/组合区分并保留调用键，组合通过另为每个成员生成成员通过。"""
     r_rev, r_seq = rec.get("rev"), rec.get("seq")
     if type(r_rev) is not int or type(r_seq) is not int or r_rev < 0 or r_seq <= 0:
         return []
     status = rec.get("status")
     members = rec.get("members") or []
     base = {"rev": r_rev, "seq": r_seq, "code": rec.get("code")}
+    ekey = str(rec.get("ekey") or "")[:64]
     out: list[tuple[str, dict[str, Any]]] = []
     key = rec.get("key")
     if isinstance(key, str) and key:
         if status == "failed":
-            out.append((key, {**base, "kind": "direct_fail", "label": str(rec.get("label") or "")}))
+            cand: dict[str, Any] = {**base, "kind": "direct_fail", "label": str(rec.get("label") or "")}
+            if ekey:
+                cand["ekey"] = ekey
+            out.append((key, cand))
         elif status == "passed":
             kind = "chain_pass" if members else "direct_pass"
-            out.append((key, {**base, "kind": kind, "label": str(rec.get("label") or "")}))
+            cand = {**base, "kind": kind, "label": str(rec.get("label") or "")}
+            if ekey:
+                cand["ekey"] = ekey
+            if members:
+                cand["members"] = [m[0] for m in members if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]]
+            out.append((key, cand))
     if status == "passed":
         for m in members:
             if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0] and m[0] != key:
                 out.append((m[0], {**base, "kind": "member_pass", "label": str(m[1] or "")}))
     return out
+
+
+def find_evidence_by_event_key(session: dict[str, Any], event_key: str) -> dict[str, Any] | None:
+    """按脱敏调用键回查证据账本与账本外水位：无论是否滚出 settledCalls，均能定位原调用及其是否已终结。"""
+    if not event_key:
+        return None
+    for rec in reversed(_evidence_log(session)):
+        if isinstance(rec, dict) and rec.get("ekey") == event_key:
+            members = [
+                m[0] for m in (rec.get("members") or [])
+                if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]
+            ]
+            return {
+                "rev": rec["rev"],
+                "seq": rec["seq"],
+                "ok": rec.get("status") == "passed" and not rec.get("cancelled"),
+                "key": str(rec.get("key") or ""),
+                "members": members,
+                "label": str(rec.get("label") or ""),
+            }
+    for key, ent in _evidence_floor(session).items():
+        if isinstance(ent, dict) and ent.get("ekey") == event_key:
+            return {
+                "rev": ent["rev"],
+                "seq": ent["seq"],
+                "ok": ent.get("kind") in ("direct_pass", "chain_pass"),
+                "key": str(key),
+                "members": [str(mk) for mk in (ent.get("members") or []) if isinstance(mk, str) and mk],
+                "label": str(ent.get("label") or ""),
+            }
+    return None
+
+
+def has_other_ekey_for_seq(session: dict[str, Any], seq: int, event_key: str) -> bool:
+    """判断指定序号是否已明确绑定了另一个不同的调用键（用于旧会话无 ekey 匹配时避免误伤新版同名记录）。"""
+    if type(seq) is not int or seq <= 0:
+        return False
+    for rec in _evidence_log(session):
+        if isinstance(rec, dict) and rec.get("seq") == seq:
+            ek = rec.get("ekey")
+            return bool(isinstance(ek, str) and ek and ek != event_key)
+    for ent in _evidence_floor(session).values():
+        if isinstance(ent, dict) and ent.get("seq") == seq:
+            ek = ent.get("ekey")
+            if isinstance(ek, str) and ek and ek != event_key:
+                return True
+    return False
 
 
 def _evict_to_floor(session: dict[str, Any], rec: Any) -> None:
@@ -694,6 +761,7 @@ def _record_evidence(
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
     cancelled: bool = False,
+    event_key: str = "",
 ) -> None:
     """将脱敏确定结果写入证据账本（即便当前被更新证据覆盖也记录，供后续撤销/改判重算）。"""
     if revision < 0 or type(seq) is not int or seq <= 0 or not key or status not in ("passed", "failed"):
@@ -713,9 +781,13 @@ def _record_evidence(
         "members": clean_members,
         "cancelled": bool(cancelled),
     }
+    if event_key:
+        entry["ekey"] = str(event_key)[:64]
     log = _evidence_log(session)
     for idx, rec in enumerate(log):
         if isinstance(rec, dict) and rec.get("seq") == seq:
+            if "ekey" not in entry and isinstance(rec.get("ekey"), str) and rec["ekey"]:
+                entry["ekey"] = rec["ekey"][:64]
             log[idx] = entry
             return
     log.append(entry)
@@ -735,6 +807,7 @@ def _apply_result(
     status: str,
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
+    event_key: str = "",
 ) -> None:
     """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
     if revision < 0:
@@ -748,6 +821,7 @@ def _apply_result(
         status=status,
         code=code,
         members=members,
+        event_key=event_key,
     )
     checks = session["checks"]
     if status == "passed" and members:
@@ -823,6 +897,7 @@ def _recompute_keys(
     ledger_complete: bool = False,
     fallback_labels: dict[str, str] | None = None,
     revoked_key: str = "",
+    revoked_ekey: str = "",
 ) -> None:
     """撤销或改判后，基于证据账本按 (rev, seq) 全序重算受影响检查键（组合键 ∪ 成员键）的最终状态与通过水位。"""
     checks = session["checks"]
@@ -916,20 +991,40 @@ def _recompute_keys(
                     # 账本未满、无待对账项且完整包含被撤销记录：无候选等价于该调用从未生效，移除撤销行（必需项回到 untested）
                     checks.pop(key, None)
                 else:
-                    # 账本满载或旧会话缺历史时保守退化为 unknown(seq=0)，绝不恢复通过且不阻挡迟到有效结果
+                    # 账本满载或旧会话缺历史时保守退化为 unknown(seq=0)，并记下顺序下界拦截更早的迟到成功
                     old.update(exitCode=None, status="unknown", seq=0)
+                    if type(revoked_rev) is int and revoked_rev >= 0 and type(revoked_seq) is int and revoked_seq > 0:
+                        floor_cand: dict[str, Any] = {
+                            "rev": revoked_rev, "seq": revoked_seq, "kind": "unknown",
+                            "code": None, "label": old.get("name") or "",
+                        }
+                        if revoked_ekey and (not revoked_key or key == revoked_key):
+                            floor_cand["ekey"] = revoked_ekey
+                        _floor_merge(session, key, floor_cand)
             elif old is None and not ledger_complete and revoked_key and key == revoked_key:
                 # 被撤销的整组通过曾移除组合行，而历史不完整无法找回原组合证据：
-                # 保留组合键的阻塞 unknown，直至同目录整组重跑有效通过（分别补跑成员不能解除）
+                # 保留组合键的阻塞 unknown 并记录 (revoked_rev, revoked_seq) 下界，拒绝更早成功，仅允许更新的同目录整组复验解除
+                blocked_name = (
+                    command_label(str((fallback_labels or {}).get(key) or ""))
+                    or command_label(str((session.get("requiredChecks") or {}).get(key) or ""))
+                )
+                blocked_rev = revoked_rev if type(revoked_rev) is int else cur_rev
                 if _reserve_slot(session, key):
                     checks[key] = {
-                        "name": command_label(str((fallback_labels or {}).get(key) or ""))
-                        or command_label(str((session.get("requiredChecks") or {}).get(key) or "")),
-                        "revision": revoked_rev if type(revoked_rev) is int else cur_rev,
+                        "name": blocked_name,
+                        "revision": blocked_rev,
                         "exitCode": None,
                         "status": "unknown",
                         "seq": 0,
                     }
+                if type(revoked_rev) is int and revoked_rev >= 0 and type(revoked_seq) is int and revoked_seq > 0:
+                    floor_cand = {
+                        "rev": revoked_rev, "seq": revoked_seq, "kind": "unknown",
+                        "code": None, "label": blocked_name,
+                    }
+                    if revoked_ekey:
+                        floor_cand["ekey"] = revoked_ekey
+                    _floor_merge(session, key, floor_cand)
             continue
 
         w_kind = winner["kind"]
@@ -1012,6 +1107,8 @@ def settle(
     status: str,
     code: int | None,
     config: dict[str, Any] | None = None,
+    *,
+    event_key: str = "",
 ) -> None:
     """把单条已从 transcript.jsonl 确认的调用结果写回检查项，遵守新证据优先规则（不跨版本伪造通过）。"""
     if config is not None:
@@ -1025,6 +1122,7 @@ def settle(
         status=status,
         code=code,
         members=item.get("members") or (),
+        event_key=event_key or str(item.get("eventKey") or ""),
     )
     _sync_verdict(session)
 
@@ -1039,6 +1137,7 @@ def apply_settled_failure(
     code: int | None,
     member_keys: list[str] | tuple[str, ...] = (),
     replace_pass: bool = False,
+    event_key: str = "",
     config: dict[str, Any] | None = None,
 ) -> None:
     """按已脱敏检查键写入或改判失败结果；改判既有通过时同步更新账本并重算组合键与所有成员键。"""
@@ -1060,6 +1159,7 @@ def apply_settled_failure(
             code=code,
             members=(),
             cancelled=False,
+            event_key=event_key,
         )
         _recompute_keys(
             session,
@@ -1068,6 +1168,7 @@ def apply_settled_failure(
             revoked_seq=seq,
             ledger_complete=(had_seq or tainted) and _history_intact(session),
             fallback_labels={key: label} if label else None,
+            revoked_ekey=event_key,
         )
     else:
         _apply_result(
@@ -1079,6 +1180,7 @@ def apply_settled_failure(
             status="failed",
             code=code,
             members=(),
+            event_key=event_key,
         )
     _sync_verdict(session)
 
@@ -1091,6 +1193,7 @@ def revoke_pass(
     revision: int,
     seq: int,
     label: str = "",
+    event_key: str = "",
     config: dict[str, Any] | None = None,
 ) -> None:
     """撤销指定 (revision, seq) 曾认证的通过结果：在账本中标记取消并按 (rev, seq) 重算组合键与所有成员键。"""
@@ -1103,6 +1206,8 @@ def revoke_pass(
     for rec in log:
         if isinstance(rec, dict) and rec.get("seq") == seq:
             rec["cancelled"] = True
+            if event_key and not rec.get("ekey"):
+                rec["ekey"] = str(event_key)[:64]
             found = True
             break
     # 该调用若已被淘汰为账本外水位（或为迁移种子），同步降级为 unknown，避免撤销后仍按水位恢复通过
@@ -1115,6 +1220,7 @@ def revoke_pass(
         ledger_complete=(found or tainted) and _history_intact(session),
         fallback_labels={check_key: label} if label else None,
         revoked_key=check_key if member_keys else "",
+        revoked_ekey=event_key,
     )
     _sync_verdict(session)
 

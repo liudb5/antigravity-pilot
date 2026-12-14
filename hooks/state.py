@@ -336,7 +336,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     raw_settled = session.get("settledCalls")
     if isinstance(raw_settled, dict):
         clean_settled: dict[str, dict[str, Any]] = {}
-        for k, v in list(raw_settled.items())[-128:]:
+        for k, v in list(raw_settled.items())[-MAX_EVIDENCE_FLOOR:]:
             if (isinstance(k, str) and k and isinstance(v, dict)
                     and type(v.get("rev")) is int and type(v.get("seq")) is int
                     and type(v.get("ok")) is bool):
@@ -800,7 +800,7 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
         ):
             session["stateRecovered"] = True
             continue
-        clean_evidence.append({
+        ev_item: dict[str, Any] = {
             "seq": rec["seq"],
             "rev": rec["rev"],
             "key": rec["key"][:64],
@@ -809,7 +809,13 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             "label": command_label(rec.get("label", ""))[:120],
             "members": [[m[0][:64], command_label(m[1])[:120]] for m in raw_members[:32]],
             "cancelled": bool(rec.get("cancelled", False)),
-        })
+        }
+        if "ekey" in rec:
+            if isinstance(rec["ekey"], str) and rec["ekey"]:
+                ev_item["ekey"] = rec["ekey"][:64]
+            else:
+                session["stateRecovered"] = True
+        clean_evidence.append(ev_item)
     session["evidenceLog"] = clean_evidence[-MAX_EVIDENCE_LOG:]
     raw_floor = session.get("evidenceFloor")
     clean_floor: dict[str, dict[str, Any]] = {}
@@ -821,8 +827,23 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                     and fv.get("kind") in FLOOR_KINDS
                     and (fv.get("code") is None or type(fv.get("code")) is int)
                     and isinstance(fv.get("label", ""), str)):
-                clean_floor[fk] = {"rev": fv["rev"], "seq": fv["seq"], "kind": fv["kind"],
-                                   "code": fv.get("code"), "label": command_label(fv.get("label", ""))[:120]}
+                fl_item: dict[str, Any] = {
+                    "rev": fv["rev"], "seq": fv["seq"], "kind": fv["kind"],
+                    "code": fv.get("code"), "label": command_label(fv.get("label", ""))[:120],
+                }
+                if "ekey" in fv:
+                    if isinstance(fv["ekey"], str) and fv["ekey"]:
+                        fl_item["ekey"] = fv["ekey"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                if "members" in fv:
+                    raw_fm = fv["members"]
+                    if isinstance(raw_fm, list) and all(isinstance(mk, str) and mk for mk in raw_fm):
+                        if raw_fm:
+                            fl_item["members"] = [mk[:64] for mk in raw_fm[:32]]
+                    else:
+                        session["stateRecovered"] = True
+                clean_floor[fk] = fl_item
             else:
                 session["stateRecovered"] = True
     else:

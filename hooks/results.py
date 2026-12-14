@@ -95,13 +95,17 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
             session["scopeAnchorSource"] = "ws"
             return True
         if source == "" and ws_root and not has_evidence:
-            # 旧版本会话只保存锚点指纹、未记录来源（可能来自首次子目录 cwd）。
-            # 仅当尚无检查证据且宿主给出唯一明确的工作区根时迁移为 "ws"；多根工作区存在歧义时保持原锚点不盲目覆盖。
+            # 旧版本会话只保存锚点指纹、未记录来源（可能来自首次子目录 cwd，也可能本来就是某工作区根）。
+            # 若旧指纹匹配任一当前根，保持原根并锁定为 "ws"；否则旧指纹只是子目录，尚无检查证据前统一升格为工作区根。
             distinct_roots = {
                 _norm_abs_dir(item) for item in ws_paths
                 if isinstance(item, str) and item.strip() and _norm_abs_dir(item)
             } if isinstance(ws_paths, list) else set()
-            if len(distinct_roots) == 1:
+            root_fps = {fingerprint(r) for r in distinct_roots}
+            if existing in root_fps:
+                session["scopeAnchorSource"] = "ws"
+                return True
+            if distinct_roots:
                 session["scopeAnchor"] = fingerprint(ws_root)
                 session["scopeAnchorSource"] = "ws"
                 return True
@@ -682,6 +686,20 @@ def close_call_identity(
     return resolved_rev, verification.next_seq(session)
 
 
+def touch_recent_call(session: dict, key: str) -> None:
+    """将调用键刷新到最近 128 个已终结调用去重窗口末尾，阻止冲突撤销/改判后旧成功回调重放为新执行。"""
+    if not key:
+        return
+    recent = session.get("recentCalls")
+    if not isinstance(recent, list):
+        recent = session["recentCalls"] = []
+    if key in recent:
+        recent.remove(key)
+    recent.append(key)
+    if len(recent) > 128:
+        del recent[:-128]
+
+
 def _settled_calls(session: dict) -> dict[str, dict[str, Any]]:
     settled = session.get("settledCalls")
     if not isinstance(settled, dict):
@@ -690,19 +708,26 @@ def _settled_calls(session: dict) -> dict[str, dict[str, Any]]:
 
 
 def _settled_victim(session: dict, settled: dict[str, Any]) -> str:
-    """结算摘要满载时选择淘汰项：优先无检查键或失败的记录，其次已不再作为任何检查行通过依据的记录，最后才按先进先出。
-
-    仍支撑通过结论的调用必须可定位，否则迟到的 CANCELLED/FAILED 无法撤回认证（大量普通命令不应挤掉它）。
-    """
+    """结算摘要满载时选择淘汰项：优先淘汰无检查键/失败项，其次淘汰既不支撑当前检查行/组合通过也不在账本有效通过中的项。"""
     checks = session.get("checks") or {}
+    chain_passes = session.get("chainPasses") or {}
+    active_ledger_seqs = {
+        (rec.get("rev"), rec.get("seq"))
+        for rec in (session.get("evidenceLog") or [])
+        if isinstance(rec, dict) and rec.get("status") == "passed" and not rec.get("cancelled")
+    }
 
-    def supports_pass(info: Any) -> bool:
+    def supports_active_pass(info: Any) -> bool:
         if not isinstance(info, dict) or info.get("ok") is not True or not info.get("key"):
             return False
+        rev, seq = info.get("rev"), info.get("seq")
+        cpass = chain_passes.get(info.get("key"))
+        if isinstance(cpass, dict) and cpass.get("rev") == rev and cpass.get("seq") == seq:
+            return True
         for k in [info.get("key"), *(info.get("members") or [])]:
             row = checks.get(k) if isinstance(k, str) else None
             if (isinstance(row, dict) and row.get("status") == "passed"
-                    and row.get("seq") == info.get("seq") and row.get("revision") == info.get("rev")):
+                    and row.get("seq") == seq and row.get("revision") == rev):
                 return True
         return False
 
@@ -710,7 +735,10 @@ def _settled_victim(session: dict, settled: dict[str, Any]) -> str:
         if not isinstance(info, dict) or not info.get("key") or info.get("ok") is not True:
             return k
     for k, info in settled.items():
-        if not supports_pass(info):
+        if not supports_active_pass(info) and (info.get("rev"), info.get("seq")) not in active_ledger_seqs:
+            return k
+    for k, info in settled.items():
+        if not supports_active_pass(info):
             return k
     return next(iter(settled))
 
@@ -726,11 +754,11 @@ def remember_settled(
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
 ) -> None:
-    """登记已结算调用的脱敏结论摘要与检查键，供跨回合冲突终态回调撤销或改判。"""
-    if not event_key:
+    """登记已结算检查调用的脱敏结论摘要与检查键，供跨回合冲突终态回调撤销或改判（普通非检查命令不占用摘要表）。"""
+    if not event_key or not check_key:
         return
     settled = _settled_calls(session)
-    if event_key not in settled and len(settled) >= 128:
+    if event_key not in settled and len(settled) >= verification.MAX_EVIDENCE_FLOOR:
         settled.pop(_settled_victim(session, settled))
     settled[event_key] = {
         "rev": revision,
@@ -740,6 +768,84 @@ def remember_settled(
         "members": [str(mk)[:64] for mk in member_keys[:32]],
         "label": command_label(label)[:120],
     }
+
+
+def lookup_settled_call(session: dict, event_key: str) -> dict[str, Any] | None:
+    """按调用键查找已结算检查摘要：先查 settledCalls，再回查带调用键的证据账本与账本外水位。"""
+    if not event_key:
+        return None
+    hit = (session.get("settledCalls") or {}).get(event_key)
+    if isinstance(hit, dict):
+        return hit
+    return verification.find_evidence_by_event_key(session, event_key)
+
+
+def lookup_legacy_passed_by_step(
+    session: dict,
+    *,
+    step: int | None,
+    check_key: str,
+    member_keys: list[str] | tuple[str, ...],
+    label: str,
+    event_key: str,
+) -> dict[str, Any] | None:
+    """旧会话升级兼容：当历史版本未存 ekey 且在升级前挤出 settledCalls 时，仅凭精确步号与无其他 ekey 的记录定位原通过。"""
+    if type(step) is not int or not check_key:
+        return None
+    for rec in reversed(session.get("outcomeLog") or []):
+        if (
+            isinstance(rec, dict)
+            and rec.get("ok") is True
+            and rec.get("step") == step
+            and rec.get("ckey") == check_key
+            and type(rec.get("rev")) is int
+            and type(rec.get("seq")) is int
+            and not verification.has_other_ekey_for_seq(session, rec["seq"], event_key)
+        ):
+            mkeys = [str(mk) for mk in (rec.get("mkeys") or []) if isinstance(mk, str) and mk] or list(member_keys)
+            return {
+                "rev": rec["rev"],
+                "seq": rec["seq"],
+                "ok": True,
+                "key": check_key,
+                "members": mkeys,
+                "label": label,
+            }
+    if step in verification.claimed_steps(session):
+        row = (session.get("checks") or {}).get(check_key)
+        if (
+            isinstance(row, dict)
+            and row.get("status") == "passed"
+            and type(row.get("revision")) is int
+            and type(row.get("seq")) is int
+            and row["seq"] > 0
+            and not verification.has_other_ekey_for_seq(session, row["seq"], event_key)
+        ):
+            return {
+                "rev": row["revision"],
+                "seq": row["seq"],
+                "ok": True,
+                "key": check_key,
+                "members": list(member_keys),
+                "label": str(row.get("name") or label),
+            }
+        cpass = (session.get("chainPasses") or {}).get(check_key)
+        if (
+            isinstance(cpass, dict)
+            and type(cpass.get("rev")) is int
+            and type(cpass.get("seq")) is int
+            and cpass["seq"] > 0
+            and not verification.has_other_ekey_for_seq(session, cpass["seq"], event_key)
+        ):
+            return {
+                "rev": cpass["rev"],
+                "seq": cpass["seq"],
+                "ok": True,
+                "key": check_key,
+                "members": list(member_keys),
+                "label": label,
+            }
+    return None
 
 
 def _resolve_settled_target(
@@ -790,8 +896,10 @@ def revoke_passed_call(
         revision=revision,
         seq=seq,
         label=label,
+        event_key=event_key,
         config=config,
     )
+    touch_recent_call(session, event_key)
     if remove_outcome:
         _settled_calls(session).pop(event_key, None)
         if isinstance(log, list):
@@ -830,6 +938,7 @@ def override_settled_failure(
         member_keys=member_keys,
         label=label,
     )
+    touch_recent_call(session, event_key)
     if check_key:
         verification.apply_settled_failure(
             session,
@@ -840,6 +949,7 @@ def override_settled_failure(
             code=code,
             member_keys=member_keys,
             replace_pass=True,
+            event_key=event_key,
             config=config,
         )
     if check_key or not readonly:
@@ -959,6 +1069,7 @@ def finish_command(
             revision=revision,
             seq=seq,
             code=code,
+            event_key=event_key,
             config=config,
         )
     else:
@@ -1290,7 +1401,7 @@ def reconcile_pending(
             member_keys=mkeys,
             label=str(item.get("label") or ""),
         )
-        verification.settle(session, item, status, code, config)
+        verification.settle(session, item, status, code, config, event_key=ev_key)
         changed = True
         if not update_failures:
             continue
