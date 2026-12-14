@@ -511,3 +511,32 @@ def inspect_wakeup_context(path: Path | None) -> tuple[int | None, bool]:
     """兼容接口：返回 (最新显式用户输入步号, 尾部窗口是否存在系统通知)。"""
     latest_user_step, has_system_msg, _ = inspect_wakeup_steps(path)
     return latest_user_step, has_system_msg
+
+
+def has_failure_after_step(path: Path | None, step: int | None) -> bool | None:
+    """扫描 transcript.jsonl 尾部窗口，判断 step 之后是否存在明确命令失败结果行。
+
+    返回 True 表示明确看到晚于 step 的失败行；
+    返回 False 表示窗口覆盖了 step 且其后无失败行；
+    返回 None 表示日志缺失或窗口未覆盖到 step，无法确定。
+    """
+    if not path or type(step) is not int:
+        return None
+    saw_anchor = False
+    for rec in _iter_tail_records(path):
+        idx = rec.get("step_index")
+        if type(idx) is not int:
+            continue
+        if idx <= step:
+            saw_anchor = True
+            continue
+        rec_type = str(rec.get("type") or "").upper()
+        if rec_type in _NON_RESULT_TYPES or rec_type == "SYSTEM_MESSAGE":
+            continue
+        status = str(rec.get("status") or "").upper()
+        if status in NOT_EXECUTED_STATUSES:
+            continue
+        err, code = _extract_result_from_record(rec, {})
+        if (code is not None and code != 0) or (err and status in ("ERROR", "FAILED", "FAILURE")):
+            return True
+    return False if saw_anchor else None

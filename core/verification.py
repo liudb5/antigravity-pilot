@@ -726,23 +726,27 @@ def find_unclaimed_legacy_pass(
     label: str,
     event_key: str,
     claimed_seqs: set[tuple[int, int]],
-    prefer_earliest: bool = False,
+    has_later_failure: bool | None = None,
 ) -> dict[str, Any] | None:
-    """旧会话升级兼容：定位同检查键下未绑定任何 ekey 且未被其他调用认领的旧版通过证据，绝不误伤新版带 ekey 记录。"""
+    """旧会话升级兼容：定位同检查键下未绑定任何 ekey 且未被其他调用认领的旧版通过证据，绝不误伤新版带 ekey 记录。
+
+    存在多条候选时结合账本失败位置与 transcript 失败顺序消歧；仍不可唯一区分时保守返回最新候选并标记 ambiguous，
+    由撤销逻辑将其降级为待复验，绝不凭先后猜选最早一条导致已取消测试错误放行。
+    """
     if not check_key:
         return None
     candidates: dict[tuple[int, int], dict[str, Any]] = {}
+    fail_ranks: list[tuple[int, int]] = []
     for rec in _evidence_log(session):
-        if (
-            isinstance(rec, dict)
-            and rec.get("key") == check_key
-            and rec.get("status") == "passed"
-            and not rec.get("cancelled")
-            and not rec.get("ekey")
-            and type(rec.get("rev")) is int
-            and type(rec.get("seq")) is int
-        ):
-            rank = (rec["rev"], rec["seq"])
+        if not (isinstance(rec, dict) and rec.get("key") == check_key and not rec.get("cancelled")):
+            continue
+        if type(rec.get("rev")) is not int or type(rec.get("seq")) is not int:
+            continue
+        rank = (rec["rev"], rec["seq"])
+        if rec.get("status") == "failed":
+            fail_ranks.append(rank)
+            continue
+        if rec.get("status") == "passed" and not rec.get("ekey"):
             if rank in claimed_seqs:
                 continue
             members = [
@@ -799,8 +803,32 @@ def find_unclaimed_legacy_pass(
             }
     if not candidates:
         return None
-    picked = min(candidates) if prefer_earliest else max(candidates)
-    return candidates[picked]
+    if len(candidates) == 1:
+        return next(iter(candidates.values()))
+    # 多条旧通过候选：结合同检查键夹心失败记录与日志时序消歧
+    if fail_ranks and has_later_failure is not None:
+        if has_later_failure is False:
+            # 取消步号之后无任何失败行：必然晚于最近失败记录
+            max_fail = max(fail_ranks)
+            filtered = {r: v for r, v in candidates.items() if r > max_fail}
+            if len(filtered) == 1:
+                return next(iter(filtered.values()))
+            if filtered:
+                candidates = filtered
+        else:
+            # 取消步号之后明确存在失败行：必然早于失败记录
+            min_fail = min(fail_ranks)
+            filtered = {r: v for r, v in candidates.items() if r < min_fail}
+            if len(filtered) == 1:
+                return next(iter(filtered.values()))
+            if filtered:
+                candidates = filtered
+    # 仍有多条无法唯一区分：保守选择最新候选并标记 ambiguous，由撤销流程降级为待复验
+    picked = max(candidates)
+    out = dict(candidates[picked])
+    if len(candidates) > 1:
+        out["ambiguous"] = True
+    return out
 
 
 def has_other_ekey_for_seq(session: dict[str, Any], seq: int, event_key: str) -> bool:
@@ -815,6 +843,22 @@ def has_other_ekey_for_seq(session: dict[str, Any], seq: int, event_key: str) ->
         if isinstance(ent, dict) and ent.get("seq") == seq:
             ek = ent.get("ekey")
             if isinstance(ek, str) and ek and ek != event_key:
+                return True
+    return False
+
+
+def has_other_step_for_seq(session: dict[str, Any], seq: int, step: int) -> bool:
+    """判断指定序号是否已明确绑定了另一个不同的结果步号（用于省略 callId 回调时不误撤不同步号记录）。"""
+    if type(seq) is not int or seq <= 0 or type(step) is not int:
+        return False
+    for rec in _evidence_log(session):
+        if isinstance(rec, dict) and rec.get("seq") == seq:
+            rs = rec.get("step")
+            return type(rs) is int and rs != step
+    for ent in _evidence_floor(session).values():
+        if isinstance(ent, dict) and ent.get("seq") == seq:
+            rs = ent.get("step")
+            if type(rs) is int and rs != step:
                 return True
     return False
 
@@ -1368,6 +1412,7 @@ def revoke_pass(
     label: str = "",
     event_key: str = "",
     config: dict[str, Any] | None = None,
+    ambiguous: bool = False,
 ) -> None:
     """撤销指定 (revision, seq) 曾认证的通过结果：在账本中标记取消并按 (rev, seq) 重算组合键与所有成员键。"""
     if config is not None:
@@ -1390,11 +1435,17 @@ def revoke_pass(
         [check_key, *member_keys],
         revoked_rev=revision,
         revoked_seq=seq,
-        ledger_complete=(found or tainted) and _history_intact(session),
+        ledger_complete=(not ambiguous) and (found or tainted) and _history_intact(session),
         fallback_labels={check_key: label} if label else None,
         revoked_key=check_key if member_keys else "",
         revoked_ekey=event_key,
     )
+    if ambiguous:
+        # 旧会话存在多条不可区分的同名通过候选：仅将受影响目标保守置为待复验，绝不凭先后猜选导致误绿
+        checks = session["checks"]
+        cur = checks.get(check_key)
+        if isinstance(cur, dict) and cur.get("status") == "passed" and int(cur.get("seq") or 0) <= seq:
+            cur.update(exitCode=None, status="unknown", seq=0)
     _sync_verdict(session)
 
 

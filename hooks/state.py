@@ -33,6 +33,10 @@ MAX_AUDIT_LINES = 100
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 # 待对账非只读普通命令队列上限（独立于检查队列，静默 FIFO 淘汰，绝不触发检查溢出阻塞）
 MAX_PENDING_PLAIN = 16
+# 非只读普通命令启动顺序表上限（PreToolUse 占位 seq，独立于 calls 与检查表，静默 FIFO 淘汰）
+MAX_PLAIN_CALL_ORDER = 64
+# 上一回合脱敏失败流水快照上限（供跨回合迟到的旧轮失败独立检测旧轮熔断，绝不混入新轮计数）
+MAX_PRIOR_OUTCOMES = 16
 
 DEFAULT_HOST_PAYLOAD_STATS: dict[str, int] = {
     "runCommandTotal": 0,
@@ -67,8 +71,12 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastPassSeq": 0,
     # 脱敏结算流水（最多 64 条），供乱序回填时按 seq 顺序重放失败与熔断计数
     "outcomeLog": [],
+    # 上一回合脱敏结算流水快照（最多 16 条），用于新轮收到旧轮迟到失败时独立核验旧轮真实熔断
+    "priorTurnOutcomes": [],
     # 待对账非只读普通命令队列（独立于 pendingReconciles，仅用于真实宿主晚落盘时的失败与熔断回填，最多 16 条）
     "pendingPlainOutcomes": [],
+    # 非只读普通命令启动顺序表（eventKey -> {"rev": int, "seq": int, "step"?: int}，独立于 calls，最多 64 条）
+    "plainCallOrder": {},
     # 脱敏证据账本（最多 128 条，FIFO），供撤销或冲突改判时按 (rev, seq) 全序重算检查状态
     "evidenceLog": [],
     # 账本外证据水位（检查键 -> 最新已淘汰/迁移证据，最多 192 条），撤销重算时与账本共同按 (rev, seq) 比较
@@ -125,6 +133,9 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastInvocationNum": None,
     # 最近一次已消费的显式用户输入步号，用于结合 transcript 区分同文案新回合与系统异步唤醒
     "lastUserInputStep": None,
+    # 当前已确认回合的显式用户输入步号与调用序号边界，用于阻止旧轮迟到失败混入新轮计数
+    "turnStartStep": None,
+    "turnStartSeq": 0,
     # 因输入文本变化已启动新回合但对应显式 USER_INPUT 行尚未落盘，待补齐步号避免二次重置
     "userRowPending": False,
     # 同文案且调用序号重启时日志既无新 USER_INPUT 也无新 SYSTEM_MESSAGE，暂保留编辑等待后续事件确认
@@ -255,7 +266,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         valid = type(value) is type(default)
         if default is None:
             valid = value is None or type(value) is (
-                int if key in ("lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep") else bool
+                int if key in ("lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep", "turnStartStep") else bool
             )
         if key == "updatedAt":
             valid = type(value) in (int, float)
@@ -488,6 +499,44 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     else:
         session["turnPendingMarks"] = []
         session["stateRecovered"] = True
+    t_step = session.get("turnStartStep")
+    if t_step is not None and type(t_step) is not int:
+        session["turnStartStep"] = None
+        session["stateRecovered"] = True
+    t_seq = session.get("turnStartSeq", 0)
+    if type(t_seq) is not int or t_seq < 0:
+        session["turnStartSeq"] = 0
+        session["stateRecovered"] = True
+    raw_plain_order = session.get("plainCallOrder")
+    if isinstance(raw_plain_order, dict):
+        clean_porder: dict[str, dict[str, Any]] = {}
+        for pk, pv in raw_plain_order.items():
+            if (
+                isinstance(pk, str) and pk and len(pk) <= 64
+                and isinstance(pv, dict)
+                and type(pv.get("rev")) is int and pv["rev"] >= 0
+                and type(pv.get("seq")) is int and pv["seq"] > 0
+            ):
+                p_ent: dict[str, Any] = {"rev": pv["rev"], "seq": pv["seq"]}
+                if "step" in pv:
+                    if type(pv["step"]) is int:
+                        p_ent["step"] = pv["step"]
+                    else:
+                        session["stateRecovered"] = True
+                if "cmdHash" in pv:
+                    if isinstance(pv["cmdHash"], str) and pv["cmdHash"]:
+                        p_ent["cmdHash"] = pv["cmdHash"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                clean_porder[pk] = p_ent
+            else:
+                session["stateRecovered"] = True
+        if len(clean_porder) > MAX_PLAIN_CALL_ORDER:
+            clean_porder = dict(sorted(clean_porder.items(), key=lambda kv: kv[1]["seq"])[-MAX_PLAIN_CALL_ORDER:])
+        session["plainCallOrder"] = clean_porder
+    else:
+        session["plainCallOrder"] = {}
+        session["stateRecovered"] = True
     anchor = session.get("scopeAnchor", "")
     if not isinstance(anchor, str) or len(anchor) > 64 or any(c.isspace() for c in anchor):
         session["scopeAnchor"] = ""
@@ -615,8 +664,8 @@ def record_run_command_payload(
 def clear_breaker_state(session: dict[str, Any]) -> None:
     """统一重置熔断锁状态与失败计数。"""
     session.update(circuitBreakerTripped=False, breakerPrompted=False, breakerAskTriggered=False,
-                   pendingBreakerUnlockCallIds=[], outcomeLog=[], pendingPlainOutcomes=[],
-                   lastFailSeq=0, lastPassSeq=0)
+                   pendingBreakerUnlockCallIds=[], outcomeLog=[], priorTurnOutcomes=[],
+                   pendingPlainOutcomes=[], lastFailSeq=0, lastPassSeq=0)
     reset_failures(session)
 
 
@@ -795,36 +844,49 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     if len(clean_claimed) != len(raw_claimed):
         session["stateRecovered"] = True
     session["claimedSteps"] = clean_claimed[-MAX_CLAIMED_STEPS:]
-    raw_outcomes = session.get("outcomeLog") or []
-    clean_outcomes: list[dict[str, Any]] = []
-    for rec in raw_outcomes:
-        if (isinstance(rec, dict) and type(rec.get("seq")) is int and type(rec.get("rev")) is int
-                and type(rec.get("ok")) is bool and isinstance(rec.get("key"), str)
-                and isinstance(rec.get("kind"), str) and type(rec.get("test")) is bool
-                and type(rec.get("dirty")) is bool and isinstance(rec.get("ckey"), str)
-                and isinstance(rec.get("mkeys"), list)
-                and all(isinstance(mk, str) for mk in rec["mkeys"])):
-            item_out: dict[str, Any] = {
-                "seq": rec["seq"], "rev": rec["rev"], "ok": rec["ok"],
-                "key": rec["key"][:64], "kind": rec["kind"][:32], "test": rec["test"],
-                "dirty": rec["dirty"], "ckey": rec["ckey"][:64],
-                "mkeys": [mk[:64] for mk in rec["mkeys"][:32]],
-            }
-            if "step" in rec:
-                if type(rec["step"]) is int:
-                    item_out["step"] = rec["step"]
-                else:
-                    session["stateRecovered"] = True
-            if "ekey" in rec:
-                if isinstance(rec["ekey"], str) and rec["ekey"]:
-                    item_out["ekey"] = rec["ekey"][:64]
-                else:
-                    session["stateRecovered"] = True
-            clean_outcomes.append(item_out)
-        else:
+    def _clean_outcome_list(raw_list: Any, cap: int) -> list[dict[str, Any]]:
+        if not isinstance(raw_list, list):
             session["stateRecovered"] = True
-    clean_outcomes.sort(key=lambda it: it["seq"])
-    session["outcomeLog"] = clean_outcomes[-64:]
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for rec in raw_list:
+            if (isinstance(rec, dict) and type(rec.get("seq")) is int and type(rec.get("rev")) is int
+                    and type(rec.get("ok")) is bool and isinstance(rec.get("key"), str)
+                    and isinstance(rec.get("kind"), str) and type(rec.get("test")) is bool
+                    and type(rec.get("dirty")) is bool and isinstance(rec.get("ckey"), str)
+                    and isinstance(rec.get("mkeys"), list)
+                    and all(isinstance(mk, str) for mk in rec["mkeys"])):
+                item_out: dict[str, Any] = {
+                    "seq": rec["seq"], "rev": rec["rev"], "ok": rec["ok"],
+                    "key": rec["key"][:64], "kind": rec["kind"][:32], "test": rec["test"],
+                    "dirty": rec["dirty"], "ckey": rec["ckey"][:64],
+                    "mkeys": [mk[:64] for mk in rec["mkeys"][:32]],
+                }
+                if "step" in rec:
+                    if type(rec["step"]) is int:
+                        item_out["step"] = rec["step"]
+                    else:
+                        session["stateRecovered"] = True
+                if "ekey" in rec:
+                    if isinstance(rec["ekey"], str) and rec["ekey"]:
+                        item_out["ekey"] = rec["ekey"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                if "cmdHash" in rec:
+                    if isinstance(rec["cmdHash"], str) and rec["cmdHash"]:
+                        item_out["cmdHash"] = rec["cmdHash"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                cleaned.append(item_out)
+            else:
+                session["stateRecovered"] = True
+        cleaned.sort(key=lambda it: it["seq"])
+        return cleaned[-cap:]
+
+    session["outcomeLog"] = _clean_outcome_list(session.get("outcomeLog") if "outcomeLog" in session else [], 64)
+    session["priorTurnOutcomes"] = _clean_outcome_list(
+        session.get("priorTurnOutcomes") if "priorTurnOutcomes" in session else [], MAX_PRIOR_OUTCOMES
+    )
     raw_plain = session.get("pendingPlainOutcomes")
     if isinstance(raw_plain, list):
         clean_plain: list[dict[str, Any]] = []
@@ -854,6 +916,11 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 if "eventKey" in rec:
                     if isinstance(rec["eventKey"], str) and rec["eventKey"]:
                         p_item["eventKey"] = rec["eventKey"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                if "cmdHash" in rec:
+                    if isinstance(rec["cmdHash"], str) and rec["cmdHash"]:
+                        p_item["cmdHash"] = rec["cmdHash"][:64]
                     else:
                         session["stateRecovered"] = True
                 clean_plain.append(p_item)
