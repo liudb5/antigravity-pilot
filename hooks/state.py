@@ -89,6 +89,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     # 已结算调用的脱敏摘要（eventKey -> {"rev": int, "seq": int, "ok": bool}），供冲突终态回调撤销认证
     "settledCalls": {},
     "recentCalls": [],
+    # 已取消、被硬拒绝或冲突改判的调用键（最多 128 条，不受普通成功调用滚动挤出，阻止迟到 DONE/0 重放复活）
+    "cancelledCalls": [],
     "lastFailureKey": "",
     "failureKind": "",
     "repeatedFailures": 0,
@@ -127,6 +129,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "turnPendingSeq": 0,
     # 同一起点的编辑序号水位：确认新回合后，编辑序号更大的无步号编辑视为本回合
     "turnPendingEditSeq": 0,
+    # 待确认/等待用户行期间记录的候选重启边界（最多 8 条：init/seq/editSeq/tripped），按晚到用户行步号精确归属
+    "turnPendingMarks": [],
     # 会话内单调递增的无步号编辑序号，以及本回合无步号编辑的序号映射（安全路径或 "__hidden__" -> editSeq，最多 64 条）
     "editSeq": 0,
     "turnEditOrder": {},
@@ -389,6 +393,11 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                         entry["priorChainPass"] = {"rev": raw_cp["rev"], "seq": raw_cp["seq"]}
                     else:
                         session["stateRecovered"] = True
+                if "step" in v:
+                    if type(v["step"]) is int:
+                        entry["step"] = v["step"]
+                    else:
+                        session["stateRecovered"] = True
                 clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -442,6 +451,38 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["evictedCalls"] = clean_evicted[-64:]
     else:
         session["evictedCalls"] = []
+        session["stateRecovered"] = True
+    raw_cancelled = session.get("cancelledCalls")
+    if isinstance(raw_cancelled, list):
+        clean_cancelled = [k for k in raw_cancelled if isinstance(k, str) and k and len(k) <= 64]
+        if len(clean_cancelled) != len(raw_cancelled):
+            session["stateRecovered"] = True
+        session["cancelledCalls"] = clean_cancelled[-256:]
+    else:
+        session["cancelledCalls"] = []
+        session["stateRecovered"] = True
+    raw_marks = session.get("turnPendingMarks")
+    if isinstance(raw_marks, list):
+        clean_marks: list[dict[str, Any]] = []
+        for mk in raw_marks:
+            if (
+                isinstance(mk, dict)
+                and (mk.get("init") is None or type(mk.get("init")) is int)
+                and type(mk.get("seq")) is int and mk["seq"] >= 0
+                and type(mk.get("editSeq")) is int and mk["editSeq"] >= 0
+                and type(mk.get("tripped", False)) is bool
+            ):
+                clean_marks.append({
+                    "init": mk.get("init"),
+                    "seq": mk["seq"],
+                    "editSeq": mk["editSeq"],
+                    "tripped": bool(mk.get("tripped", False)),
+                })
+            else:
+                session["stateRecovered"] = True
+        session["turnPendingMarks"] = clean_marks[-8:]
+    else:
+        session["turnPendingMarks"] = []
         session["stateRecovered"] = True
     anchor = session.get("scopeAnchor", "")
     if not isinstance(anchor, str) or len(anchor) > 64 or any(c.isspace() for c in anchor):
@@ -769,6 +810,11 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                     item_out["step"] = rec["step"]
                 else:
                     session["stateRecovered"] = True
+            if "ekey" in rec:
+                if isinstance(rec["ekey"], str) and rec["ekey"]:
+                    item_out["ekey"] = rec["ekey"][:64]
+                else:
+                    session["stateRecovered"] = True
             clean_outcomes.append(item_out)
         else:
             session["stateRecovered"] = True
@@ -815,7 +861,20 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 ev_item["ekey"] = rec["ekey"][:64]
             else:
                 session["stateRecovered"] = True
+        if "step" in rec:
+            if type(rec["step"]) is int:
+                ev_item["step"] = rec["step"]
+            else:
+                session["stateRecovered"] = True
         clean_evidence.append(ev_item)
+        # 跨版本升级兼容：旧版 evidenceLog 中已取消且带 ekey 的调用在加载时同步补入 cancelledCalls，
+        # 避免升级后账本淘汰该取消记录时迟到 DONE/0 重新复活
+        if ev_item["cancelled"] and "ekey" in ev_item:
+            cancelled = session.get("cancelledCalls")
+            if isinstance(cancelled, list) and ev_item["ekey"] not in cancelled:
+                cancelled.append(ev_item["ekey"])
+                if len(cancelled) > 256:
+                    del cancelled[:-256]
     session["evidenceLog"] = clean_evidence[-MAX_EVIDENCE_LOG:]
     raw_floor = session.get("evidenceFloor")
     clean_floor: dict[str, dict[str, Any]] = {}
@@ -834,6 +893,11 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 if "ekey" in fv:
                     if isinstance(fv["ekey"], str) and fv["ekey"]:
                         fl_item["ekey"] = fv["ekey"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                if "step" in fv:
+                    if type(fv["step"]) is int:
+                        fl_item["step"] = fv["step"]
                     else:
                         session["stateRecovered"] = True
                 if "members" in fv:

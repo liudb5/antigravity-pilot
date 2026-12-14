@@ -441,6 +441,7 @@ def record(
                 code=code,
                 members=members_pairs,
                 event_key=event_key,
+                result_step=step,
             )
             _sync_verdict(session)
         return
@@ -455,6 +456,7 @@ def record(
             code=code,
             members=members_pairs,
             event_key=event_key,
+            result_step=step,
         )
     else:
         target_entries = [(resolved_key, resolved_label)] if (group or check_key) else [
@@ -579,6 +581,9 @@ def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> Non
     ekey = cand.get("ekey")
     if isinstance(ekey, str) and ekey:
         entry["ekey"] = ekey[:64]
+    step_val = cand.get("step")
+    if type(step_val) is int:
+        entry["step"] = step_val
     raw_members = cand.get("members")
     if isinstance(raw_members, (list, tuple)):
         mkeys = [str(mk)[:64] for mk in raw_members[:32] if isinstance(mk, str) and mk]
@@ -601,6 +606,7 @@ def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     members = rec.get("members") or []
     base = {"rev": r_rev, "seq": r_seq, "code": rec.get("code")}
     ekey = str(rec.get("ekey") or "")[:64]
+    r_step = rec.get("step") if type(rec.get("step")) is int else None
     out: list[tuple[str, dict[str, Any]]] = []
     key = rec.get("key")
     if isinstance(key, str) and key:
@@ -608,12 +614,16 @@ def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             cand: dict[str, Any] = {**base, "kind": "direct_fail", "label": str(rec.get("label") or "")}
             if ekey:
                 cand["ekey"] = ekey
+            if r_step is not None:
+                cand["step"] = r_step
             out.append((key, cand))
         elif status == "passed":
             kind = "chain_pass" if members else "direct_pass"
             cand = {**base, "kind": kind, "label": str(rec.get("label") or "")}
             if ekey:
                 cand["ekey"] = ekey
+            if r_step is not None:
+                cand["step"] = r_step
             if members:
                 cand["members"] = [m[0] for m in members if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]]
             out.append((key, cand))
@@ -655,6 +665,144 @@ def find_evidence_by_event_key(session: dict[str, Any], event_key: str) -> dict[
     return None
 
 
+def find_evidence_by_step(
+    session: dict[str, Any],
+    *,
+    step: int,
+    check_key: str,
+    event_key: str = "",
+    require_unclaimed_ekey: bool = False,
+) -> dict[str, Any] | None:
+    """按精确结果步号与检查键回查证据账本和账本外水位（用于省略 callId 或旧会话精确步号定位）。"""
+    if type(step) is not int or not check_key:
+        return None
+    for rec in reversed(_evidence_log(session)):
+        if (
+            isinstance(rec, dict)
+            and rec.get("key") == check_key
+            and rec.get("step") == step
+        ):
+            ek = rec.get("ekey")
+            if require_unclaimed_ekey and isinstance(ek, str) and ek and ek != event_key:
+                continue
+            members = [
+                m[0] for m in (rec.get("members") or [])
+                if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]
+            ]
+            out = {
+                "rev": rec["rev"],
+                "seq": rec["seq"],
+                "ok": rec.get("status") == "passed" and not rec.get("cancelled"),
+                "key": check_key,
+                "members": members,
+                "label": str(rec.get("label") or ""),
+            }
+            if isinstance(ek, str) and ek:
+                out["ekey"] = ek
+            return out
+    ent = _evidence_floor(session).get(check_key)
+    if isinstance(ent, dict) and ent.get("step") == step:
+        ek = ent.get("ekey")
+        if not (require_unclaimed_ekey and isinstance(ek, str) and ek and ek != event_key):
+            out = {
+                "rev": ent["rev"],
+                "seq": ent["seq"],
+                "ok": ent.get("kind") in ("direct_pass", "chain_pass"),
+                "key": check_key,
+                "members": [str(mk) for mk in (ent.get("members") or []) if isinstance(mk, str) and mk],
+                "label": str(ent.get("label") or ""),
+            }
+            if isinstance(ek, str) and ek:
+                out["ekey"] = ek
+            return out
+    return None
+
+
+def find_unclaimed_legacy_pass(
+    session: dict[str, Any],
+    *,
+    check_key: str,
+    member_keys: list[str] | tuple[str, ...],
+    label: str,
+    event_key: str,
+    claimed_seqs: set[tuple[int, int]],
+    prefer_earliest: bool = False,
+) -> dict[str, Any] | None:
+    """旧会话升级兼容：定位同检查键下未绑定任何 ekey 且未被其他调用认领的旧版通过证据，绝不误伤新版带 ekey 记录。"""
+    if not check_key:
+        return None
+    candidates: dict[tuple[int, int], dict[str, Any]] = {}
+    for rec in _evidence_log(session):
+        if (
+            isinstance(rec, dict)
+            and rec.get("key") == check_key
+            and rec.get("status") == "passed"
+            and not rec.get("cancelled")
+            and not rec.get("ekey")
+            and type(rec.get("rev")) is int
+            and type(rec.get("seq")) is int
+        ):
+            rank = (rec["rev"], rec["seq"])
+            if rank in claimed_seqs:
+                continue
+            members = [
+                m[0] for m in (rec.get("members") or [])
+                if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]
+            ] or list(member_keys)
+            candidates[rank] = {
+                "rev": rec["rev"], "seq": rec["seq"], "ok": True,
+                "key": check_key, "members": members, "label": str(rec.get("label") or label),
+            }
+    ent = _evidence_floor(session).get(check_key)
+    if (
+        isinstance(ent, dict)
+        and ent.get("kind") in ("direct_pass", "chain_pass")
+        and not ent.get("ekey")
+        and type(ent.get("rev")) is int
+        and type(ent.get("seq")) is int
+    ):
+        rank = (ent["rev"], ent["seq"])
+        if rank not in claimed_seqs and rank not in candidates:
+            members = [str(mk) for mk in (ent.get("members") or []) if isinstance(mk, str) and mk] or list(member_keys)
+            candidates[rank] = {
+                "rev": ent["rev"], "seq": ent["seq"], "ok": True,
+                "key": check_key, "members": members, "label": str(ent.get("label") or label),
+            }
+    row = (session.get("checks") or {}).get(check_key)
+    if (
+        isinstance(row, dict)
+        and row.get("status") == "passed"
+        and type(row.get("revision")) is int
+        and type(row.get("seq")) is int
+        and row["seq"] > 0
+        and not has_other_ekey_for_seq(session, row["seq"], event_key)
+    ):
+        rank = (row["revision"], row["seq"])
+        if rank not in claimed_seqs and rank not in candidates:
+            candidates[rank] = {
+                "rev": row["revision"], "seq": row["seq"], "ok": True,
+                "key": check_key, "members": list(member_keys), "label": str(row.get("name") or label),
+            }
+    cpass = (session.get("chainPasses") or {}).get(check_key)
+    if (
+        isinstance(cpass, dict)
+        and type(cpass.get("rev")) is int
+        and type(cpass.get("seq")) is int
+        and cpass["seq"] > 0
+        and not has_other_ekey_for_seq(session, cpass["seq"], event_key)
+    ):
+        rank = (cpass["rev"], cpass["seq"])
+        if rank not in claimed_seqs and rank not in candidates:
+            candidates[rank] = {
+                "rev": cpass["rev"], "seq": cpass["seq"], "ok": True,
+                "key": check_key, "members": list(member_keys), "label": label,
+            }
+    if not candidates:
+        return None
+    picked = min(candidates) if prefer_earliest else max(candidates)
+    return candidates[picked]
+
+
 def has_other_ekey_for_seq(session: dict[str, Any], seq: int, event_key: str) -> bool:
     """判断指定序号是否已明确绑定了另一个不同的调用键（用于旧会话无 ekey 匹配时避免误伤新版同名记录）。"""
     if type(seq) is not int or seq <= 0:
@@ -672,8 +820,21 @@ def has_other_ekey_for_seq(session: dict[str, Any], seq: int, event_key: str) ->
 
 
 def _evict_to_floor(session: dict[str, Any], rec: Any) -> None:
-    """账本淘汰记录时把其有效证据并入账本外水位（已取消记录不再构成证据）。"""
-    if not isinstance(rec, dict) or rec.get("cancelled"):
+    """账本淘汰记录时把其有效证据并入账本外水位；已取消记录不再构成证据，但同步保留其调用键防迟到重放。"""
+    if not isinstance(rec, dict):
+        return
+    if rec.get("cancelled"):
+        ekey = rec.get("ekey")
+        if isinstance(ekey, str) and ekey:
+            cancelled = session.get("cancelledCalls")
+            if not isinstance(cancelled, list):
+                cancelled = session["cancelledCalls"] = []
+            ek = ekey[:64]
+            if ek in cancelled:
+                cancelled.remove(ek)
+            cancelled.append(ek)
+            if len(cancelled) > 256:
+                del cancelled[:-256]
         return
     for key, cand in _record_candidates(rec):
         _floor_merge(session, key, cand)
@@ -762,6 +923,7 @@ def _record_evidence(
     members: list[list[str]] | tuple[list[str], ...] = (),
     cancelled: bool = False,
     event_key: str = "",
+    result_step: int | None = None,
 ) -> None:
     """将脱敏确定结果写入证据账本（即便当前被更新证据覆盖也记录，供后续撤销/改判重算）。"""
     if revision < 0 or type(seq) is not int or seq <= 0 or not key or status not in ("passed", "failed"):
@@ -783,11 +945,15 @@ def _record_evidence(
     }
     if event_key:
         entry["ekey"] = str(event_key)[:64]
+    if type(result_step) is int:
+        entry["step"] = result_step
     log = _evidence_log(session)
     for idx, rec in enumerate(log):
         if isinstance(rec, dict) and rec.get("seq") == seq:
             if "ekey" not in entry and isinstance(rec.get("ekey"), str) and rec["ekey"]:
                 entry["ekey"] = rec["ekey"][:64]
+            if "step" not in entry and type(rec.get("step")) is int:
+                entry["step"] = rec["step"]
             log[idx] = entry
             return
     log.append(entry)
@@ -808,6 +974,7 @@ def _apply_result(
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
     event_key: str = "",
+    result_step: int | None = None,
 ) -> None:
     """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
     if revision < 0:
@@ -822,6 +989,7 @@ def _apply_result(
         code=code,
         members=members,
         event_key=event_key,
+        result_step=result_step,
     )
     checks = session["checks"]
     if status == "passed" and members:
@@ -1113,6 +1281,7 @@ def settle(
     """把单条已从 transcript.jsonl 确认的调用结果写回检查项，遵守新证据优先规则（不跨版本伪造通过）。"""
     if config is not None:
         sync_requirements(session, config)
+    item_step = item.get("step") if type(item.get("step")) is int else None
     _apply_result(
         session,
         key=item["key"],
@@ -1123,6 +1292,7 @@ def settle(
         code=code,
         members=item.get("members") or (),
         event_key=event_key or str(item.get("eventKey") or ""),
+        result_step=item_step,
     )
     _sync_verdict(session)
 
@@ -1138,6 +1308,7 @@ def apply_settled_failure(
     member_keys: list[str] | tuple[str, ...] = (),
     replace_pass: bool = False,
     event_key: str = "",
+    result_step: int | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
     """按已脱敏检查键写入或改判失败结果；改判既有通过时同步更新账本并重算组合键与所有成员键。"""
@@ -1160,6 +1331,7 @@ def apply_settled_failure(
             members=(),
             cancelled=False,
             event_key=event_key,
+            result_step=result_step,
         )
         _recompute_keys(
             session,
@@ -1181,6 +1353,7 @@ def apply_settled_failure(
             code=code,
             members=(),
             event_key=event_key,
+            result_step=result_step,
         )
     _sync_verdict(session)
 

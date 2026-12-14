@@ -700,6 +700,25 @@ def touch_recent_call(session: dict, key: str) -> None:
         del recent[:-128]
 
 
+def remember_cancelled_call(session: dict, key: str) -> None:
+    """登记已取消、被硬拒绝或冲突改判失败的调用键（最多 256 条），不受普通成功调用滚动挤出，永久阻断迟到 DONE/0 重放。"""
+    if not key:
+        return
+    cancelled = session.get("cancelledCalls")
+    if not isinstance(cancelled, list):
+        cancelled = session["cancelledCalls"] = []
+    if key in cancelled:
+        cancelled.remove(key)
+    cancelled.append(key[:64])
+    if len(cancelled) > 256:
+        del cancelled[:-256]
+
+
+def is_cancelled_call(session: dict, key: str) -> bool:
+    """判断调用键是否已处于取消/硬拒绝/冲突改判终态。"""
+    return bool(key and key in (session.get("cancelledCalls") or ()))
+
+
 def _settled_calls(session: dict) -> dict[str, dict[str, Any]]:
     settled = session.get("settledCalls")
     if not isinstance(settled, dict):
@@ -753,6 +772,7 @@ def remember_settled(
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     label: str = "",
+    step: int | None = None,
 ) -> None:
     """登记已结算检查调用的脱敏结论摘要与检查键，供跨回合冲突终态回调撤销或改判（普通非检查命令不占用摘要表）。"""
     if not event_key or not check_key:
@@ -760,7 +780,7 @@ def remember_settled(
     settled = _settled_calls(session)
     if event_key not in settled and len(settled) >= verification.MAX_EVIDENCE_FLOOR:
         settled.pop(_settled_victim(session, settled))
-    settled[event_key] = {
+    item: dict[str, Any] = {
         "rev": revision,
         "seq": seq,
         "ok": bool(ok),
@@ -768,19 +788,35 @@ def remember_settled(
         "members": [str(mk)[:64] for mk in member_keys[:32]],
         "label": command_label(label)[:120],
     }
+    if type(step) is int:
+        item["step"] = step
+    settled[event_key] = item
 
 
 def lookup_settled_call(session: dict, event_key: str) -> dict[str, Any] | None:
-    """按调用键查找已结算检查摘要：先查 settledCalls，再回查带调用键的证据账本与账本外水位。"""
+    """按调用键查找已结算摘要：先查检查摘要表、账本与水位，再回查普通命令结算流水 outcomeLog。"""
     if not event_key:
         return None
     hit = (session.get("settledCalls") or {}).get(event_key)
     if isinstance(hit, dict):
         return hit
-    return verification.find_evidence_by_event_key(session, event_key)
+    ev_hit = verification.find_evidence_by_event_key(session, event_key)
+    if isinstance(ev_hit, dict):
+        return ev_hit
+    for rec in reversed(session.get("outcomeLog") or []):
+        if isinstance(rec, dict) and rec.get("ekey") == event_key and type(rec.get("rev")) is int and type(rec.get("seq")) is int:
+            return {
+                "rev": rec["rev"],
+                "seq": rec["seq"],
+                "ok": bool(rec.get("ok")),
+                "key": str(rec.get("ckey") or ""),
+                "members": [str(mk) for mk in (rec.get("mkeys") or []) if isinstance(mk, str) and mk],
+                "label": "",
+            }
+    return None
 
 
-def lookup_legacy_passed_by_step(
+def lookup_conflict_target(
     session: dict,
     *,
     step: int | None,
@@ -788,30 +824,99 @@ def lookup_legacy_passed_by_step(
     member_keys: list[str] | tuple[str, ...],
     label: str,
     event_key: str,
+    has_call_id: bool,
 ) -> dict[str, Any] | None:
-    """旧会话升级兼容：当历史版本未存 ekey 且在升级前挤出 settledCalls 时，仅凭精确步号与无其他 ekey 的记录定位原通过。"""
-    if type(step) is not int or not check_key:
+    """按精确结果步号或旧会话无 ekey 兼容规则定位冲突终态回调对应的历史通过记录。
+
+    1. 精确 (step, check_key) 匹配：依次查 settledCalls、evidenceLog/evidenceFloor、outcomeLog；
+       缺 callId 时直接命中；带 callId 时要求原记录未绑定其他不同 ekey。
+    2. 旧会话无 ekey/无 step 兼容：
+       - 带 callId 时定位同检查键下未被其他 settledCalls 认领且无 ekey 的旧版通过（不误伤新版带 ekey 记录）；
+       - 缺 callId 时仅当 step 是最近已认领步号（>= max(claimedSteps)）才允许匹配无 ekey/无 step 的最新通过行。
+    """
+    if not check_key:
         return None
-    for rec in reversed(session.get("outcomeLog") or []):
-        if (
-            isinstance(rec, dict)
-            and rec.get("ok") is True
-            and rec.get("step") == step
-            and rec.get("ckey") == check_key
-            and type(rec.get("rev")) is int
-            and type(rec.get("seq")) is int
-            and not verification.has_other_ekey_for_seq(session, rec["seq"], event_key)
-        ):
-            mkeys = [str(mk) for mk in (rec.get("mkeys") or []) if isinstance(mk, str) and mk] or list(member_keys)
-            return {
-                "rev": rec["rev"],
-                "seq": rec["seq"],
-                "ok": True,
-                "key": check_key,
-                "members": mkeys,
-                "label": label,
-            }
-    if step in verification.claimed_steps(session):
+    # 1. 精确步号匹配
+    if type(step) is int:
+        for ev_k, info in (session.get("settledCalls") or {}).items():
+            if (
+                isinstance(info, dict)
+                and info.get("key") == check_key
+                and info.get("step") == step
+                and (not has_call_id or ev_k == event_key)
+            ):
+                return {**info, "ekey": ev_k}
+        ev_hit = verification.find_evidence_by_step(
+            session,
+            step=step,
+            check_key=check_key,
+            event_key=event_key,
+            require_unclaimed_ekey=has_call_id,
+        )
+        if isinstance(ev_hit, dict):
+            return ev_hit
+        for rec in reversed(session.get("outcomeLog") or []):
+            if (
+                isinstance(rec, dict)
+                and rec.get("ok") is True
+                and rec.get("step") == step
+                and rec.get("ckey") == check_key
+                and type(rec.get("rev")) is int
+                and type(rec.get("seq")) is int
+                and (not has_call_id or not verification.has_other_ekey_for_seq(session, rec["seq"], event_key))
+            ):
+                mkeys = [str(mk) for mk in (rec.get("mkeys") or []) if isinstance(mk, str) and mk] or list(member_keys)
+                out = {
+                    "rev": rec["rev"],
+                    "seq": rec["seq"],
+                    "ok": True,
+                    "key": check_key,
+                    "members": mkeys,
+                    "label": label,
+                }
+                if isinstance(rec.get("ekey"), str) and rec["ekey"]:
+                    out["ekey"] = rec["ekey"]
+                return out
+    # 2. 旧会话无 ekey / 无 step 兼容
+    claimed = verification.claimed_steps(session)
+    if has_call_id:
+        # 若本次冲突回调步号严格晚于全部历史已结算步号，必属全新未执行调用，绝不误撤旧版已通过检查
+        if type(step) is int and claimed and step > max(claimed):
+            return None
+        claimed_seqs = {
+            (info["rev"], info["seq"])
+            for ev_k, info in (session.get("settledCalls") or {}).items()
+            if ev_k != event_key and isinstance(info, dict)
+            and type(info.get("rev")) is int and type(info.get("seq")) is int
+        }
+        prefer_earliest = type(step) is int and any(s > step for s in claimed)
+        return verification.find_unclaimed_legacy_pass(
+            session,
+            check_key=check_key,
+            member_keys=member_keys,
+            label=label,
+            event_key=event_key,
+            claimed_seqs=claimed_seqs,
+            prefer_earliest=prefer_earliest,
+        )
+    # 缺 callId 且历史未记录 step：核对 step 之后的已认领步数不超过目标记录之后的账本条目数，
+    # 既支持旧会话在目标检查后继续跑过其他检查（如 lint）时撤销最新目标，又绝不以旧步号误撤更晚成功
+    if type(step) is int and step in claimed:
+        later_steps = sum(1 for s in claimed if s > step)
+        ev_log = session.get("evidenceLog") or []
+        ledger_full = bool(session.get("evidenceTruncated")) or len(ev_log) >= verification.MAX_EVIDENCE_LOG
+
+        def _step_matches_seq(target_seq: int) -> bool:
+            if later_steps == 0:
+                return True
+            if ledger_full:
+                return False
+            later_ev = sum(
+                1 for r in ev_log
+                if isinstance(r, dict) and type(r.get("seq")) is int and r["seq"] > target_seq
+            )
+            return later_steps <= later_ev
+
         row = (session.get("checks") or {}).get(check_key)
         if (
             isinstance(row, dict)
@@ -819,6 +924,7 @@ def lookup_legacy_passed_by_step(
             and type(row.get("revision")) is int
             and type(row.get("seq")) is int
             and row["seq"] > 0
+            and _step_matches_seq(row["seq"])
             and not verification.has_other_ekey_for_seq(session, row["seq"], event_key)
         ):
             return {
@@ -835,6 +941,7 @@ def lookup_legacy_passed_by_step(
             and type(cpass.get("rev")) is int
             and type(cpass.get("seq")) is int
             and cpass["seq"] > 0
+            and _step_matches_seq(cpass["seq"])
             and not verification.has_other_ekey_for_seq(session, cpass["seq"], event_key)
         ):
             return {
@@ -845,6 +952,42 @@ def lookup_legacy_passed_by_step(
                 "members": list(member_keys),
                 "label": label,
             }
+    return None
+
+
+def lookup_plain_conflict_by_step(
+    session: dict,
+    *,
+    step: int | None,
+    event_key: str,
+    has_call_id: bool,
+) -> dict[str, Any] | None:
+    """普通非检查命令按精确步号回查 outcomeLog 中的既有通过记录（兼容旧会话无 ekey 及省略 callId 回调）。"""
+    if type(step) is not int:
+        return None
+    for rec in reversed(session.get("outcomeLog") or []):
+        if (
+            isinstance(rec, dict)
+            and rec.get("ok") is True
+            and not rec.get("ckey")
+            and rec.get("step") == step
+            and type(rec.get("rev")) is int
+            and type(rec.get("seq")) is int
+        ):
+            ek = rec.get("ekey")
+            if has_call_id and isinstance(ek, str) and ek and ek != event_key:
+                continue
+            out: dict[str, Any] = {
+                "rev": rec["rev"],
+                "seq": rec["seq"],
+                "ok": True,
+                "key": "",
+                "members": [],
+                "label": "",
+            }
+            if isinstance(ek, str) and ek:
+                out["ekey"] = ek
+            return out
     return None
 
 
@@ -900,8 +1043,15 @@ def revoke_passed_call(
         config=config,
     )
     touch_recent_call(session, event_key)
+    remember_cancelled_call(session, event_key)
+    orig_ekey = str(settled.get("ekey") or "")
+    if orig_ekey and orig_ekey != event_key:
+        touch_recent_call(session, orig_ekey)
+        remember_cancelled_call(session, orig_ekey)
     if remove_outcome:
         _settled_calls(session).pop(event_key, None)
+        if orig_ekey and orig_ekey != event_key:
+            _settled_calls(session).pop(orig_ekey, None)
         if isinstance(log, list):
             _replay_outcomes(session, config, log, allow_untrip=False)
     return check_key, member_keys, label
@@ -937,8 +1087,25 @@ def override_settled_failure(
         check_key=check_key,
         member_keys=member_keys,
         label=label,
+        step=claimed_step,
     )
     touch_recent_call(session, event_key)
+    remember_cancelled_call(session, event_key)
+    orig_ekey = str(settled.get("ekey") or "")
+    if orig_ekey and orig_ekey != event_key:
+        touch_recent_call(session, orig_ekey)
+        remember_cancelled_call(session, orig_ekey)
+        remember_settled(
+            session,
+            orig_ekey,
+            revision,
+            seq,
+            ok=False,
+            check_key=check_key,
+            member_keys=member_keys,
+            label=label,
+            step=claimed_step,
+        )
     if check_key:
         verification.apply_settled_failure(
             session,
@@ -950,6 +1117,7 @@ def override_settled_failure(
             member_keys=member_keys,
             replace_pass=True,
             event_key=event_key,
+            result_step=claimed_step,
             config=config,
         )
     if check_key or not readonly:
@@ -971,6 +1139,7 @@ def override_settled_failure(
             check_key=check_key,
             member_keys=member_keys,
             step=claimed_step,
+            event_key=event_key,
         )
 
 
@@ -1061,6 +1230,7 @@ def finish_command(
                 check_key=open_key,
                 member_keys=open_members,
                 label=open_label,
+                step=used_step,
             )
         verification.apply_settled_failure(
             session,
@@ -1070,6 +1240,7 @@ def finish_command(
             seq=seq,
             code=code,
             event_key=event_key,
+            result_step=used_step,
             config=config,
         )
     else:
@@ -1083,6 +1254,7 @@ def finish_command(
                 check_key=open_key,
                 member_keys=open_members,
                 label=open_label,
+                step=used_step,
             )
         if parts:
             verification.record(
@@ -1093,7 +1265,7 @@ def finish_command(
                 revision,
                 config,
                 parts,
-                step=step,
+                step=used_step,
                 call_id=call_id,
                 cmd_hash=cmd_hash,
                 min_step=min_step,
@@ -1126,6 +1298,7 @@ def finish_command(
             check_key=open_key,
             member_keys=open_members,
             step=used_step,
+            event_key=event_key,
         )
     elif not error and reliable and status == "passed" and not readonly:
         label = open_label if parts else command_label(cmd)
@@ -1141,6 +1314,7 @@ def finish_command(
             check_key=open_key,
             member_keys=open_members,
             step=used_step,
+            event_key=event_key,
         )
 
 
@@ -1240,6 +1414,7 @@ def account_outcome(
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
     step: int | None = None,
+    event_key: str = "",
 ) -> None:
     """即时结果与延迟回填共用的失败/通过统计入口。
 
@@ -1262,6 +1437,8 @@ def account_outcome(
         }
     if type(step) is int:
         entry["step"] = step
+    if event_key:
+        entry["ekey"] = str(event_key)[:64]
     log = session.get("outcomeLog")
     if not isinstance(log, list):
         log = session["outcomeLog"] = []
@@ -1365,7 +1542,9 @@ def reconcile_pending(
         if failure_tracker.cancelled(err):
             queue.remove(item)
             verification.remember_claim(session, item.get("step"))
-            close_call(session, _item_event_key(item))
+            ev_key = _item_event_key(item)
+            close_call(session, ev_key)
+            remember_cancelled_call(session, ev_key)
             verification.cancel_pending_call(
                 session,
                 check_key=str(item.get("key") or ""),
@@ -1385,7 +1564,8 @@ def reconcile_pending(
         else:
             continue
         queue.remove(item)
-        verification.remember_claim(session, item.get("step"))
+        item_step = item.get("step") if type(item.get("step")) is int else None
+        verification.remember_claim(session, item_step)
         # 日志回填结算后立即关闭该调用身份并登记结论摘要与检查键，供冲突终态回调核对
         ev_key = _item_event_key(item)
         close_call(session, ev_key)
@@ -1400,12 +1580,12 @@ def reconcile_pending(
             check_key=str(item.get("key") or ""),
             member_keys=mkeys,
             label=str(item.get("label") or ""),
+            step=item_step,
         )
         verification.settle(session, item, status, code, config, event_key=ev_key)
         changed = True
         if not update_failures:
             continue
-        item_step = item.get("step") if type(item.get("step")) is int else None
         if status == "failed":
             dirty = bool(
                 session.get("dirtySinceLastTest")
@@ -1425,6 +1605,7 @@ def reconcile_pending(
                 check_key=item["key"],
                 member_keys=mkeys,
                 step=item_step,
+                event_key=ev_key,
             )
         else:
             account_outcome(
@@ -1439,5 +1620,6 @@ def reconcile_pending(
                 check_key=item["key"],
                 member_keys=mkeys,
                 step=item_step,
+                event_key=ev_key,
             )
     return changed
