@@ -606,6 +606,7 @@ def begin_key(
     step: int | None = None,
     cmd_hash: str = "",
     dir_fp: str = "",
+    has_id: bool = True,
 ) -> bool:
     """以脱敏事件键登记启动中检查调用的源码版本、执行序号与启动锁定的脱敏检查目标。"""
     if not key:
@@ -627,6 +628,8 @@ def begin_key(
             entry["cmdHash"] = str(cmd_hash)[:64]
         if dir_fp:
             entry["dirFp"] = str(dir_fp)[:64]
+        if not has_id:
+            entry["anon"] = True
         calls[key] = entry
     else:
         _attach_call_target(calls[key], check_key, member_keys, label, member_pairs)
@@ -1019,9 +1022,6 @@ def remember_cancelled_call(
         "hasId": bool(has_id),
         "isCheck": bool(is_check or (existing.get("isCheck") if existing else False)),
     }
-    if not has_id and existing is not None:
-        prev_cnt = existing.get("count")
-        merged["count"] = (prev_cnt if type(prev_cnt) is int and prev_cnt >= 1 else 1) + 1
     eff_step = step if type(step) is int else (existing.get("step") if existing and type(existing.get("step")) is int else None)
     if eff_step is not None:
         merged["step"] = eff_step
@@ -1074,114 +1074,126 @@ def remember_cancelled_call(
         del cancelled[:-256]
 
 
-def close_exhausted_anonymous_batch(
+def promote_anonymous_open_call(
     session: dict,
-    config: dict | None,
     *,
-    step: int | None = None,
-    planner_step: int | None = None,
+    target_ekey: str,
+    call_id: str,
+    steps: set[int],
     cmd_hash: str = "",
     dir_fp: str = "",
 ) -> bool:
-    """当同规划步/同命令的累计匿名取消次数已覆盖全部剩余在途兄弟调用时，统一关闭并封锁这些调用防迟到复活。"""
-    step_set = {s for s in (step, planner_step) if type(s) is int}
-    if not step_set:
-        return False
-    anon_cancels = 0
-    for e in session.get("cancelledEntries") or ():
-        if not isinstance(e, dict) or e.get("hasId", True):
-            continue
-        e_steps = {s for s in (e.get("step"), e.get("plannerStep")) if type(s) is int}
-        if not (e_steps & step_set):
-            continue
-        if not _cmd_compatible(cmd_hash, str(e.get("cmdHash") or "")):
-            continue
-        if not _dir_compatible(dir_fp, str(e.get("dirFp") or "")):
-            continue
-        cnt = e.get("count")
-        anon_cancels += cnt if (type(cnt) is int and cnt >= 1) else 1
-    if anon_cancels <= 0:
+    """当启动事件省略 callId（以匿名步号键登记），而后续回调或日志补出明确 callId 时，唯一绑定并迁转原启动身份（保留版本、序号与锁定目录）。"""
+    if not target_ekey:
         return False
 
-    open_targets: dict[str, dict[str, Any]] = {}
-    for ek, info in list(_calls(session).items()):
-        if not isinstance(info, dict):
+    def _is_anon_open(ek: str, meta: dict[str, Any], i_step: Any, i_cmd: str, is_queue: bool) -> bool:
+        if meta.get("anon") is True:
+            return True
+        if is_queue and not str(meta.get("callId") or "").strip():
+            return True
+        if type(i_step) is int and ek in (step_event_key(i_step, cmd_hash=i_cmd), step_event_key(i_step)):
+            return True
+        return False
+
+    step_hits: set[str] = set()
+    stepless_hits: set[str] = set()
+
+    for ek, info in _calls(session).items():
+        if not isinstance(info, dict) or ek == target_ekey:
             continue
         i_step = info.get("step")
-        if type(i_step) is not int or i_step not in step_set:
+        i_cmd = str(info.get("cmdHash") or "")
+        i_dir = str(info.get("dirFp") or "")
+        if not _is_anon_open(ek, info, i_step, i_cmd, False):
             continue
-        if not _cmd_compatible(cmd_hash, str(info.get("cmdHash") or "")):
+        if not _cmd_compatible(cmd_hash, i_cmd) or not _dir_compatible(dir_fp, i_dir):
             continue
-        if not _dir_compatible(dir_fp, str(info.get("dirFp") or "")):
-            continue
-        open_targets[ek] = {
-            "ekey": ek,
-            "callId": "",
-            "isCheck": True,
-            "rev": info.get("rev"),
-            "seq": info.get("seq"),
-            "ckey": str(info.get("ckey") or ""),
-            "mkeys": [str(mk) for mk in (info.get("mkeys") or []) if isinstance(mk, str) and mk],
-            "step": i_step,
-            "cmdHash": str(info.get("cmdHash") or cmd_hash),
-            "dirFp": str(info.get("dirFp") or dir_fp),
-        }
-    for it in list(session.get("pendingReconciles") or ()):
+        if steps and type(i_step) is int and i_step in steps:
+            step_hits.add(ek)
+        elif type(i_step) is not int:
+            stepless_hits.add(ek)
+
+    for it in session.get("pendingReconciles") or ():
         if not isinstance(it, dict):
             continue
+        ek = _item_event_key(it)
+        if not ek or ek == target_ekey:
+            continue
         i_step = it.get("step")
-        if type(i_step) is not int or i_step not in step_set:
+        i_cmd = str(it.get("cmdHash") or "")
+        i_dir = str(it.get("dirFp") or "")
+        if not _is_anon_open(ek, it, i_step, i_cmd, True):
             continue
-        if not _cmd_compatible(cmd_hash, str(it.get("cmdHash") or "")):
+        if not _cmd_compatible(cmd_hash, i_cmd) or not _dir_compatible(dir_fp, i_dir):
             continue
-        if not _dir_compatible(dir_fp, str(it.get("dirFp") or "")):
+        if steps and type(i_step) is int and i_step in steps:
+            step_hits.add(ek)
+        elif type(i_step) is not int:
+            stepless_hits.add(ek)
+
+    for ek, info in _plain_order(session).items():
+        if not isinstance(info, dict) or ek == target_ekey:
+            continue
+        i_step = info.get("step")
+        i_cmd = str(info.get("cmdHash") or "")
+        if not _is_anon_open(ek, info, i_step, i_cmd, False):
+            continue
+        if not _cmd_compatible(cmd_hash, i_cmd):
+            continue
+        if steps and type(i_step) is int and i_step in steps:
+            step_hits.add(ek)
+        elif type(i_step) is not int:
+            stepless_hits.add(ek)
+
+    for it in _plain_queue(session):
+        if not isinstance(it, dict):
             continue
         ek = _item_event_key(it)
-        if not ek:
+        if not ek or ek == target_ekey:
             continue
-        members = it.get("members") or []
-        mkeys = [str(m[0]) for m in members if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]]
-        open_targets.setdefault(
-            ek,
-            {
-                "ekey": ek,
-                "callId": str(it.get("callId") or ""),
-                "isCheck": True,
-                "rev": it.get("revision"),
-                "seq": it.get("seq"),
-                "ckey": str(it.get("key") or ""),
-                "mkeys": mkeys,
-                "step": i_step,
-                "cmdHash": str(it.get("cmdHash") or cmd_hash),
-                "dirFp": str(it.get("dirFp") or dir_fp),
-            },
-        )
-    if not open_targets or anon_cancels < len(open_targets):
+        i_step = it.get("step")
+        i_cmd = str(it.get("cmdHash") or "")
+        if not _is_anon_open(ek, it, i_step, i_cmd, True):
+            continue
+        if not _cmd_compatible(cmd_hash, i_cmd):
+            continue
+        if steps and type(i_step) is int and i_step in steps:
+            step_hits.add(ek)
+        elif type(i_step) is not int:
+            stepless_hits.add(ek)
+
+    if len(step_hits) == 1 and not stepless_hits:
+        anon_ek = next(iter(step_hits))
+    elif not step_hits and len(stepless_hits) == 1:
+        anon_ek = next(iter(stepless_hits))
+    else:
         return False
 
-    for ek, tgt in open_targets.items():
-        verification.drop_pending_call(session, str(tgt.get("callId") or ""), ek)
-        rev, seq = close_call_identity(session, ek, call_id=str(tgt.get("callId") or ""))
-        remember_cancelled_call(
-            session,
-            ek,
-            has_id=True,
-            is_check=True,
-            step=tgt.get("step"),
-            planner_step=planner_step,
-            cmd_hash=str(tgt.get("cmdHash") or ""),
-            dir_fp=str(tgt.get("dirFp") or ""),
-        )
-        ckey = str(tgt.get("ckey") or "")
-        if ckey and type(seq) is int and seq > 0:
-            verification.cancel_pending_call(
-                session,
-                check_key=ckey,
-                member_keys=tgt.get("mkeys") or (),
-                revision=rev if type(rev) is int else int(session.get("revision") or 0),
-                seq=seq,
-                config=config,
-            )
+    calls = _calls(session)
+    if anon_ek in calls:
+        ent = calls.pop(anon_ek)
+        ent.pop("anon", None)
+        calls[target_ekey] = ent
+    pending = session.get("pendingChecks")
+    if isinstance(pending, dict) and anon_ek in pending:
+        pending[target_ekey] = pending.pop(anon_ek)
+    for it in session.get("pendingReconciles") or ():
+        if isinstance(it, dict) and _item_event_key(it) == anon_ek:
+            it["eventKey"] = target_ekey
+            if call_id:
+                it["callId"] = str(call_id)[:128]
+    p_order = _plain_order(session)
+    if anon_ek in p_order:
+        pent = p_order.pop(anon_ek)
+        pent.pop("anon", None)
+        p_order[target_ekey] = pent
+    for it in _plain_queue(session):
+        if isinstance(it, dict) and _item_event_key(it) == anon_ek:
+            it["eventKey"] = target_ekey
+            if call_id:
+                it["callId"] = str(call_id)[:64]
+    touch_recent_call(session, anon_ek)
     return True
 
 
@@ -2135,7 +2147,12 @@ def _plain_order(session: dict) -> dict[str, dict[str, Any]]:
 
 
 def register_plain_call(
-    session: dict, event_key: str, *, step: int | None = None, cmd_hash: str = ""
+    session: dict,
+    event_key: str,
+    *,
+    step: int | None = None,
+    cmd_hash: str = "",
+    has_id: bool = True,
 ) -> bool:
     """在 PreToolUse 阶段为非只读普通命令提前分配执行序号 seq，独立于 calls 与检查表防同批乱序误熔断。"""
     if not event_key:
@@ -2161,6 +2178,8 @@ def register_plain_call(
         ent["step"] = step
     if cmd_hash:
         ent["cmdHash"] = str(cmd_hash)[:64]
+    if not has_id:
+        ent["anon"] = True
     order[event_key] = ent
     return True
 
@@ -2629,14 +2648,20 @@ def archive_turn_outcomes(
     turns = _prior_turns(session)
     turns.append(bucket)
 
-    def _can_trip_on_revoke(t: dict[str, Any]) -> bool:
-        outs = t.get("outcomes") or []
-        if not any(isinstance(r, dict) and r.get("ok") for r in outs):
+    threshold = int((config or {}).get("circuitBreakerThreshold") or 3)
+
+    def _can_trip_on_correction(t: dict[str, Any]) -> bool:
+        outs = [r for r in (t.get("outcomes") or []) if isinstance(r, dict)]
+        pass_count = sum(1 for r in outs if r.get("ok"))
+        if pass_count <= 0:
             return False
-        fails_only = [r for r in outs if isinstance(r, dict) and not r.get("ok")]
+        fail_count = len(outs) - pass_count
+        if fail_count >= 1 and (fail_count + pass_count) >= threshold:
+            return True
+        fails_only = [r for r in outs if not r.get("ok")]
         return outcomes_would_trip(session, config, fails_only)
 
-    # 超过软上限 8 时优先清理已无在途调用、未熔断且撤销中间通过也不可能触发熔断的死回合，保持常规状态精简；
+    # 超过软上限 8 时优先清理已无在途调用、未熔断且撤销/改判通过也不可能触发熔断的死回合，保持常规状态精简；
     # 超过硬上限 64 时按最小信息损失顺序淘汰：空流水 -> 无失败记录 -> 失败数最少
     while len(turns) > SOFT_PRIOR_TURNS:
         dead_idx = next(
@@ -2644,7 +2669,7 @@ def archive_turn_outcomes(
                 i for i, t in enumerate(turns)
                 if not t.get("tripped")
                 and not _bucket_has_inflight(session, int(t.get("startSeq") or 0), int(t.get("endSeq") or 0))
-                and not _can_trip_on_revoke(t)
+                and not _can_trip_on_correction(t)
             ),
             None,
         )
@@ -2982,6 +3007,20 @@ def trip_breaker_if_needed(session: dict[str, Any], config: dict[str, Any] | Non
     return True
 
 
+def is_prior_turn_activity(
+    session: dict[str, Any], *, step: int | None = None, seq: int | None = None
+) -> bool:
+    """判断给定调用是否归属已封口的历史用户回合（旧轮迟到取消不得暂停当前轮自动重试）。"""
+    turn_step = session.get("turnStartStep")
+    turn_seq = int(session.get("turnStartSeq") or 0)
+    if type(turn_step) is int and type(step) is int:
+        return step <= turn_step
+    if type(seq) is int and seq > 0 and turn_seq > 0:
+        if type(step) is not int or type(turn_step) is not int:
+            return seq <= turn_seq
+    return False
+
+
 def reconcile_pending(
     session: dict,
     config: dict | None,
@@ -3047,7 +3086,9 @@ def reconcile_pending(
                     seq=item["seq"],
                     config=config,
                 )
-                if update_failures:
+                if update_failures and not is_prior_turn_activity(
+                    session, step=item.get("step"), seq=item.get("seq")
+                ):
                     session["pauseRetries"] = True
                 changed = True
                 continue
@@ -3115,7 +3156,9 @@ def reconcile_pending(
                     seq=item["seq"],
                     config=config,
                 )
-                if update_failures:
+                if update_failures and not is_prior_turn_activity(
+                    session, step=item_step, seq=item.get("seq")
+                ):
                     session["pauseRetries"] = True
                 changed = True
                 continue
@@ -3223,7 +3266,8 @@ def reconcile_pending(
                         step=own_step,
                         cmd_hash=str(item.get("cmdHash") or ""),
                     )
-                session["pauseRetries"] = True
+                if not is_prior_turn_activity(session, step=own_step, seq=item.get("seq")):
+                    session["pauseRetries"] = True
                 changed = True
                 continue
             if err or (code is not None and code != 0):
@@ -3257,7 +3301,8 @@ def reconcile_pending(
                         step=own_step,
                         cmd_hash=p_cmd_hash,
                     )
-                session["pauseRetries"] = True
+                if not is_prior_turn_activity(session, step=own_step, seq=item.get("seq")):
+                    session["pauseRetries"] = True
                 changed = True
                 continue
             plain_queue.remove(item)

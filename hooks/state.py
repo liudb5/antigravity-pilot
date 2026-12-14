@@ -382,6 +382,12 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                             entry["dirFp"] = v["dirFp"]
                     else:
                         session["stateRecovered"] = True
+                if "anon" in v:
+                    if type(v["anon"]) is bool:
+                        if v["anon"]:
+                            entry["anon"] = True
+                    else:
+                        session["stateRecovered"] = True
                 clean_calls[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -640,6 +646,12 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 if "cmdHash" in pv:
                     if isinstance(pv["cmdHash"], str) and pv["cmdHash"]:
                         p_ent["cmdHash"] = pv["cmdHash"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                if "anon" in pv:
+                    if type(pv["anon"]) is bool:
+                        if pv["anon"]:
+                            p_ent["anon"] = True
                     else:
                         session["stateRecovered"] = True
                 clean_porder[pk] = p_ent

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -479,11 +480,11 @@ def is_host_idle_notice(user_input: str | None) -> bool:
     return bool(_HOST_IDLE_NOTICE_RE.search(text))
 
 
-def inspect_wakeup_details(path: Path | None) -> tuple[list[int], bool, int | None]:
-    """扫描 transcript.jsonl 尾部窗口，返回 (升序去重的显式用户输入步号列表, 是否存在系统通知, 最新系统通知步号)。"""
+def inspect_wakeup_user_rows(path: Path | None) -> tuple[list[tuple[int, str]], bool, int | None]:
+    """扫描 transcript.jsonl 尾部窗口，返回 (按步号升序去重的 (用户输入步号, 16位内容哈希) 列表, 是否存在系统通知, 最新系统通知步号)。"""
     if not path:
         return [], False, None
-    user_steps: set[int] = set()
+    user_map: dict[int, str] = {}
     has_system_msg = False
     latest_sys_step: int | None = None
     for rec in _iter_tail_records(path):
@@ -496,9 +497,22 @@ def inspect_wakeup_details(path: Path | None) -> tuple[list[int], bool, int | No
         elif rec_type == "USER_INPUT":
             source = str(rec.get("source") or "").upper()
             idx = rec.get("step_index")
-            if source in ("", "USER_EXPLICIT") and type(idx) is int:
-                user_steps.add(idx)
-    return sorted(user_steps), has_system_msg, latest_sys_step
+            if source in ("", "USER_EXPLICIT") and type(idx) is int and idx not in user_map:
+                raw_text = str(rec.get("content") or "")
+                text_hash = (
+                    hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+                    if raw_text
+                    else ""
+                )
+                user_map[idx] = text_hash
+    ordered = sorted(user_map.items(), key=lambda kv: kv[0])
+    return ordered, has_system_msg, latest_sys_step
+
+
+def inspect_wakeup_details(path: Path | None) -> tuple[list[int], bool, int | None]:
+    """扫描 transcript.jsonl 尾部窗口，返回 (升序去重的显式用户输入步号列表, 是否存在系统通知, 最新系统通知步号)。"""
+    rows, has_system_msg, latest_sys_step = inspect_wakeup_user_rows(path)
+    return [s for s, _ in rows], has_system_msg, latest_sys_step
 
 
 def inspect_wakeup_steps(path: Path | None) -> tuple[int | None, bool, int | None]:

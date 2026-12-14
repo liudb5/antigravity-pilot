@@ -52,6 +52,7 @@ from hooks.transcript_tail import (  # noqa: E402
     inspect_stop_brakes,
     inspect_wakeup_details,
     inspect_wakeup_steps,
+    inspect_wakeup_user_rows,
     is_host_idle_notice,
     latest_step_index,
     lookup_planner_step_bounds,
@@ -573,6 +574,69 @@ def _reset_turn_state(
             failure_tracker.reset(session)
 
 
+def _catchup_pending_user_row(
+    session: dict[str, Any], config: dict[str, Any], u_step: int
+) -> None:
+    """补齐当前已启动回合迟到落盘的显式 USER_INPUT 步号边界，封口上一历史桶并将早于边界的结果归回上一回合。"""
+    prior_turns = session.get("priorTurns")
+    if isinstance(prior_turns, list) and prior_turns and isinstance(prior_turns[-1], dict):
+        if prior_turns[-1].get("endStep") is None:
+            prior_turns[-1]["endStep"] = u_step
+    floor_seq = int(session.get("turnPendingSeq") or session.get("turnStartSeq") or 0)
+    floor_edit = int(session.get("turnPendingEditSeq") or 0)
+    old_outcomes = session.get("outcomeLog") if isinstance(session.get("outcomeLog"), list) else []
+    kept_outcomes: list[dict[str, Any]] = []
+    moved_any = False
+    for rec in old_outcomes:
+        if not isinstance(rec, dict):
+            continue
+        r_step = rec.get("step")
+        if type(r_step) is int and r_step <= u_step:
+            results._record_prior_turn_outcome(session, config, rec)
+            moved_any = True
+        elif type(r_step) is not int and type(rec.get("seq")) is int and rec["seq"] <= floor_seq:
+            results._record_prior_turn_outcome(session, config, rec)
+            moved_any = True
+        else:
+            kept_outcomes.append(rec)
+    if moved_any:
+        session["outcomeLog"] = kept_outcomes
+        if kept_outcomes:
+            results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
+        else:
+            still_tripped = results.sync_breaker_state(session, config, current_tripped=False, allow_untrip=True)
+            if not still_tripped:
+                failure_tracker.reset(session)
+    old_steps = session.get("turnEditSteps") if isinstance(session.get("turnEditSteps"), dict) else {}
+    old_order = session.get("turnEditOrder") if isinstance(session.get("turnEditOrder"), dict) else {}
+    if old_steps:
+        kept_order = {
+            k: v for k, v in old_order.items()
+            if isinstance(k, str) and k and type(v) is int and v > floor_edit
+        }
+        kept_steps = {
+            k: v for k, v in old_steps.items()
+            if isinstance(k, str) and k and type(v) is int and (v > u_step or k in kept_order)
+        }
+        if len(kept_steps) != len(old_steps):
+            session["turnEditSteps"] = kept_steps
+            session["turnEditOrder"] = kept_order
+            kept_files = [
+                p for p in (session.get("editedSourceFiles") or [])
+                if isinstance(p, str) and type(kept_steps.get(p)) is int
+            ]
+            session["editedSourceFiles"] = kept_files
+            has_any_edit = bool(kept_files or type(kept_steps.get("__hidden__")) is int)
+            session["turnSourceEdited"] = has_any_edit
+            if not has_any_edit:
+                session["dirtySinceLastTest"] = False
+    if session.get("turnStartStep") is None:
+        session["turnStartStep"] = u_step
+    session["lastUserInputStep"] = u_step
+    session["userRowPending"] = False
+    session["turnPendingMarks"] = []
+
+
 def _handle_pre_invocation(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
@@ -590,7 +654,8 @@ def _handle_pre_invocation(
     invocation_num = payload.get("invocationNum")
     model_name = str(payload.get("modelName") or "").strip()
     transcript_path = resolve_transcript_path(payload)
-    user_steps, has_system_notice_in_tail, latest_sys_step = inspect_wakeup_details(transcript_path)
+    user_rows, has_system_notice_in_tail, latest_sys_step = inspect_wakeup_user_rows(transcript_path)
+    user_steps = [s for s, _ in user_rows]
     latest_user_step = user_steps[-1] if user_steps else None
     input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
@@ -610,11 +675,12 @@ def _handle_pre_invocation(
             if type(last_user_step) is int
             else (last_initial_steps if type(last_initial_steps) is int else None)
         )
-        new_user_steps = (
-            [s for s in user_steps if s > user_cursor]
+        new_user_rows = (
+            [(s, h) for s, h in user_rows if s > user_cursor]
             if user_cursor is not None
             else []
         )
+        new_user_steps = [s for s, _ in new_user_rows]
         has_new_explicit_user = bool(new_user_steps)
         input_changed = bool(user_input) and input_hash != session.get("lastTurnInputHash")
         # 仅将晚于上次 PreInvocation 步号（或无步号）的系统通知视为本次唤醒信号，避免旧回合残留通知干扰
@@ -733,16 +799,38 @@ def _handle_pre_invocation(
                     session["turnStartSeq"] = u_start_seq
                     prev_u = u_step
             else:
-                # 输入文本已变化（input_changed）或无显式新用户行：若此前存在未落盘的晚到中间用户行，先按中间边界独立分桶，再为当前新回合全量重置
+                # 输入文本已变化（input_changed）或无显式新用户行：
+                # 结合 USER_INPUT 内容哈希精确区分“上一轮延迟补齐的用户行”与“本轮新用户行”，避免同一用户行被重复消费
+                cand_rows = new_user_rows if had_prev_turn else user_rows
+                curr_turn_user_step: int | None = None
+                inter_steps: list[int] = []
+                if cand_rows:
+                    last_s, last_h = cand_rows[-1]
+                    matches_current = (not last_h or last_h == input_hash) and not (
+                        had_prev_turn
+                        and bool(session.get("userRowPending"))
+                        and not last_h
+                        and isinstance(initial_steps, int)
+                        and last_s < initial_steps
+                    )
+                    if matches_current:
+                        curr_turn_user_step = last_s
+                        inter_steps = [s for s, _ in cand_rows[:-1]] if had_prev_turn else []
+                    else:
+                        curr_turn_user_step = None
+                        inter_steps = [s for s, _ in cand_rows] if had_prev_turn else []
+                user_row_seen = curr_turn_user_step is not None
+
                 archived_any = False
-                if input_changed and had_pending_boundary and has_new_explicit_user:
-                    inter_steps = [
-                        s for s in new_user_steps
-                        if (isinstance(initial_steps, int) and s < initial_steps)
-                        or (not isinstance(initial_steps, int) and type(latest_user_step) is int and s < latest_user_step)
-                    ]
-                    prev_u = None
-                    for idx_u, u_step in enumerate(inter_steps):
+                if input_changed and inter_steps:
+                    idx_start = 0
+                    prev_u: int | None = None
+                    if session.get("userRowPending") and session.get("turnStartStep") is None:
+                        # 首条未消费的异文案用户行正是上一轮延迟落盘的起点行：原地补齐上一轮边界，不重复建空桶
+                        _catchup_pending_user_row(session, config, inter_steps[0])
+                        prev_u = inter_steps[0]
+                        idx_start = 1
+                    for idx_u, u_step in enumerate(inter_steps[idx_start:]):
                         u_seq, u_edit, u_mark_tripped = _resolve_turn_floor(
                             session, u_step, min_init_exclusive=prev_u
                         )
@@ -763,15 +851,13 @@ def _handle_pre_invocation(
                         session["turnStartSeq"] = u_start_seq
                         prev_u = u_step
                         archived_any = True
-                new_start_step = (
-                    latest_user_step if (user_row_seen and type(latest_user_step) is int) else None
-                )
+                new_start_step = curr_turn_user_step
                 new_start_seq = int(session.get("checkSeq") or 0)
                 _reset_turn_state(
                     session,
                     config,
                     directives=directives,
-                    cutoff_step=None,
+                    cutoff_step=curr_turn_user_step,
                     stepless_floor_seq=None,
                     stepless_edit_floor=None,
                     allow_untrip_on_reset=False,
@@ -859,16 +945,11 @@ def _handle_pre_invocation(
             if latest_user_step is not None and (
                 session.get("lastUserInputStep") is None or delayed_user_row_catchup
             ):
-                session["lastUserInputStep"] = latest_user_step
-                session["userRowPending"] = False
                 if delayed_user_row_catchup:
-                    session["turnPendingMarks"] = []
-                    if session.get("turnStartStep") is None:
-                        session["turnStartStep"] = latest_user_step
-                    prior_turns = session.get("priorTurns")
-                    if isinstance(prior_turns, list) and prior_turns and isinstance(prior_turns[-1], dict):
-                        if prior_turns[-1].get("endStep") is None:
-                            prior_turns[-1]["endStep"] = latest_user_step
+                    _catchup_pending_user_row(session, config, latest_user_step)
+                else:
+                    session["lastUserInputStep"] = latest_user_step
+                    session["userRowPending"] = False
                 session_dirty = True
             if model_switched and config.get("hookNoticeMode", "all") != "off":
                 inject_steps.append(
@@ -1133,6 +1214,7 @@ def _handle_pre_tool_use(
                     step=pre_step_int,
                     cmd_hash=pre_cmd_hash,
                     dir_fp=pre_dir_fp,
+                    has_id=bool(tool_call_id),
                 )
                 return anchored or began
 
@@ -1143,7 +1225,11 @@ def _handle_pre_tool_use(
             update_session(
                 conv_id,
                 lambda current: results.register_plain_call(
-                    current, pre_key, step=pre_step_int, cmd_hash=pre_cmd_hash
+                    current,
+                    pre_key,
+                    step=pre_step_int,
+                    cmd_hash=pre_cmd_hash,
+                    has_id=bool(tool_call_id),
                 ),
                 data_dir=data_dir,
             )
@@ -1293,6 +1379,27 @@ def _handle_post_tool_use(
             if is_not_exec and type(r_bound) is int and eff_step == p_bound:
                 eff_step = r_bound
 
+        # 若 PreToolUse 省略了 callId（以匿名步号键登记），而本次回调携带或从日志补出了明确 callId，
+        # 先将唯一匹配的匿名在途记录迁转绑定至 eff_event_key，完整继承原源码版本、执行序号与锁定目录
+        if (
+            tool_name == "run_command"
+            and eff_call_id
+            and eff_event_key
+            and not results.has_open_call(session, eff_event_key, eff_call_id)
+            and not results.has_plain_call(session, eff_event_key, call_id=eff_call_id)
+            and eff_event_key not in session["recentCalls"]
+            and results.lookup_settled_call(session, eff_event_key) is None
+        ):
+            if results.promote_anonymous_open_call(
+                session,
+                target_ekey=eff_event_key,
+                call_id=eff_call_id,
+                steps={s for s in (step_int, eff_step, eff_planner_step) if type(s) is int},
+                cmd_hash=cmd_hash,
+                dir_fp=(raw_dir_fp if has_explicit_cwd else ""),
+            ):
+                changed = True
+
         known_key, known_mpairs, known_label = (
             results.lookup_open_spec(session, eff_event_key, eff_call_id)
             if tool_name == "run_command"
@@ -1351,27 +1458,6 @@ def _handle_post_tool_use(
                 is_terminal_fail=is_terminal_fail,
                 is_check=is_check_cmd,
             ):
-                if is_not_exec and not has_eff_id and has_sibling:
-                    results.remember_cancelled_call(
-                        session,
-                        eff_event_key,
-                        has_id=False,
-                        is_check=is_check_cmd,
-                        step=eff_step,
-                        planner_step=eff_planner_step,
-                        cmd_hash=cmd_hash,
-                        dir_fp=dir_fp,
-                    )
-                    results.close_exhausted_anonymous_batch(
-                        session,
-                        config,
-                        step=eff_step,
-                        planner_step=eff_planner_step,
-                        cmd_hash=cmd_hash,
-                        dir_fp=(dir_fp if (has_explicit_cwd or locked_dir_fp) else ""),
-                    )
-                    session["pauseRetries"] = True
-                    return True
                 return changed
             settled_hit = (
                 results.lookup_settled_call(session, eff_event_key) if tool_name == "run_command" else None
@@ -1466,7 +1552,10 @@ def _handle_post_tool_use(
                     )
                     if type(eff_step) is int:
                         verification.remember_claim(session, eff_step)
-                    session["pauseRetries"] = True
+                    if not results.is_prior_turn_activity(
+                        session, step=eff_step, seq=settled.get("seq")
+                    ):
+                        session["pauseRetries"] = True
                     if not was_tripped and session.get("circuitBreakerTripped"):
                         breaker_triggered = True
                     return True
@@ -1492,9 +1581,14 @@ def _handle_post_tool_use(
                     return True
                 return changed
             if tool_name == "run_command":
-                # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本；
+                # 未预先登记（不在 calls/pendingChecks/pendingReconciles 中）时，无论是否从日志补出 ID，均须以最早关联步号核对所属源码版本；
                 # 仅可识别检查或已登记的在途调用在结果未确认时保持开放，普通命令绝不占用调用身份表
-                inferred_step = None if has_eff_id else step_int
+                step_cands = [s for s in (eff_planner_step, step_int, eff_step) if type(s) is int]
+                inferred_step = (
+                    None
+                    if results.has_open_call(session, eff_event_key, eff_call_id)
+                    else (min(step_cands) if step_cands else None)
+                )
                 is_tracked_cmd = bool(
                     (cmd_text and results.check_parts(cmd_text, config)[0])
                     or results.has_open_call(session, eff_event_key, eff_call_id)
@@ -1582,15 +1676,6 @@ def _handle_post_tool_use(
                     cmd_hash=cmd_hash,
                     dir_fp=dir_fp,
                 )
-                if not has_eff_id:
-                    results.close_exhausted_anonymous_batch(
-                        session,
-                        config,
-                        step=eff_step,
-                        planner_step=eff_planner_step,
-                        cmd_hash=cmd_hash,
-                        dir_fp=(dir_fp if (has_explicit_cwd or locked_dir_fp) else ""),
-                    )
             if tool_name == "run_command" and type(call_seq) is int and call_seq > 0:
                 cancel_key = known_key
                 cancel_members = list(known_members)
@@ -1612,7 +1697,8 @@ def _handle_post_tool_use(
                     )
             if type(eff_matched_step) is int:
                 verification.remember_claim(session, eff_matched_step)
-            session["pauseRetries"] = True
+            if not results.is_prior_turn_activity(session, step=eff_step, seq=call_seq):
+                session["pauseRetries"] = True
             changed = True
             if eff_call_id and eff_call_id in session["pendingBreakerUnlockCallIds"]:
                 session["pendingBreakerUnlockCallIds"].remove(eff_call_id)
@@ -1863,6 +1949,24 @@ def _handle_stop(
         decision_payload = {}
         audit_reason = None
         breaker_triggered = False
+        # 若当前回合的显式 USER_INPUT 行在 Stop 前刚落盘，先补齐本轮边界再回填待对账调用
+        if session.get("userRowPending") and transcript_path is not None:
+            u_rows_stop, _, _ = inspect_wakeup_user_rows(transcript_path)
+            last_u_stop = session.get("lastUserInputStep")
+            last_init_stop = session.get("lastTurnInitialSteps")
+            u_cur_stop = (
+                last_u_stop
+                if type(last_u_stop) is int
+                else (last_init_stop if type(last_init_stop) is int else None)
+            )
+            new_u_rows_stop = (
+                [(s, h) for s, h in u_rows_stop if s > u_cur_stop]
+                if u_cur_stop is not None
+                else u_rows_stop
+            )
+            cur_hash_stop = str(session.get("lastTurnInputHash") or "")
+            if len(new_u_rows_stop) == 1 and (not new_u_rows_stop[0][1] or new_u_rows_stop[0][1] == cur_hash_stop):
+                _catchup_pending_user_row(session, config, new_u_rows_stop[0][0])
         # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
         reconciled, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         pending_confirm_active = bool(session.get("turnPendingConfirm"))
