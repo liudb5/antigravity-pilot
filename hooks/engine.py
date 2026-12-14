@@ -842,6 +842,12 @@ def _handle_pre_invocation(
                 session["userRowPending"] = False
                 if delayed_user_row_catchup:
                     session["turnPendingMarks"] = []
+                    if session.get("turnStartStep") is None:
+                        session["turnStartStep"] = latest_user_step
+                    prior_turns = session.get("priorTurns")
+                    if isinstance(prior_turns, list) and prior_turns and isinstance(prior_turns[-1], dict):
+                        if prior_turns[-1].get("endStep") is None:
+                            prior_turns[-1]["endStep"] = latest_user_step
                 session_dirty = True
             if model_switched and config.get("hookNoticeMode", "all") != "off":
                 inject_steps.append(
@@ -1088,6 +1094,8 @@ def _handle_pre_tool_use(
         pre_key = _call_event_key(tool_call_id, pre_step_int, tool_name, cmd)
         if pre_key and results.check_parts(cmd, config)[0]:
             pre_exec_dir = results.resolve_exec_dir(payload, args)
+            pre_cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
+            pre_dir_fp = results.dir_fingerprint(pre_exec_dir)
 
             def _register_pre(current: dict[str, Any]) -> bool:
                 anchored = results.ensure_scope_anchor(current, payload)
@@ -1101,6 +1109,9 @@ def _handle_pre_tool_use(
                     member_keys=[m[0] for m in member_pairs],
                     label=open_label,
                     member_pairs=member_pairs,
+                    step=pre_step_int,
+                    cmd_hash=pre_cmd_hash,
+                    dir_fp=pre_dir_fp,
                 )
                 return anchored or began
 
@@ -1215,6 +1226,7 @@ def _handle_post_tool_use(
         cmd_hash = fingerprint(cmd_text.strip()) if (tool_name == "run_command" and cmd_text and cmd_text.strip()) else ""
         eff_step = matched_step if type(matched_step) is int else step_int
         dir_fp = results.dir_fingerprint(exec_dir) if tool_name == "run_command" else ""
+        has_explicit_cwd = results.has_explicit_exec_dir(args) if tool_name == "run_command" else True
         is_check_cmd = bool(
             tool_name == "run_command"
             and (known_key or (cmd_text and results.check_parts(cmd_text, config)[0]))
@@ -1226,20 +1238,80 @@ def _handle_post_tool_use(
                 or results.has_plain_call(session, event_key, call_id=tool_call_id)
             )
         )
+        # 省略 callId 时优先从精确结果行或唯一规划行还原原 tool_call_id，
+        # 使子目录/规划步已取消或已结算的同一结果行绝不因省略 ID/Cwd 被重复消费为新通过
+        resolved_cid = ""
+        resolved_ekey = ""
+        if tool_name == "run_command" and not tool_call_id and transcript_path:
+            for cand_s in (matched_step, step_int):
+                if type(cand_s) is int:
+                    resolved_cid = lookup_step_call_id(transcript_path, cand_s, cmd_hash=cmd_hash)
+                    if resolved_cid:
+                        resolved_ekey = fingerprint(resolved_cid)
+                        break
+        is_terminal_fail = bool(
+            tool_name == "run_command"
+            and not in_progress
+            and not is_not_exec
+            and (status == "failed" or error)
+        )
         if event_key:
-            # 按结构化身份拦截已取消/硬拒绝/冲突改判终态（区分不同明确 ID，彻底避免同规划步误伤独立调用）
-            if tool_name == "run_command" and results.is_cancelled_invocation(
-                session,
-                event_key=event_key,
-                has_call_id=bool(tool_call_id),
-                step=eff_step,
-                cmd_hash=cmd_hash,
-                dir_fp=dir_fp,
-                has_open_call_flag=has_open_invocation,
-                is_passed=(not in_progress and not is_not_exec and not error and status == "passed"),
-                is_check=is_check_cmd,
-            ):
-                return changed
+            has_sibling = (
+                results.has_sibling_open_call(
+                    session,
+                    event_key,
+                    step=eff_step,
+                    cmd_hash=cmd_hash,
+                    dir_fp=dir_fp,
+                    check_key=known_key,
+                )
+                if tool_name == "run_command"
+                else False
+            )
+            # 按结构化身份拦截已取消/硬拒绝/冲突改判终态：
+            # 若省略 ID 回调已从精确结果行或唯一规划偏移确证原 tool_call_id，则以该精确 ID 作为权威身份，
+            # 既拦截已取消原调用又避免误伤同规划步其他独立 ID 调用。
+            if tool_name == "run_command":
+                if resolved_ekey:
+                    cancelled_hit = results.is_cancelled_invocation(
+                        session,
+                        event_key=resolved_ekey,
+                        has_call_id=True,
+                        step=eff_step,
+                        planner_step=step_int,
+                        cmd_hash=cmd_hash,
+                        dir_fp=dir_fp,
+                        has_open_call_flag=results.has_open_call(session, resolved_ekey, resolved_cid),
+                        has_sibling_open=results.has_sibling_open_call(
+                            session,
+                            resolved_ekey,
+                            step=eff_step,
+                            cmd_hash=cmd_hash,
+                            dir_fp=dir_fp,
+                        ),
+                        has_explicit_cwd=has_explicit_cwd,
+                        is_passed=(not in_progress and not is_not_exec and not error and status == "passed"),
+                        is_terminal_fail=is_terminal_fail,
+                        is_check=is_check_cmd,
+                    )
+                else:
+                    cancelled_hit = results.is_cancelled_invocation(
+                        session,
+                        event_key=event_key,
+                        has_call_id=bool(tool_call_id),
+                        step=eff_step,
+                        planner_step=step_int,
+                        cmd_hash=cmd_hash,
+                        dir_fp=dir_fp,
+                        has_open_call_flag=has_open_invocation,
+                        has_sibling_open=has_sibling,
+                        has_explicit_cwd=has_explicit_cwd,
+                        is_passed=(not in_progress and not is_not_exec and not error and status == "passed"),
+                        is_terminal_fail=is_terminal_fail,
+                        is_check=is_check_cmd,
+                    )
+                if cancelled_hit:
+                    return changed
             settled_hit = (
                 results.lookup_settled_call(session, event_key) if tool_name == "run_command" else None
             )
@@ -1247,6 +1319,18 @@ def _handle_post_tool_use(
                 tool_name == "run_command"
                 and (is_not_exec or (not in_progress and (status == "failed" or error)))
             )
+            # 非冲突重复回调省略 ID 时，若精确结果行还原的 tool_call_id 已结算且命令指纹兼容（即使原调用位于子目录），立即去重防止跨目录误放行
+            if (
+                tool_name == "run_command"
+                and settled_hit is None
+                and resolved_ekey
+                and not is_conflict_terminal
+            ):
+                cand_settled = results.lookup_settled_call(session, resolved_ekey)
+                if isinstance(cand_settled, dict):
+                    cand_hash = str(cand_settled.get("cmdHash") or "")
+                    if not (cmd_hash and cand_hash and cmd_hash != cand_hash):
+                        settled_hit = cand_settled
             # 三类精准回查：
             # 1) 冲突终态未按 event_key 直接命中（含旧会话升级）；
             # 2) 省略 callId 按步号重投（含成功/失败/取消）；
@@ -1294,6 +1378,18 @@ def _handle_post_tool_use(
                         anon_only=need_anon_reverse,
                         dir_fp=dir_fp,
                     )
+            # 省略 callId 且省略 args.Cwd 的非冲突重复检查回调：若该结果步号已被其他目录的检查消费，绝不冒充当前目录新通过
+            if (
+                tool_name == "run_command"
+                and not tool_call_id
+                and not has_explicit_cwd
+                and not is_conflict_terminal
+                and not has_open_invocation
+                and is_check_cmd
+                and settled_hit is None
+                and results.has_settled_step_any_dir(session, step=eff_step, cmd_hash=cmd_hash)
+            ):
+                return changed
             # 凡在去重窗口内，或能通过 settledCalls/evidenceLog/evidenceFloor/各回合流水/兼容查找定位到已结算记录的调用，
             # 均走冲突撤销/改判或去重忽略路径，绝不再分配新序号
             if event_key in session["recentCalls"] or isinstance(settled_hit, dict):
@@ -1373,6 +1469,8 @@ def _handle_post_tool_use(
                             member_keys=[m[0] for m in t_mpairs] if t_parts else (),
                             label=t_label if t_parts else "",
                             member_pairs=t_mpairs if t_parts else (),
+                            cmd_hash=cmd_hash,
+                            dir_fp=dir_fp,
                         )
                     else:
                         existing_plain = results.find_plain_pending(
@@ -1433,18 +1531,38 @@ def _handle_post_tool_use(
                     cmd_hash=cmd_hash,
                     dir_fp=dir_fp,
                 )
-                # 省略 callId 收到取消但 transcript 精确结果行记录了原 tool_call_id 时，同步关闭并拦截该 ID 防迟到 DONE/0 重放
-                if not tool_call_id and type(eff_step) is int and transcript_path:
-                    row_cid = lookup_step_call_id(transcript_path, eff_step)
-                    if row_cid:
-                        row_ekey = fingerprint(row_cid)
-                        verification.drop_pending_call(session, row_cid, row_ekey)
-                        results.close_call(session, row_ekey)
-                        results.pop_plain_pending(session, call_id=row_cid, event_key=row_ekey, step=eff_step)
-                        results.pop_plain_call(session, row_ekey, step=eff_step, cmd_hash=cmd_hash, has_call_id=True)
+                # 省略 callId 收到取消时：优先从 transcript 精准还原原 tool_call_id，
+                # 若结果行尚未落盘则唯一匹配同 (step, cmdHash, dirFp) 的在途调用，关闭并封锁原 ID（多兄弟时绝不误伤）
+                if not tool_call_id:
+                    linked_cid = resolved_cid
+                    linked_ekey = resolved_ekey
+                    linked_meta: dict[str, Any] | None = None
+                    if not linked_ekey:
+                        c_ckey = known_key
+                        if not c_ckey and cmd_text:
+                            t_ck, _, _, _, t_ps, _ = results.resolve_command_targets(
+                                cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+                            )
+                            if t_ps:
+                                c_ckey = t_ck
+                        linked_meta = results.find_unique_open_call(
+                            session,
+                            step=eff_step,
+                            cmd_hash=cmd_hash,
+                            dir_fp=dir_fp,
+                            check_key=c_ckey,
+                        )
+                        if isinstance(linked_meta, dict):
+                            linked_ekey = str(linked_meta.get("ekey") or "")
+                            linked_cid = str(linked_meta.get("callId") or "")
+                    if linked_ekey and linked_ekey != event_key:
+                        verification.drop_pending_call(session, linked_cid, linked_ekey)
+                        results.close_call(session, linked_ekey)
+                        results.pop_plain_pending(session, call_id=linked_cid, event_key=linked_ekey, step=eff_step)
+                        results.pop_plain_call(session, linked_ekey, step=eff_step, cmd_hash=cmd_hash, has_call_id=True)
                         results.remember_cancelled_call(
                             session,
-                            row_ekey,
+                            linked_ekey,
                             has_id=True,
                             is_check=is_check_cmd,
                             step=eff_step,
@@ -1452,6 +1570,15 @@ def _handle_post_tool_use(
                             cmd_hash=cmd_hash,
                             dir_fp=dir_fp,
                         )
+                        if isinstance(linked_meta, dict) and linked_meta.get("checkKey") and type(linked_meta.get("seq")) is int and linked_meta["seq"] > 0:
+                            verification.cancel_pending_call(
+                                session,
+                                check_key=str(linked_meta["checkKey"]),
+                                member_keys=list(linked_meta.get("memberKeys") or []),
+                                revision=int(linked_meta.get("rev") if type(linked_meta.get("rev")) is int else revision),
+                                seq=linked_meta["seq"],
+                                config=config,
+                            )
             if tool_name == "run_command" and type(call_seq) is int and call_seq > 0:
                 cancel_key = known_key
                 cancel_members = list(known_members)
@@ -1500,6 +1627,7 @@ def _handle_post_tool_use(
                 fallback_members=known_members,
                 fallback_label=known_label,
                 fallback_member_pairs=known_mpairs if known_key else None,
+                unverified_launch=not has_open_invocation,
             )
             return True
         if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
@@ -1647,6 +1775,7 @@ def _handle_post_tool_use(
                 fallback_members=known_members,
                 fallback_label=known_label,
                 fallback_member_pairs=known_mpairs if known_key else None,
+                unverified_launch=not has_open_invocation,
             )
             changed = True
 
