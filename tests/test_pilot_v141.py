@@ -5623,3 +5623,400 @@ class FourteenthRoundAuditRegressionTests(_AuditRegressionBase):
         self.assertNotIn("cmdHash", repaired["plainCallOrder"]["p3"])
         self.assertEqual(len(repaired["priorTurnOutcomes"]), 1)
         self.assertEqual(repaired["priorTurnOutcomes"][0].get("cmdHash"), "h1")
+
+
+class FifteenthRoundAuditRegressionTests(_AuditRegressionBase):
+    """第十五轮复检发现的 9 组回归与边界：同批调用身份隔离、多回合分桶熔断重算、旧会话升级无关失败排除与取消容量保护。"""
+
+    LINT, TEST = "npm run lint", "npm test"
+    PLAIN = "python3 scripts/prepare.py"
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _inv(self, n: int, start: int | None, text: str = "修复接口") -> None:
+        ev = dict(
+            hookEventName="PreInvocation",
+            conversationId=self.cid,
+            cwd=str(self.workspace),
+            transcriptPath=str(self.tp),
+            lastUserInput=text,
+            invocationNum=n,
+        )
+        if start is not None:
+            ev["initialNumSteps"] = start
+        process_hook_event(ev, self.data)
+
+    def _turn(self, step: int, text: str) -> None:
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": step, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": text}],
+        )
+        self._inv(0, step + 1, text)
+
+    def _next_edit_decision(self) -> str:
+        return self.event(
+            "PreToolUse",
+            toolCall={"name": "edit_file", "id": "next-edit", "args": {"Path": str(self.workspace / "app.ts")}},
+        ).get("decision", "")
+
+    def _patch_state(self, **patch) -> dict:
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.update(patch)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return raw
+
+    def test_A_same_batch_same_name_cancel_never_blocks_distinct_id(self):
+        """A 组：同规划步并发两条同名测试，取消一条绝不误杀另一独立 ID（覆盖失败、通过、子目录、延迟与先通过再撤销）。"""
+        for mode in ("cancel", "cancel_child", "cancel_delayed", "cancel_revoked", "cancel_good", "cancel_good_child"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-a-{mode}")
+                good = "good" in mode
+                self._logged(2, self.TEST, 1 if good else 0)
+                one = self._tc(self.TEST, "c4")
+                two = self._tc(self.TEST, "c5")
+                if "child" in mode:
+                    beta = self.workspace / "beta"
+                    beta.mkdir(exist_ok=True)
+                    one["args"]["Cwd"] = str(beta)
+                    two["args"]["Cwd"] = str(self.workspace)
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [one, two]}],
+                )
+                self.assertEqual(self.event("PreToolUse", toolCall=one, stepIdx=3)["decision"], "allow")
+                self.assertEqual(self.event("PreToolUse", toolCall=two, stepIdx=3)["decision"], "allow")
+                if mode == "cancel_revoked":
+                    self._row(4, 0, "c4")
+                    self._post(one, stepIdx=3)
+                self._post(one, stepIdx=3, status="CANCELLED")
+                if mode == "cancel_delayed":
+                    self._post(two, stepIdx=3)
+                    self._row(5, 1, "c5")
+                    self._inv(4, 6)
+                else:
+                    self._row(5, 0 if good else 1, "c5")
+                    self._post(two, stepIdx=3)
+                self._logged(6, self.LINT, 0)
+                stop_dec = self._stop().get("decision")
+                passed = build_verification_report(self.cid, self.data)["passed"]
+                if good:
+                    self.assertIs(passed, True)
+                    self.assertIsNone(stop_dec)
+                else:
+                    self.assertIsNot(passed, True)
+                    self.assertEqual(stop_dec, "continue")
+
+    def test_B_out_of_order_current_turn_preserves_prior_turn_real_breaker(self):
+        """B 组：新轮乱序成功重放绝不解除旧轮真实三次失败熔断，旧轮仅两次失败时放行编辑。"""
+        for mode in ("reverse", "explicit_reverse", "reverse_plain", "two"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-b-{mode}")
+                later = self.PLAIN if "plain" in mode else self.TEST
+                explicit = "explicit" in mode
+                self._logged(2, self.TEST, 1)
+                self._logged(3, self.TEST, 1)
+                self._pre(self._tc(self.TEST, "c4"))
+                self._turn(5, "新任务")
+                self._pre(self._tc(later, "c6"))
+                self._pre(self._tc(later, "c7"))
+
+                def settle(step: int, cmd: str, code: int) -> None:
+                    tc = self._tc(cmd, f"c{step}")
+                    if explicit:
+                        self._post(tc, stepIdx=step, status="DONE" if code == 0 else "FAILED", exitCode=code)
+                    else:
+                        self._row(step, code, f"c{step}")
+                        self._post(tc, stepIdx=step)
+
+                settle(7, later, 0)
+                settle(4, self.TEST, 0 if mode == "two" else 1)
+                settle(6, later, 0)
+                self._stop()
+                if mode == "two":
+                    self.assertFalse(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "allow")
+                else:
+                    self.assertTrue(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "force_ask")
+
+    def test_C_late_prior_turn_pass_untrips_false_breaker_and_clears_stale_count(self):
+        """C 组：旧轮中间成功迟到应纠正乱序假熔断（含切轮前已误锁再切轮后补齐时清空展示用残余计数）；全败保持锁定。"""
+        for mode in ("late", "late_explicit", "allfail_late", "pre_turn_trip_then_late_pass"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-c-{mode}")
+                explicit = "explicit" in mode
+                for i in range(2, 6):
+                    self._pre(self._tc(self.TEST, f"c{i}"))
+
+                def settle(step: int, code: int) -> None:
+                    tc = self._tc(self.TEST, f"c{step}")
+                    if explicit:
+                        self._post(tc, stepIdx=step, status="DONE" if code == 0 else "FAILED", exitCode=code)
+                    else:
+                        self._row(step, code, f"c{step}")
+                        self._post(tc, stepIdx=step)
+
+                if mode == "pre_turn_trip_then_late_pass":
+                    for i in (2, 4, 5):
+                        settle(i, 1)
+                    self.assertTrue(self.state()["circuitBreakerTripped"])
+                    self._turn(6, "新任务")
+                    settle(3, 0)
+                    self.assertFalse(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self.state()["consecutiveCmdFailures"], 0)
+                    self.assertEqual(self._next_edit_decision(), "allow")
+                    continue
+
+                self._turn(6, "新任务")
+                for i in (2, 4, 5, 3):
+                    settle(i, 0 if (i == 3 and mode != "allfail_late") else 1)
+                self._stop()
+                if mode == "allfail_late":
+                    self.assertTrue(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "force_ask")
+                else:
+                    self.assertFalse(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "allow")
+
+    def test_D_three_turns_isolate_failures_and_preserve_earliest_turn(self):
+        """D 组：跨三回合迟到失败按边界精准回落所属旧回合桶，不跨轮合并误熔断，也不丢弃最早回合历史而漏熔断。"""
+        for mode in ("mixed", "mixed_plain", "mixed_explicit", "real", "real_empty", "real_plain", "real_explicit"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-d-{mode}")
+                is_real = mode.startswith("real")
+                cmd = self.PLAIN if "plain" in mode else self.TEST
+                if is_real:
+                    self._logged(2, cmd, 1)
+                    self._logged(3, cmd, 2)
+                self._pre(self._tc(cmd, "c4"))
+                self._turn(5, "第二轮任务")
+                if is_real:
+                    if mode != "real_empty":
+                        self._logged(6, cmd, 0)
+                else:
+                    self._logged(6, cmd, 1)
+                    self._logged(7, cmd, 2)
+                self._turn(8, "第三轮任务")
+                tc4 = self._tc(cmd, "c4")
+                if "explicit" in mode:
+                    self._post(tc4, stepIdx=4, status="FAILED", exitCode=3)
+                else:
+                    self._row(4, 3, "c4")
+                    self._post(tc4, stepIdx=4)
+                self._stop()
+                if is_real:
+                    self.assertTrue(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "force_ask")
+                else:
+                    self.assertFalse(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "allow")
+
+    def test_E_cross_turn_revoke_pass_recomputes_prior_turn_breaker(self):
+        """E 组：切轮后撤销旧轮中间通过（测试或普通命令、已结或后到失败）同步移除旧桶记录并重算触发熔断。"""
+        for mode in ("late", "pending", "plain", "plain_pending", "keep", "plain_keep"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-e-{mode}")
+                cmd = self.PLAIN if "plain" in mode else self.TEST
+                self._logged(2, cmd, 1)
+                self._logged(3, cmd, 2)
+                self._logged(4, cmd, 0)
+                if "pending" in mode:
+                    self._pre(self._tc(cmd, "c5"))
+                else:
+                    self._logged(5, cmd, 3)
+                self._turn(6, "新任务")
+                if "keep" not in mode:
+                    self._post(self._tc(cmd, "c4"), stepIdx=4, status="CANCELLED")
+                if "pending" in mode:
+                    self._row(5, 3, "c5")
+                    self._post(self._tc(cmd, "c5"), stepIdx=5)
+                self._stop()
+                if "keep" in mode:
+                    self.assertFalse(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "allow")
+                else:
+                    self.assertTrue(self.state()["circuitBreakerTripped"])
+                    self.assertEqual(self._next_edit_decision(), "force_ask")
+
+    def test_F_legacy_omit_id_cancel_ignores_unrelated_failure(self):
+        """F 组：旧会话升级后省略 ID 取消 step 4/2，即使 step 5 存在无关普通命令或 lint 失败仍精准撤销目标记录。"""
+        for extra_tag, extra_cmd, cancel_step in (("plain", self.PLAIN, 4), ("lint", self.LINT, 4), ("plain", self.PLAIN, 2)):
+            with self.subTest(extra=extra_tag, step=cancel_step):
+                self._reset_case(f"r15-f-{extra_tag}-{cancel_step}")
+                self._logged(2, self.TEST, 0)
+                self._logged(3, self.TEST, 1)
+                self._logged(4, self.TEST, 0)
+                self._logged(5, extra_cmd, 2)
+                self._turn(6, "下一项工作")
+                raw = self.state()
+                for rec in raw["evidenceLog"]:
+                    rec.pop("step", None)
+                settled = {k: {fk: fv for fk, fv in v.items() if fk != "step"} for k, v in raw["settledCalls"].items()}
+                self._patch_state(
+                    evidenceLog=raw["evidenceLog"],
+                    settledCalls=settled,
+                    claimedSteps=sorted(set(raw["claimedSteps"]) | {2, 3, 4, 5}),
+                )
+                self._post(self._tc(self.TEST, None), stepIdx=cancel_step, status="CANCELLED")
+                self._logged(7, self.LINT, 0)
+                passed = build_verification_report(self.cid, self.data)["passed"]
+                if cancel_step == 4:
+                    self.assertIsNot(passed, True)
+                else:
+                    self.assertIs(passed, True)
+
+    def test_G_legacy_evicted_settled_excludes_unrelated_failure_and_guards_true_ambiguity(self):
+        """G 组：旧会话滚动挤出原摘要后，排除已知无关失败精准区分 step 4 与 step 2；信息物理不可区分时保守降级。"""
+        from core import verification as _ver  # noqa: PLC0415
+
+        for mode in ("bad_plain", "bad_lint", "bad_old", "true_ambiguity"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-g-{mode}")
+                self._logged(2, self.TEST, 0)
+                self._logged(3, self.TEST, 1)
+                self._logged(4, self.TEST, 0)
+                if mode == "bad_lint":
+                    self._logged(5, self.LINT, 2)
+                elif mode == "true_ambiguity":
+                    # 无 settledCalls 归属且退出码同为 1：信息物理不可区分，必须保守降级绝不放行
+                    self._row(5, 1, "c5")
+                else:
+                    self._logged(5, self.PLAIN, 2)
+                raw = self.state()
+                for rec in raw["evidenceLog"]:
+                    rec.pop("ekey", None)
+                    rec.pop("step", None)
+                kept_settled = {}
+                if mode != "true_ambiguity":
+                    # 模拟 1fc7878 挤出 c2..c4 但保留 c5（非 npm test）
+                    c5_key = fingerprint("c5")
+                    kept_settled[c5_key] = {
+                        "rev": 1, "seq": 4, "ok": False,
+                        "key": _ver.identity(self.LINT) if mode == "bad_lint" else "",
+                        "members": [], "label": "",
+                    }
+                self._patch_state(
+                    recentCalls=[],
+                    settledCalls=kept_settled,
+                    outcomeLog=[],
+                    priorTurns=[],
+                    evidenceLog=raw["evidenceLog"],
+                    claimedSteps=list(range(5, 133)),
+                )
+                cancel_step = 2 if mode == "bad_old" else 4
+                self._post(self._tc(self.TEST, f"c{cancel_step}"), stepIdx=cancel_step, status="CANCELLED")
+                self._logged(133, self.LINT, 0)
+                stop_dec = self._stop().get("decision")
+                passed = build_verification_report(self.cid, self.data)["passed"]
+                if mode == "bad_old":
+                    self.assertIs(passed, True)
+                    self.assertIsNone(stop_dec)
+                else:
+                    self.assertIsNot(passed, True)
+                    self.assertEqual(stop_dec, "continue")
+
+    def test_H_anon_fail_then_id_success_and_omit_cancel_blocked(self):
+        """H 组：无 ID 失败后同一步补发 ID 成功必须拦截；有 ID Pre 后省略 ID 取消同步封锁原 ID；新步重跑正常通过。"""
+        for mode in ("anonpre", "preless", "omit_cancel", "rerun"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r15-h-{mode}")
+                if mode == "anonpre":
+                    self.assertEqual(self.event("PreToolUse", toolCall=self._tc(self.TEST, None), stepIdx=2)["decision"], "allow")
+                elif mode in ("omit_cancel", "rerun"):
+                    self.assertEqual(self.event("PreToolUse", toolCall=self._tc(self.TEST, "c2"), stepIdx=2)["decision"], "allow")
+                self._row(2, 1, "c2")
+                if mode == "omit_cancel":
+                    self._post(self._tc(self.TEST, None), stepIdx=2, status="CANCELLED")
+                    self._post(self._tc(self.TEST, "c2"), stepIdx=2, status="DONE", exitCode=0)
+                else:
+                    self._post(self._tc(self.TEST, None), stepIdx=2, status="FAILED", exitCode=1)
+                    if mode == "rerun":
+                        self._logged(3, self.TEST, 0)
+                    else:
+                        self._post(self._tc(self.TEST, "c2"), stepIdx=2, status="DONE", exitCode=0)
+                self._logged(4, self.LINT, 0)
+                stop_dec = self._stop().get("decision")
+                passed = build_verification_report(self.cid, self.data)["passed"]
+                if mode == "rerun":
+                    self.assertIs(passed, True)
+                    self.assertIsNone(stop_dec)
+                else:
+                    self.assertIsNot(passed, True)
+                    self.assertEqual(stop_dec, "continue")
+
+    def test_I_cancelled_check_capacity_protection_overflow_guard_and_state_sanitization(self):
+        """I 组：128+ 次普通命令取消永不挤出检查取消；260 次检查取消溢出时保守阻断无 Pre 旧步成功并放行真重跑；新状态字段净化与迁移。"""
+        for anon_replay in (False, True):
+            with self.subTest(case="plain_cancels_never_evict_check", anon=anon_replay):
+                self._reset_case(f"r15-i-plain-{int(anon_replay)}")
+                self._logged(2, self.TEST, 1)
+                self._pre(self._tc(self.TEST, "c3"))
+                self._post(self._tc(self.TEST, "c3"), stepIdx=3, status="CANCELLED")
+                for i in range(4, 132):
+                    self._pre(self._tc(self.PLAIN, f"c{i}"))
+                    self._post(self._tc(self.PLAIN, f"c{i}"), stepIdx=i, status="CANCELLED")
+                self._post(self._tc(self.TEST, None if anon_replay else "c3"), stepIdx=3, status="DONE", exitCode=0)
+                self._logged(134, self.LINT, 0)
+                self.assertEqual(self._stop().get("decision"), "continue")
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+
+        # 检查取消池 260 次真正溢出：无 PreToolUse 的旧步迟到成功被保守拦截，带 PreToolUse 的真实重跑放行
+        self._reset_case("r15-i-check-overflow")
+        self._logged(2, self.TEST, 1)
+        self._pre(self._tc(self.TEST, "c3"))
+        self._post(self._tc(self.TEST, "c3"), stepIdx=3, status="CANCELLED")
+        for i in range(4, 265):
+            self._pre(self._tc(self.LINT, f"c{i}"))
+            self._post(self._tc(self.LINT, f"c{i}"), stepIdx=i, status="CANCELLED")
+        self.assertTrue(self.state()["cancelledCheckOverflow"])
+        self._post(self._tc(self.TEST, "c3"), stepIdx=3, status="DONE", exitCode=0)
+        self._logged(266, self.LINT, 0)
+        self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+        self._logged(267, self.TEST, 0)
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+        # 新状态字段净化与第十四轮平滑迁移（仅 priorTurnOutcomes 无 priorTurns 时自动建桶且不触发 stateRecovered）
+        self._reset_case("r15-i-migrate")
+        sample_rec = {
+            "rev": 1, "seq": 2, "ok": False, "key": "k", "kind": "command",
+            "test": False, "dirty": False, "ckey": "", "mkeys": [], "step": 2,
+        }
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.pop("priorTurns", None)
+        raw.pop("cancelledEntries", None)
+        raw.pop("cancelledCheckOverflow", None)
+        raw.pop("cancelledEvictedMaxStep", None)
+        raw.pop("outcomeTrimmed", None)
+        raw.pop("breakerSticky", None)
+        raw["priorTurnOutcomes"] = [sample_rec]
+        raw["turnStartStep"] = 5
+        raw["turnStartSeq"] = 2
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        migrated = load_session(self.cid, self.data)
+        self.assertFalse(migrated["stateRecovered"])
+        self.assertEqual(len(migrated["priorTurns"]), 1)
+        self.assertEqual(len(migrated["priorTurns"][0]["outcomes"]), 1)
+
+        self._patch_state(
+            cancelledEvictedMaxStep="bad",
+            cancelledEntries=[
+                {"ekey": "ek-good", "hasId": True, "isCheck": True, "step": 3, "cmdHash": "h1", "dirFp": "d1"},
+                {"ekey": "", "hasId": "bad"},
+            ],
+            priorTurns=[
+                {"startStep": 0, "endStep": 5, "startSeq": 0, "endSeq": 2, "outcomes": [sample_rec], "trimmed": False, "tripped": False},
+                {"startStep": "bad", "endStep": 5},
+            ],
+        )
+        repaired = load_session(self.cid, self.data)
+        self.assertTrue(repaired["stateRecovered"])
+        self.assertIsNone(repaired["cancelledEvictedMaxStep"])
+        self.assertEqual(len(repaired["cancelledEntries"]), 1)
+        self.assertEqual(repaired["cancelledEntries"][0]["ekey"], "ek-good")
+        self.assertEqual(len(repaired["priorTurns"]), 1)
