@@ -490,14 +490,14 @@ def _handle_pre_invocation(
             and has_new_explicit_user
             and continuing_same_turn
         )
-        # 歧义回合延迟确认：有 transcript 时，同文案 + 调用序号重启 + 日志既无新 USER_INPUT 也无新 SYSTEM_MESSAGE，
-        # 无法区分后台唤醒通知晚落盘与同文案新回合用户行晚落盘，先保留编辑并标记待后续事件确认。
+        # 歧义回合延迟确认：有 transcript 时，同文案 + 调用序号重启 + 尚无新 USER_INPUT，
+        # 无论日志尾部是否已有无关任务完成通知，都无法排除同文案新回合用户行晚落盘，
+        # 先保留旧轮编辑并记录起点水位，待晚到用户行或 Stop 核对。
         ambiguous_restart = (
             bool(user_input)
             and not input_changed
             and not has_new_explicit_user
             and invocation_restarted
-            and not is_system_wakeup_now
             and transcript_path is not None
         )
         # 显式 USER_INPUT 步号推进必定是新回合（不受后续系统通知干扰）；
@@ -624,9 +624,11 @@ def _handle_pre_invocation(
             if ambiguous_restart:
                 if not session.get("turnPendingConfirm"):
                     session["turnPendingConfirm"] = True
-                    # 记录歧义重启时的调用与编辑序号水位，确认为新回合后据此保留无步号的本回合结算与编辑
-                    session["turnPendingSeq"] = int(session.get("checkSeq") or 0)
-                    session["turnPendingEditSeq"] = int(session.get("editSeq") or 0)
+                    # 仅在尚未为本轮记录等待用户行的原起点时初始化水位；
+                    # 若 userRowPending 已为 True（新文案回合二次重启），保留原起点绝不覆写本轮已发生的无步号编辑与失败
+                    if not session.get("userRowPending"):
+                        session["turnPendingSeq"] = int(session.get("checkSeq") or 0)
+                        session["turnPendingEditSeq"] = int(session.get("editSeq") or 0)
                     session_dirty = True
             # 系统唤醒通知不再提前结束待确认：无关任务通知可能先于晚到用户行落盘，
             # 保留待确认状态交由后续用户行或 Stop 核对（Stop 无新用户行时视为同一回合并清除）
@@ -986,14 +988,13 @@ def _handle_post_tool_use(
         known_members = [m[0] for m in known_mpairs]
         if event_key:
             settled_hit = (
-                (session.get("settledCalls") or {}).get(event_key) if tool_name == "run_command" else None
+                results.lookup_settled_call(session, event_key) if tool_name == "run_command" else None
             )
-            # 已认证通过且仍保留结算摘要的调用，即使已滚出 recentCalls 去重窗口，也必须走撤回分支
-            if event_key in session["recentCalls"] or (
-                isinstance(settled_hit, dict) and settled_hit.get("ok") is True
-            ):
+            # 凡在去重窗口内，或能通过 settledCalls/evidenceLog/evidenceFloor 定位到已结算记录的调用（含已取消/已改判失败），
+            # 均走冲突撤销/改判或去重忽略路径，绝不再分配新序号
+            if event_key in session["recentCalls"] or isinstance(settled_hit, dict):
                 # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
-                settled = (session.get("settledCalls") or {}).get(event_key) if tool_name == "run_command" else None
+                settled = settled_hit if isinstance(settled_hit, dict) else None
                 if not (isinstance(settled, dict) and settled.get("ok") is True):
                     return changed
                 if is_not_exec:
@@ -1030,6 +1031,61 @@ def _handle_post_tool_use(
                         breaker_triggered = True
                     return True
                 return changed
+            # 旧会话升级兼容：升级前已滚出 recentCalls/settledCalls 且无 ekey 的通过调用，按精确步号与检查键识别冲突终态
+            if (
+                tool_name == "run_command"
+                and (is_not_exec or (not in_progress and (status == "failed" or error)))
+                and type(step_int) is int
+                and cmd_text
+                and not results.has_open_call(session, event_key, tool_call_id)
+            ):
+                l_key, l_label, l_mpairs, _, l_parts, _ = results.resolve_command_targets(
+                    cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+                )
+                legacy_hit = (
+                    results.lookup_legacy_passed_by_step(
+                        session,
+                        step=step_int,
+                        check_key=l_key,
+                        member_keys=[m[0] for m in l_mpairs],
+                        label=l_label,
+                        event_key=event_key,
+                    )
+                    if l_parts
+                    else None
+                )
+                if isinstance(legacy_hit, dict):
+                    if is_not_exec:
+                        results.revoke_passed_call(
+                            session,
+                            config,
+                            event_key=event_key,
+                            settled=legacy_hit,
+                            cmd=cmd_text,
+                            remove_outcome=True,
+                            exec_dir=exec_dir,
+                            anchor_fp=anchor_fp,
+                        )
+                        verification.remember_claim(session, step_int)
+                        session["pauseRetries"] = True
+                        return True
+                    was_tripped = bool(session.get("circuitBreakerTripped"))
+                    results.override_settled_failure(
+                        session,
+                        config,
+                        event_key=event_key,
+                        settled=legacy_hit,
+                        cmd=cmd_text,
+                        error=error,
+                        code=code,
+                        readonly=is_readonly_shell_command(cmd_text),
+                        claimed_step=step_int,
+                        exec_dir=exec_dir,
+                        anchor_fp=anchor_fp,
+                    )
+                    if not was_tripped and session.get("circuitBreakerTripped"):
+                        breaker_triggered = True
+                    return True
             if tool_name == "run_command":
                 # 无调用 ID 且未预先登记时，用步号结合修改水位核对所属源码版本；
                 # 仅可识别检查或已登记的在途调用在结果未确认时保持开放，普通命令绝不占用调用身份表
@@ -1344,7 +1400,7 @@ def _handle_stop(
         reconciled, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         pending_confirm_active = bool(session.get("turnPendingConfirm"))
         if pending_confirm_active:
-            latest_u, has_sys_notice, latest_sys = inspect_wakeup_steps(transcript_path)
+            latest_u, _, _ = inspect_wakeup_steps(transcript_path)
             last_u = session.get("lastUserInputStep")
             last_init = session.get("lastTurnInitialSteps")
             has_late_user = (
@@ -1353,11 +1409,6 @@ def _handle_stop(
                     (type(last_u) is int and latest_u > last_u)
                     or (last_u is None and type(last_init) is int and latest_u > last_init)
                 )
-            )
-            has_sys_wakeup = has_sys_notice and (
-                latest_sys is None
-                or not isinstance(last_init, int)
-                or latest_sys > last_init
             )
             if has_late_user:
                 session["turnPendingConfirm"] = False
@@ -1370,10 +1421,6 @@ def _handle_stop(
                     stepless_floor_seq=int(session.get("turnPendingSeq") or 0),
                     stepless_edit_floor=int(session.get("turnPendingEditSeq") or 0),
                 )
-            elif has_sys_wakeup:
-                session["turnPendingConfirm"] = False
-                pending_confirm_active = False
-                reconciled = True
         overrides = session.get("turnOverrides") or {}
 
         def allow_stop() -> bool:
