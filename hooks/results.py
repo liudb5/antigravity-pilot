@@ -94,6 +94,17 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
             session["scopeAnchor"] = fingerprint(ws_root)
             session["scopeAnchorSource"] = "ws"
             return True
+        if source == "" and ws_root and not has_evidence:
+            # 旧版本会话只保存锚点指纹、未记录来源（可能来自首次子目录 cwd）。
+            # 仅当尚无检查证据且宿主给出唯一明确的工作区根时迁移为 "ws"；多根工作区存在歧义时保持原锚点不盲目覆盖。
+            distinct_roots = {
+                _norm_abs_dir(item) for item in ws_paths
+                if isinstance(item, str) and item.strip() and _norm_abs_dir(item)
+            } if isinstance(ws_paths, list) else set()
+            if len(distinct_roots) == 1:
+                session["scopeAnchor"] = fingerprint(ws_root)
+                session["scopeAnchorSource"] = "ws"
+                return True
         return False
     if ws_root:
         session["scopeAnchor"] = fingerprint(ws_root)
@@ -678,6 +689,32 @@ def _settled_calls(session: dict) -> dict[str, dict[str, Any]]:
     return settled
 
 
+def _settled_victim(session: dict, settled: dict[str, Any]) -> str:
+    """结算摘要满载时选择淘汰项：优先无检查键或失败的记录，其次已不再作为任何检查行通过依据的记录，最后才按先进先出。
+
+    仍支撑通过结论的调用必须可定位，否则迟到的 CANCELLED/FAILED 无法撤回认证（大量普通命令不应挤掉它）。
+    """
+    checks = session.get("checks") or {}
+
+    def supports_pass(info: Any) -> bool:
+        if not isinstance(info, dict) or info.get("ok") is not True or not info.get("key"):
+            return False
+        for k in [info.get("key"), *(info.get("members") or [])]:
+            row = checks.get(k) if isinstance(k, str) else None
+            if (isinstance(row, dict) and row.get("status") == "passed"
+                    and row.get("seq") == info.get("seq") and row.get("revision") == info.get("rev")):
+                return True
+        return False
+
+    for k, info in settled.items():
+        if not isinstance(info, dict) or not info.get("key") or info.get("ok") is not True:
+            return k
+    for k, info in settled.items():
+        if not supports_pass(info):
+            return k
+    return next(iter(settled))
+
+
 def remember_settled(
     session: dict,
     event_key: str,
@@ -694,7 +731,7 @@ def remember_settled(
         return
     settled = _settled_calls(session)
     if event_key not in settled and len(settled) >= 128:
-        settled.pop(next(iter(settled)))
+        settled.pop(_settled_victim(session, settled))
     settled[event_key] = {
         "rev": revision,
         "seq": seq,

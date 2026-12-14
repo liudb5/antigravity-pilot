@@ -125,6 +125,11 @@ DEFAULT_SESSION: dict[str, Any] = {
     "turnPendingConfirm": False,
     # 进入歧义待确认状态时的调用序号水位：确认新回合后，序号更大的无步号结算视为本回合
     "turnPendingSeq": 0,
+    # 同一起点的编辑序号水位：确认新回合后，编辑序号更大的无步号编辑视为本回合
+    "turnPendingEditSeq": 0,
+    # 会话内单调递增的无步号编辑序号，以及本回合无步号编辑的序号映射（安全路径或 "__hidden__" -> editSeq，最多 64 条）
+    "editSeq": 0,
+    "turnEditOrder": {},
     # 本回合每次源码修改对应的最近编辑步号（安全路径或 "__hidden__" -> stepIdx，最多 64 条），供晚落盘回溯重置
     "turnEditSteps": {},
     "sessionPredictionsOverride": None,
@@ -412,6 +417,22 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["stateRecovered"] = True
     if session.get("turnPendingSeq", 0) < 0:
         session["turnPendingSeq"] = 0
+        session["stateRecovered"] = True
+    for counter_key in ("turnPendingEditSeq", "editSeq"):
+        if session.get(counter_key, 0) < 0:
+            session[counter_key] = 0
+            session["stateRecovered"] = True
+    raw_order = session.get("turnEditOrder")
+    if isinstance(raw_order, dict):
+        clean_order = {
+            k: v for k, v in raw_order.items()
+            if isinstance(k, str) and k and type(v) is int and v >= 0 and (k == "__hidden__" or safe_path(k))
+        }
+        if len(clean_order) != len(raw_order):
+            session["stateRecovered"] = True
+        session["turnEditOrder"] = dict(sorted(clean_order.items(), key=lambda kv: kv[1])[-64:])
+    else:
+        session["turnEditOrder"] = {}
         session["stateRecovered"] = True
     raw_evicted = session.get("evictedCalls")
     if isinstance(raw_evicted, list):

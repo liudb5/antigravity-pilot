@@ -534,6 +534,12 @@ def _superseded(
             c_rev == revision and type(c_seq) is int and c_seq != ignore_seq and c_seq > seq
         ):
             return True
+    # 账本外水位（含被撤销后降级的 unknown）同样是顺序下界：更早的迟到结果不得覆盖它
+    ent = (session.get("evidenceFloor") or {}).get(key)
+    if isinstance(ent, dict) and type(ent.get("rev")) is int and type(ent.get("seq")) is int:
+        f_rev, f_seq = ent["rev"], ent["seq"]
+        if f_rev > revision or (f_rev == revision and f_seq != ignore_seq and f_seq > seq):
+            return True
     return newer_pending_covers(session, key, seq)
 
 
@@ -816,6 +822,7 @@ def _recompute_keys(
     revoked_seq: int | None = None,
     ledger_complete: bool = False,
     fallback_labels: dict[str, str] | None = None,
+    revoked_key: str = "",
 ) -> None:
     """撤销或改判后，基于证据账本按 (rev, seq) 全序重算受影响检查键（组合键 ∪ 成员键）的最终状态与通过水位。"""
     checks = session["checks"]
@@ -911,6 +918,18 @@ def _recompute_keys(
                 else:
                     # 账本满载或旧会话缺历史时保守退化为 unknown(seq=0)，绝不恢复通过且不阻挡迟到有效结果
                     old.update(exitCode=None, status="unknown", seq=0)
+            elif old is None and not ledger_complete and revoked_key and key == revoked_key:
+                # 被撤销的整组通过曾移除组合行，而历史不完整无法找回原组合证据：
+                # 保留组合键的阻塞 unknown，直至同目录整组重跑有效通过（分别补跑成员不能解除）
+                if _reserve_slot(session, key):
+                    checks[key] = {
+                        "name": command_label(str((fallback_labels or {}).get(key) or ""))
+                        or command_label(str((session.get("requiredChecks") or {}).get(key) or "")),
+                        "revision": revoked_rev if type(revoked_rev) is int else cur_rev,
+                        "exitCode": None,
+                        "status": "unknown",
+                        "seq": 0,
+                    }
             continue
 
         w_kind = winner["kind"]
@@ -1095,6 +1114,7 @@ def revoke_pass(
         revoked_seq=seq,
         ledger_complete=(found or tainted) and _history_intact(session),
         fallback_labels={check_key: label} if label else None,
+        revoked_key=check_key if member_keys else "",
     )
     _sync_verdict(session)
 
