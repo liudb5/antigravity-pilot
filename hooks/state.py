@@ -113,6 +113,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "recentCalls": [],
     # 已取消、被硬拒绝或冲突改判的调用键（最多 256 条，向后兼容旧版去重列表）
     "cancelledCalls": [],
+    # 旧版（含经中间版本升级）cancelledCalls 是否已完整补迁入受检查池保护的 legacy 结构化条目
+    "cancelledCallsMigrated": False,
     # 结构化终态取消/拒执行记录（含 hasId/isCheck/step/cmdHash/dirFp，区分独立 ID 与匿名调用，检查取消优先保留）
     "cancelledEntries": [],
     # 检查取消记录是否发生过容量溢出，以及被淘汰检查取消的最大步号（溢出时保守阻断无 PreToolUse 迟到成功）
@@ -531,6 +533,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["stateRecovered"] = True
     raw_c_entries = session.get("cancelledEntries")
     had_raw_c_entries = "cancelledEntries" in data and isinstance(data.get("cancelledEntries"), list)
+    had_migrated_flag = data.get("cancelledCallsMigrated") is True
     if isinstance(raw_c_entries, list):
         clean_c_entries: list[dict[str, Any]] = []
         for item in raw_c_entries:
@@ -540,6 +543,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 and type(item.get("hasId", True)) is bool
                 and type(item.get("isCheck", False)) is bool
                 and type(item.get("legacy", False)) is bool
+                and (item.get("count") is None or (type(item.get("count")) is int and item["count"] >= 1))
                 and (item.get("step") is None or type(item.get("step")) is int)
                 and (item.get("plannerStep") is None or type(item.get("plannerStep")) is int)
                 and isinstance(item.get("cmdHash", ""), str) and len(item.get("cmdHash", "")) <= 64
@@ -552,6 +556,8 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 }
                 if item.get("legacy") is True:
                     ce["legacy"] = True
+                if type(item.get("count")) is int and item["count"] > 1:
+                    ce["count"] = item["count"]
                 if type(item.get("step")) is int:
                     ce["step"] = item["step"]
                 if type(item.get("plannerStep")) is int:
@@ -563,14 +569,15 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 clean_c_entries.append(ce)
             else:
                 session["stateRecovered"] = True
-        if not had_raw_c_entries and session["cancelledCalls"]:
-            # 从第十四轮及更早版本平滑迁移：将旧版 cancelledCalls 键迁入受检查池优先保护的 legacy 条目，
-            # 避免升级后经历 256+ 次普通命令取消将旧版取消键挤出
+        if (not had_raw_c_entries or not had_migrated_flag) and session["cancelledCalls"]:
+            # 从第十四轮及更早版本（含经过未打标中间版本 045161b 升级）平滑幂等迁移：
+            # 将所有尚未进入 cancelledEntries 的旧版 cancelledCalls 键迁入受检查池优先保护的 legacy 条目
             existing_eks = {e["ekey"] for e in clean_c_entries}
             for ck in session["cancelledCalls"]:
                 if ck not in existing_eks:
                     clean_c_entries.append({"ekey": ck, "hasId": True, "isCheck": True, "legacy": True})
                     existing_eks.add(ck)
+        session["cancelledCallsMigrated"] = True
         if len(clean_c_entries) > MAX_CANCELLED_ENTRIES:
             checks_only = [e for e in clean_c_entries if e.get("isCheck")]
             plains_only = [e for e in clean_c_entries if not e.get("isCheck")]
@@ -688,8 +695,9 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             if not isinstance(item, dict) or not isinstance(item.get("files"), list):
                 session["stateRecovered"] = True
                 continue
+            raw_level = item.get("level")
             clean = {"files": item["files"],
-                     "level": "unknown" if item.get("level") == "unknown" else "review"}
+                     "level": raw_level if raw_level in ("loss", "review", "unknown") else "review"}
             for field in ("addedSkip", "droppedAssert", "removedTests", "changedExpectations"):
                 count = item.get(field, 0)
                 if type(count) is not int or count < 0:

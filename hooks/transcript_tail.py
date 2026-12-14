@@ -513,16 +513,25 @@ def inspect_wakeup_context(path: Path | None) -> tuple[int | None, bool]:
     return latest_user_step, has_system_msg
 
 
-def lookup_step_call_id(path: Path | None, step: int | None, *, cmd_hash: str = "") -> str:
-    """只读查找 transcript.jsonl 尾部窗口中指定步号对应的 tool_call_id。
+def lookup_step_call_info(
+    path: Path | None,
+    step: int | None,
+    *,
+    cmd_hash: str = "",
+    not_executed_only: bool = False,
+) -> tuple[str, int | None]:
+    """只读查找 transcript.jsonl 尾部窗口中指定步号对应的 (tool_call_id, 关联结果步号)。
 
-    优先读取精确结果行（step_index == step）的 tool_call_id；若未命中再结合 PLANNER_RESPONSE
-    按唯一命令指纹（step 为规划步）或按偏移量（p_step + 1 + offset == step，且校验 cmd_hash）精准还原，
-    绝不盲配同规划步多条同名调用。
+    优先读取精确结果行（step_index == step）的 tool_call_id；若未命中再结合 PLANNER_RESPONSE：
+    1) step 为规划步且唯一匹配 cmd_hash 时返回该调用 ID 及规划偏移结果步号；
+    2) not_executed_only=True 且同规划步存在多条同名调用时，若尾部结果行中仅唯一一条处于未执行终态（CANCELLED 等），精准返回其 ID 与结果步号；
+    3) step 为结果步号（p_step + 1 + offset == step，且校验 cmd_hash）时精准还原对应规划调用 ID。
     """
     if not path or type(step) is not int:
-        return ""
+        return "", None
     planners: list[dict[str, Any]] = []
+    result_by_cid: dict[str, tuple[int | None, str]] = {}
+    result_by_step: dict[int, tuple[str, str]] = {}
     for rec in _iter_tail_records(path):
         rec_type = str(rec.get("type") or "").upper()
         if rec_type == "PLANNER_RESPONSE":
@@ -530,11 +539,16 @@ def lookup_step_call_id(path: Path | None, step: int | None, *, cmd_hash: str = 
             continue
         if rec_type in _NON_RESULT_TYPES:
             continue
-        if rec.get("step_index") != step:
-            continue
+        r_step = rec.get("step_index")
+        r_status = str(rec.get("status") or "").upper()
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
-        if isinstance(actual_id, str) and actual_id.strip():
-            return actual_id.strip()
+        cid_str = actual_id.strip() if isinstance(actual_id, str) and actual_id.strip() else ""
+        if cid_str and cid_str not in result_by_cid:
+            result_by_cid[cid_str] = (r_step if type(r_step) is int else None, r_status)
+        if type(r_step) is int and r_step not in result_by_step:
+            result_by_step[r_step] = (cid_str, r_status)
+        if r_step == step and cid_str:
+            return cid_str, step
     for rec in planners:
         p_step = rec.get("step_index")
         tool_calls = rec.get("tool_calls")
@@ -546,7 +560,34 @@ def lookup_step_call_id(path: Path | None, step: int | None, *, cmd_hash: str = 
                 tc = tool_calls[offset]
                 tc_id = str(tc.get("id") or "").strip() if isinstance(tc, dict) else ""
                 if tc_id:
-                    return tc_id
+                    return tc_id, p_step + 1 + offset
+            if not_executed_only:
+                not_exec_hits: list[tuple[str, int]] = []
+                for idx_off, tc in enumerate(tool_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "").strip().lower()
+                    if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                        continue
+                    args = tc.get("args")
+                    if not isinstance(args, dict):
+                        continue
+                    raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+                    decoded = _decode_planner_cmd(raw_cmd)
+                    if not decoded or fingerprint(decoded) != cmd_hash:
+                        continue
+                    tc_id = str(tc.get("id") or "").strip()
+                    cand_rstep = p_step + 1 + idx_off
+                    if tc_id and tc_id in result_by_cid:
+                        hit_step, hit_status = result_by_cid[tc_id]
+                        if hit_status in NOT_EXECUTED_STATUSES:
+                            not_exec_hits.append((tc_id, hit_step if type(hit_step) is int else cand_rstep))
+                    elif cand_rstep in result_by_step:
+                        row_cid, hit_status = result_by_step[cand_rstep]
+                        if hit_status in NOT_EXECUTED_STATUSES and (not row_cid or row_cid == tc_id) and tc_id:
+                            not_exec_hits.append((tc_id, cand_rstep))
+                if len(not_exec_hits) == 1:
+                    return not_exec_hits[0]
         offset = step - p_step - 1
         if 0 <= offset < len(tool_calls):
             tc = tool_calls[offset]
@@ -565,8 +606,56 @@ def lookup_step_call_id(path: Path | None, step: int | None, *, cmd_hash: str = 
                     continue
             tc_id = str(tc.get("id") or "").strip()
             if tc_id:
-                return tc_id
-    return ""
+                return tc_id, step
+    return "", None
+
+
+def lookup_step_call_id(path: Path | None, step: int | None, *, cmd_hash: str = "") -> str:
+    """兼容接口：只读查找指定步号对应的 tool_call_id。"""
+    return lookup_step_call_info(path, step, cmd_hash=cmd_hash)[0]
+
+
+def lookup_planner_step_bounds(
+    path: Path | None,
+    step: int | None,
+    *,
+    call_id: str = "",
+    cmd_hash: str = "",
+) -> tuple[int | None, int | None]:
+    """双向关联 PLANNER_RESPONSE 规划步号与结果步号，返回 (规划步号, 结果步号上界/精确结果步号)。"""
+    if not path or type(step) is not int:
+        return None, None
+    for rec in _iter_tail_records(path):
+        if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
+            continue
+        p_step = rec.get("step_index")
+        tool_calls = rec.get("tool_calls")
+        if type(p_step) is not int or not isinstance(tool_calls, list) or not tool_calls:
+            continue
+        if call_id:
+            for idx_off, tc in enumerate(tool_calls):
+                if isinstance(tc, dict) and str(tc.get("id") or "").strip() == call_id:
+                    return p_step, p_step + 1 + idx_off
+        if p_step == step:
+            if cmd_hash:
+                offset = _match_planner_tool_offset(rec, cmd_hash)
+                if offset is not None:
+                    return p_step, p_step + 1 + offset
+            return p_step, p_step + len(tool_calls)
+        offset = step - p_step - 1
+        if 0 <= offset < len(tool_calls):
+            tc = tool_calls[offset]
+            if isinstance(tc, dict):
+                if cmd_hash:
+                    args = tc.get("args")
+                    if not isinstance(args, dict):
+                        continue
+                    raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+                    decoded = _decode_planner_cmd(raw_cmd)
+                    if not decoded or fingerprint(decoded) != cmd_hash:
+                        continue
+                return p_step, step
+    return None, None
 
 
 def inspect_step_results_window(

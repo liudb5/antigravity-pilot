@@ -5,10 +5,17 @@ import hashlib
 import re
 
 # 多数 Hook 只需要 fingerprint。由 re 在首次实际脱敏或生成标签时编译并缓存规则。
+_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:password|passphrase|secret|token|cookie|api[_-]?key|authorization|bearer)"
+)
+_SCALAR_ASSIGN_RHS_RE = re.compile(r"(?i)^(?:-?\d+|true|false|on|off|yes|no)$")
 _ASSIGN = (
-    r"""(?ix)(?:\b(?:[a-z][\w.-]*?(?:password|passphrase|secret|token|cookie|api[_-]?key|authorization)|"""
-    r"""password|passphrase|secret|token|cookie|api[_-]?key|authorization|bearer|[a-z_]\w*(?==))\b"""
-    r"""[\s"']*(?:[:=]\s*|\s+)(?:bearer\s+|basic\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
+    r"""(?ix)(?:"""
+    r"""\b(?:[a-z][\w.-]*?(?:password|passphrase|secret|token|cookie|api[_-]?key|authorization)"""
+    r"""|password|passphrase|secret|token|cookie|api[_-]?key|authorization|bearer)\b"""
+    r"""[\s"']*(?:[:=]\s*|\s+)(?:bearer\s+|basic\s+)?"""
+    r"""|(?<![-\w.])[a-z_]\w*(?==)\s*=\s*"""
+    r""")(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
 )
 _SECRET = r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|AKIA|eyJ)[a-z0-9./_=-]{12,}|[a-z]+://[^\s]+"
 _TEXT_TOKEN = r"""[^\s,;:(){}\[\]<>"'\x60，。；：（）【】、]+"""
@@ -26,7 +33,12 @@ def fingerprint(value: str) -> str:
 
 def redact(text: str) -> str:
     def hide(match: re.Match) -> str:
-        return match[0] if re.fullmatch(r"skip=\d+", match[0]) else "[已隐藏]"
+        raw = match.group(0)
+        if "=" in raw:
+            lhs, rhs = raw.split("=", 1)
+            if not _SECRET_KEY_RE.search(lhs) and _SCALAR_ASSIGN_RHS_RE.fullmatch(rhs.strip()):
+                return raw
+        return "[已隐藏]"
     text = re.sub(_SECRET, "[已隐藏]", re.sub(_ASSIGN, hide, text)).replace("\n", " ").replace("\r", " ")
     if "." in text or "/" in text or "\\" in text:
         def hide_path(match: re.Match) -> str:

@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 # 宽泛关键词黑名单不误杀的常规源码/文档扩展名（与路径脱敏共用同一份定义）
-from core.redaction import CODE_AND_DOC_EXTENSIONS, ENV_TEMPLATES
+from core.redaction import _BACKUP_SUFFIX, CODE_AND_DOC_EXTENSIONS, ENV_TEMPLATES
+from hooks.config import DEFAULT_SENSITIVE_PATTERNS
 
 FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file", "view_file"})
 FILE_SEARCH_TOOLS: frozenset[str] = frozenset({"grep_search", "find_by_name"})
@@ -253,31 +254,47 @@ def is_sensitive_path(
     *,
     is_command_token: bool = False,
 ) -> bool:
-    """判断给定路径是否属于应受保护的敏感凭据文件。"""
+    """判断给定路径是否属于应受保护的敏感凭据文件（含 .bak/.backup/.old/~ 等凭据备份变体）。"""
     if not path_str or not path_str.strip():
         return False
     path_norm = _expand_norm(path_str)
-    basename = os.path.basename(path_norm.rstrip("/"))
-    if basename.lower() in ENV_TEMPLATES:
+    trimmed_norm = path_norm.rstrip("/")
+    basename = os.path.basename(trimmed_norm)
+    base_no_bak = re.sub(_BACKUP_SUFFIX, "", basename, flags=re.IGNORECASE)
+    if basename.lower() in ENV_TEMPLATES or (base_no_bak and base_no_bak.lower() in ENV_TEMPLATES):
         return False
 
     for allow_pat in config.get("sensitivePathAllowlist", []):
         if _match_pattern(path_norm, basename, str(allow_pat)):
             return False
 
-    _, ext = os.path.splitext(basename.lower())
+    check_base = base_no_bak if base_no_bak else basename
+    _, ext = os.path.splitext(check_base.lower())
+    path_no_bak = (
+        trimmed_norm[: len(trimmed_norm) - len(basename)] + base_no_bak
+        if (base_no_bak and base_no_bak != basename)
+        else ""
+    )
     raw_stripped = path_str.strip().replace("\\", "/")
-    patterns = [str(p) for p in config.get("sensitivePathPatterns", [])]
+    raw_patterns = (
+        config["sensitivePathPatterns"]
+        if (isinstance(config, dict) and "sensitivePathPatterns" in config)
+        else DEFAULT_SENSITIVE_PATTERNS
+    )
+    patterns = [str(p) for p in (raw_patterns or [])]
 
     # 拦截命令中形如 `cat .env*` 的敏感点文件通配读取
-    if is_command_token and _ENV_GLOB_TOKEN_RE.match(basename):
+    if is_command_token and _ENV_GLOB_TOKEN_RE.match(check_base):
         if any(p.strip().lower() in (".env", ".env.*") for p in patterns):
             return True
 
     for pat_str in patterns:
-        if _match_pattern(path_norm, basename, pat_str):
+        matched = _match_pattern(path_norm, basename, pat_str) or (
+            bool(path_no_bak) and _match_pattern(path_no_bak, base_no_bak, pat_str)
+        )
+        if matched:
             if _is_broad_keyword_pattern(pat_str):
-                # 常规代码/文档文件名（如 secret_manager.py）不误杀
+                # 常规代码/文档文件名（如 secret_manager.py 及其备份）不误杀
                 if ext in CODE_AND_DOC_EXTENSIONS:
                     continue
                 # 终端命令里的纯检索关键词（如 rg "secret" src/、pytest -k secret）不误杀

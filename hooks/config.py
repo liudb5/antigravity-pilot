@@ -19,20 +19,29 @@ _UNEXPANDED_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z0-9_]+\}")
 DEFAULT_SENSITIVE_PATTERNS: list[str] = [
     ".env",
     ".env.*",
+    "*.env",
+    "*.env.*",
+    ".envrc",
     "~/.ssh/",
+    "~/.gnupg/",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
     "*.pem",
     "*.key",
     "*.p12",
+    "*.pfx",
     "*credentials*",
     "*secret*",
     "~/.aws/",
     "~/.kube/",
     "~/.docker/",
-    "~/.netrc",
-    "~/_netrc",
-    "~/.npmrc",
-    "~/.pypirc",
-    "~/.git-credentials",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
 ]
 
 VALID_ROUTING_MODES = ("auto", "plan_first", "guard_only")
@@ -318,6 +327,7 @@ WORKSPACE_SAFE_OVERRIDE_KEYS: frozenset[str] = frozenset(
 
 _FORBIDDEN_WS_ALLOW_TOKENS: tuple[str, ...] = (
     ".ssh",
+    ".gnupg",
     ".aws",
     ".kube",
     ".docker",
