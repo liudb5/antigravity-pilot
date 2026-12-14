@@ -16,6 +16,7 @@ from hooks.transcript_tail import (
     has_failure_after_step,
     inspect_step_results_window,
     lookup_evidence,
+    lookup_planner_step_bounds,
     lookup_result,
     lookup_step_call_id,
 )
@@ -568,6 +569,24 @@ def lookup_open_spec(
     return "", [], ""
 
 
+def lookup_open_dir_fp(session: dict, event_key: str, call_id: str = "") -> str:
+    """还原已登记在途检查调用锁定的启动目录指纹，防止 PostToolUse 省略 args.Cwd 时回退到当前 cwd。"""
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict) and isinstance(info.get("dirFp"), str) and info["dirFp"]:
+            return info["dirFp"]
+    for it in session.get("pendingReconciles") or []:
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            dfp = it.get("dirFp")
+            if isinstance(dfp, str) and dfp:
+                return dfp
+    return ""
+
+
 def lookup_open_target(
     session: dict, event_key: str, call_id: str = ""
 ) -> tuple[str, list[str], str]:
@@ -628,13 +647,16 @@ def find_unique_open_call(
     session: dict,
     *,
     step: int | None,
+    planner_step: int | None = None,
     cmd_hash: str = "",
     dir_fp: str = "",
     check_key: str = "",
+    require_step_match: bool = False,
 ) -> dict[str, Any] | None:
-    """在所有在途调用表中寻找唯一匹配 (step, cmdHash/check_key, dirFp) 的原调用（多条同名兄弟调用时返回 None 绝不误伤）。"""
+    """在所有在途调用表中寻找唯一匹配 (step/planner_step, cmdHash/check_key, dirFp) 的原调用（多条同名兄弟调用时返回 None 绝不误伤）。"""
     matches: dict[str, dict[str, Any]] = {}
     fallback_stepless: dict[str, dict[str, Any]] = {}
+    step_set = {s for s in (step, planner_step) if type(s) is int}
 
     def _consider(ek: str, info: dict[str, Any], has_matching_step: bool) -> None:
         if not ek:
@@ -649,6 +671,8 @@ def find_unique_open_call(
             if not prev.get("checkKey") and info.get("checkKey"):
                 prev["checkKey"] = info["checkKey"]
                 prev["memberKeys"] = info.get("memberKeys") or []
+            if not prev.get("dirFp") and info.get("dirFp"):
+                prev["dirFp"] = info["dirFp"]
 
     for ek, info in _calls(session).items():
         if not isinstance(info, dict):
@@ -673,10 +697,11 @@ def find_unique_open_call(
             "seq": info.get("seq"),
             "checkKey": i_ckey,
             "memberKeys": [str(mk) for mk in (info.get("mkeys") or []) if isinstance(mk, str) and mk],
+            "dirFp": i_dir,
         }
-        if type(step) is int and i_step == step:
+        if step_set and type(i_step) is int and i_step in step_set:
             _consider(ek, rec, True)
-        elif type(i_step) is not int:
+        elif type(i_step) is not int and not require_step_match:
             _consider(ek, rec, False)
 
     for it in session.get("pendingReconciles") or ():
@@ -703,10 +728,11 @@ def find_unique_open_call(
             "seq": it.get("seq"),
             "checkKey": i_ckey,
             "memberKeys": mkeys,
+            "dirFp": i_dir,
         }
-        if type(step) is int and i_step == step:
+        if step_set and type(i_step) is int and i_step in step_set:
             _consider(ek, rec, True)
-        elif type(i_step) is not int:
+        elif type(i_step) is not int and not require_step_match:
             _consider(ek, rec, False)
 
     for ek, info in _plain_order(session).items():
@@ -718,11 +744,11 @@ def find_unique_open_call(
         i_step = info.get("step")
         rec = {
             "ekey": ek, "callId": "", "isCheck": False,
-            "rev": info.get("rev"), "seq": info.get("seq"), "checkKey": "", "memberKeys": [],
+            "rev": info.get("rev"), "seq": info.get("seq"), "checkKey": "", "memberKeys": [], "dirFp": "",
         }
-        if type(step) is int and i_step == step:
+        if step_set and type(i_step) is int and i_step in step_set:
             _consider(ek, rec, True)
-        elif type(i_step) is not int:
+        elif type(i_step) is not int and not require_step_match:
             _consider(ek, rec, False)
 
     for it in _plain_queue(session):
@@ -735,16 +761,16 @@ def find_unique_open_call(
         i_step = it.get("step")
         rec = {
             "ekey": ek, "callId": str(it.get("callId") or ""), "isCheck": False,
-            "rev": it.get("rev"), "seq": it.get("seq"), "checkKey": "", "memberKeys": [],
+            "rev": it.get("rev"), "seq": it.get("seq"), "checkKey": "", "memberKeys": [], "dirFp": "",
         }
-        if type(step) is int and i_step == step:
+        if step_set and type(i_step) is int and i_step in step_set:
             _consider(ek, rec, True)
-        elif type(i_step) is not int:
+        elif type(i_step) is not int and not require_step_match:
             _consider(ek, rec, False)
 
-    if len(matches) == 1 and not fallback_stepless:
+    if len(matches) == 1 and (require_step_match or not fallback_stepless):
         return next(iter(matches.values()))
-    if not matches and len(fallback_stepless) == 1:
+    if not require_step_match and not matches and len(fallback_stepless) == 1:
         return next(iter(fallback_stepless.values()))
     return None
 
@@ -754,11 +780,13 @@ def has_sibling_open_call(
     event_key: str,
     *,
     step: int | None = None,
+    planner_step: int | None = None,
     cmd_hash: str = "",
     dir_fp: str = "",
     check_key: str = "",
 ) -> bool:
-    """判断是否存在除 event_key 之外共享同规划步/同命令/同目录的其他在途调用（用于匿名取消不误伤同批兄弟调用）。"""
+    """判断是否存在除 event_key 之外共享同规划步/同结果步/同命令/同目录的其他在途调用（用于匿名取消不误伤同批兄弟调用）。"""
+    step_set = {s for s in (step, planner_step) if type(s) is int}
     for ek, info in _calls(session).items():
         if not isinstance(info, dict) or ek == event_key:
             continue
@@ -771,7 +799,7 @@ def has_sibling_open_call(
         if check_key and i_ckey and i_ckey != check_key:
             continue
         i_step = info.get("step")
-        if type(step) is int and type(i_step) is int and i_step != step:
+        if step_set and type(i_step) is int and i_step not in step_set:
             continue
         return True
     for it in session.get("pendingReconciles") or ():
@@ -789,7 +817,7 @@ def has_sibling_open_call(
         if check_key and i_ckey and i_ckey != check_key:
             continue
         i_step = it.get("step")
-        if type(step) is int and type(i_step) is int and i_step != step:
+        if step_set and type(i_step) is int and i_step not in step_set:
             continue
         return True
     return False
@@ -979,11 +1007,6 @@ def remember_cancelled_call(
     cancelled = session.get("cancelledCalls")
     if not isinstance(cancelled, list):
         cancelled = session["cancelledCalls"] = []
-    if ek in cancelled:
-        cancelled.remove(ek)
-    cancelled.append(ek)
-    if len(cancelled) > 256:
-        del cancelled[:-256]
 
     entries = _cancelled_entries(session)
     existing: dict[str, Any] | None = None
@@ -996,6 +1019,9 @@ def remember_cancelled_call(
         "hasId": bool(has_id),
         "isCheck": bool(is_check or (existing.get("isCheck") if existing else False)),
     }
+    if not has_id and existing is not None:
+        prev_cnt = existing.get("count")
+        merged["count"] = (prev_cnt if type(prev_cnt) is int and prev_cnt >= 1 else 1) + 1
     eff_step = step if type(step) is int else (existing.get("step") if existing and type(existing.get("step")) is int else None)
     if eff_step is not None:
         merged["step"] = eff_step
@@ -1011,26 +1037,152 @@ def remember_cancelled_call(
     if eff_dir:
         merged["dirFp"] = eff_dir
 
-    # 容量上限 256：普通命令取消绝不挤出检查命令取消；检查取消溢出时记录最大被淘汰步号供保守兜底
+    # 容量上限 256：普通命令取消绝不挤出检查命令取消；检查取消溢出时综合 step 与 plannerStep 记录最大被淘汰步号供保守兜底
     if len(entries) >= MAX_CANCELLED_ENTRIES:
         plain_idx = next((i for i, e in enumerate(entries) if isinstance(e, dict) and not e.get("isCheck")), None)
         if plain_idx is not None:
-            entries.pop(plain_idx)
+            popped_plain = entries.pop(plain_idx)
+            popped_ek = str(popped_plain.get("ekey") or "") if isinstance(popped_plain, dict) else ""
+            if popped_ek and popped_ek in cancelled and not any(
+                isinstance(e, dict) and e.get("ekey") == popped_ek for e in entries
+            ):
+                cancelled.remove(popped_ek)
         elif not merged["isCheck"]:
-            # 池中全部为检查命令取消，普通命令取消直接不挤占检查槽位
+            # 池中全部为检查命令取消，普通命令取消直接不挤占检查槽位也不挤出 cancelledCalls 中的检查键
             return
         else:
             victim = entries.pop(0)
             session["cancelledCheckOverflow"] = True
-            v_step = victim.get("step") if isinstance(victim, dict) else None
+            v_steps = (
+                [s for s in (victim.get("step"), victim.get("plannerStep")) if type(s) is int]
+                if isinstance(victim, dict)
+                else []
+            )
             prev_max = session.get("cancelledEvictedMaxStep")
-            if type(v_step) is int:
-                if prev_max != -1 and (type(prev_max) is not int or v_step > prev_max):
-                    session["cancelledEvictedMaxStep"] = v_step
+            if v_steps:
+                v_max = max(v_steps)
+                if prev_max != -1 and (type(prev_max) is not int or v_max > prev_max):
+                    session["cancelledEvictedMaxStep"] = v_max
             else:
                 # 被淘汰的检查取消缺少步号：记为 -1 表示上界未知，凡无 PreToolUse 证据的迟到通过一律保守拦截
                 session["cancelledEvictedMaxStep"] = -1
     entries.append(merged)
+    if ek in cancelled:
+        cancelled.remove(ek)
+    cancelled.append(ek)
+    if len(cancelled) > 256:
+        del cancelled[:-256]
+
+
+def close_exhausted_anonymous_batch(
+    session: dict,
+    config: dict | None,
+    *,
+    step: int | None = None,
+    planner_step: int | None = None,
+    cmd_hash: str = "",
+    dir_fp: str = "",
+) -> bool:
+    """当同规划步/同命令的累计匿名取消次数已覆盖全部剩余在途兄弟调用时，统一关闭并封锁这些调用防迟到复活。"""
+    step_set = {s for s in (step, planner_step) if type(s) is int}
+    if not step_set:
+        return False
+    anon_cancels = 0
+    for e in session.get("cancelledEntries") or ():
+        if not isinstance(e, dict) or e.get("hasId", True):
+            continue
+        e_steps = {s for s in (e.get("step"), e.get("plannerStep")) if type(s) is int}
+        if not (e_steps & step_set):
+            continue
+        if not _cmd_compatible(cmd_hash, str(e.get("cmdHash") or "")):
+            continue
+        if not _dir_compatible(dir_fp, str(e.get("dirFp") or "")):
+            continue
+        cnt = e.get("count")
+        anon_cancels += cnt if (type(cnt) is int and cnt >= 1) else 1
+    if anon_cancels <= 0:
+        return False
+
+    open_targets: dict[str, dict[str, Any]] = {}
+    for ek, info in list(_calls(session).items()):
+        if not isinstance(info, dict):
+            continue
+        i_step = info.get("step")
+        if type(i_step) is not int or i_step not in step_set:
+            continue
+        if not _cmd_compatible(cmd_hash, str(info.get("cmdHash") or "")):
+            continue
+        if not _dir_compatible(dir_fp, str(info.get("dirFp") or "")):
+            continue
+        open_targets[ek] = {
+            "ekey": ek,
+            "callId": "",
+            "isCheck": True,
+            "rev": info.get("rev"),
+            "seq": info.get("seq"),
+            "ckey": str(info.get("ckey") or ""),
+            "mkeys": [str(mk) for mk in (info.get("mkeys") or []) if isinstance(mk, str) and mk],
+            "step": i_step,
+            "cmdHash": str(info.get("cmdHash") or cmd_hash),
+            "dirFp": str(info.get("dirFp") or dir_fp),
+        }
+    for it in list(session.get("pendingReconciles") or ()):
+        if not isinstance(it, dict):
+            continue
+        i_step = it.get("step")
+        if type(i_step) is not int or i_step not in step_set:
+            continue
+        if not _cmd_compatible(cmd_hash, str(it.get("cmdHash") or "")):
+            continue
+        if not _dir_compatible(dir_fp, str(it.get("dirFp") or "")):
+            continue
+        ek = _item_event_key(it)
+        if not ek:
+            continue
+        members = it.get("members") or []
+        mkeys = [str(m[0]) for m in members if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]]
+        open_targets.setdefault(
+            ek,
+            {
+                "ekey": ek,
+                "callId": str(it.get("callId") or ""),
+                "isCheck": True,
+                "rev": it.get("revision"),
+                "seq": it.get("seq"),
+                "ckey": str(it.get("key") or ""),
+                "mkeys": mkeys,
+                "step": i_step,
+                "cmdHash": str(it.get("cmdHash") or cmd_hash),
+                "dirFp": str(it.get("dirFp") or dir_fp),
+            },
+        )
+    if not open_targets or anon_cancels < len(open_targets):
+        return False
+
+    for ek, tgt in open_targets.items():
+        verification.drop_pending_call(session, str(tgt.get("callId") or ""), ek)
+        rev, seq = close_call_identity(session, ek, call_id=str(tgt.get("callId") or ""))
+        remember_cancelled_call(
+            session,
+            ek,
+            has_id=True,
+            is_check=True,
+            step=tgt.get("step"),
+            planner_step=planner_step,
+            cmd_hash=str(tgt.get("cmdHash") or ""),
+            dir_fp=str(tgt.get("dirFp") or ""),
+        )
+        ckey = str(tgt.get("ckey") or "")
+        if ckey and type(seq) is int and seq > 0:
+            verification.cancel_pending_call(
+                session,
+                check_key=ckey,
+                member_keys=tgt.get("mkeys") or (),
+                revision=rev if type(rev) is int else int(session.get("revision") or 0),
+                seq=seq,
+                config=config,
+            )
+    return True
 
 
 def is_cancelled_call(session: dict, key: str) -> bool:
@@ -1050,6 +1202,35 @@ def _dir_compatible(a: str, b: str) -> bool:
 
 def _cmd_compatible(a: str, b: str) -> bool:
     return not (a and b and a != b)
+
+
+def is_ekey_cmd_compatible(session: dict, ekey: str, cmd_hash: str) -> bool:
+    """核验从日志步号还原的调用键在会话已知表中是否不与当前 cmd_hash 冲突（防 GENERIC 无命令文本结果行误配同规划步不同命令）。"""
+    if not ekey or not cmd_hash:
+        return True
+    c_info = _calls(session).get(ekey)
+    if isinstance(c_info, dict) and not _cmd_compatible(cmd_hash, str(c_info.get("cmdHash") or "")):
+        return False
+    for it in session.get("pendingReconciles") or ():
+        if isinstance(it, dict) and _item_event_key(it) == ekey and not _cmd_compatible(cmd_hash, str(it.get("cmdHash") or "")):
+            return False
+    s_info = (session.get("settledCalls") or {}).get(ekey)
+    if isinstance(s_info, dict) and not _cmd_compatible(cmd_hash, str(s_info.get("cmdHash") or "")):
+        return False
+    for bucket in _iter_all_outcome_lists(session):
+        for rec in bucket:
+            if isinstance(rec, dict) and rec.get("ekey") == ekey and not _cmd_compatible(cmd_hash, str(rec.get("cmdHash") or "")):
+                return False
+    p_info = _plain_order(session).get(ekey)
+    if isinstance(p_info, dict) and not _cmd_compatible(cmd_hash, str(p_info.get("cmdHash") or "")):
+        return False
+    for it in _plain_queue(session):
+        if isinstance(it, dict) and _item_event_key(it) == ekey and not _cmd_compatible(cmd_hash, str(it.get("cmdHash") or "")):
+            return False
+    for ce in session.get("cancelledEntries") or ():
+        if isinstance(ce, dict) and ce.get("ekey") == ekey and not _cmd_compatible(cmd_hash, str(ce.get("cmdHash") or "")):
+            return False
+    return True
 
 
 def is_cancelled_invocation(
@@ -1098,7 +1279,8 @@ def is_cancelled_invocation(
             if e.get("hasId", True) and e.get("ekey") == event_key and _cmd_compatible(cmd_hash, str(e.get("cmdHash") or "")):
                 return True
             if (
-                not has_sibling_open
+                not is_terminal_fail
+                and not has_sibling_open
                 and not e.get("hasId", True)
                 and _entry_step_matches(e)
                 and _cmd_compatible(cmd_hash, str(e.get("cmdHash") or ""))
@@ -1147,11 +1329,10 @@ def is_cancelled_invocation(
         and session.get("cancelledCheckOverflow")
     ):
         evicted_max = session.get("cancelledEvictedMaxStep")
-        check_step = step if type(step) is int else planner_step
         if (
-            type(check_step) is not int
+            not candidate_steps
             or evicted_max == -1
-            or (type(evicted_max) is int and check_step <= evicted_max)
+            or (type(evicted_max) is int and any(cs <= evicted_max for cs in candidate_steps))
         ):
             return True
     return False
@@ -1860,6 +2041,7 @@ def override_settled_failure(
         step=eff_step,
         anon=not has_call_id,
         dir_fp=dir_fp,
+        cmd_hash=cmd_hash,
     )
     touch_recent_call(session, event_key)
     remember_cancelled_call(
@@ -1897,6 +2079,7 @@ def override_settled_failure(
             step=eff_step,
             anon=bool(settled.get("anon")),
             dir_fp=dir_fp,
+            cmd_hash=cmd_hash,
         )
     if check_key:
         verification.apply_settled_failure(
@@ -2120,11 +2303,13 @@ def finish_command(
     *,
     step: int | None = None,
     call_id: str = "",
+    has_call_id: bool | None = None,
     min_step: int | None = None,
     seq: int | None = None,
     event_key: str = "",
     claimed_step: int | None = None,
     exec_dir: str = "",
+    override_dir_fp: str = "",
     anchor_fp: str = "",
     fallback_key: str = "",
     fallback_members: list[str] | tuple[str, ...] = (),
@@ -2148,8 +2333,8 @@ def finish_command(
         else:
             member_pairs = []
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
-    dir_fp = dir_fingerprint(exec_dir)
-    is_anon = not bool(call_id)
+    dir_fp = override_dir_fp or dir_fingerprint(exec_dir)
+    is_anon = (not has_call_id) if isinstance(has_call_id, bool) else (not bool(call_id))
     if type(seq) is not int or seq <= 0:
         seq = verification.next_seq(session)
     used_step = claimed_step if type(claimed_step) is int else step
@@ -2443,14 +2628,23 @@ def archive_turn_outcomes(
     }
     turns = _prior_turns(session)
     turns.append(bucket)
-    # 超过软上限 8 时优先清理已无在途调用且未熔断的死回合，保持常规状态精简；
-    # 超过硬上限 64 时按最小信息损失顺序淘汰：无在途 -> 空流水 -> 无失败记录 -> 失败数最少
+
+    def _can_trip_on_revoke(t: dict[str, Any]) -> bool:
+        outs = t.get("outcomes") or []
+        if not any(isinstance(r, dict) and r.get("ok") for r in outs):
+            return False
+        fails_only = [r for r in outs if isinstance(r, dict) and not r.get("ok")]
+        return outcomes_would_trip(session, config, fails_only)
+
+    # 超过软上限 8 时优先清理已无在途调用、未熔断且撤销中间通过也不可能触发熔断的死回合，保持常规状态精简；
+    # 超过硬上限 64 时按最小信息损失顺序淘汰：空流水 -> 无失败记录 -> 失败数最少
     while len(turns) > SOFT_PRIOR_TURNS:
         dead_idx = next(
             (
                 i for i, t in enumerate(turns)
                 if not t.get("tripped")
                 and not _bucket_has_inflight(session, int(t.get("startSeq") or 0), int(t.get("endSeq") or 0))
+                and not _can_trip_on_revoke(t)
             ),
             None,
         )
@@ -2868,6 +3062,14 @@ def reconcile_pending(
             item_dir_fp = str(item.get("dirFp") or "")
             item_cmd_hash = str(item.get("cmdHash") or "")
             ev_key = _item_event_key(item)
+            eff_pstep: int | None = own_step if (type(own_step) is int and own_step != item_step) else None
+            if eff_pstep is None and type(item_step) is int:
+                eff_pstep, _ = lookup_planner_step_bounds(
+                    path,
+                    item_step,
+                    call_id=str(item.get("callId") or ""),
+                    cmd_hash=item_cmd_hash,
+                )
             # 提交端取消与溢出双保险：若结果行落盘前该调用已被匿名取消，或入队缺乏 PreToolUse 启动证据且命中检查取消溢出区，
             # 绝不将延迟日志结算为通过，直接按取消收尾。
             if is_cancelled_invocation(
@@ -2875,7 +3077,7 @@ def reconcile_pending(
                 event_key=ev_key,
                 has_call_id=not item_anon,
                 step=item_step,
-                planner_step=own_step if type(own_step) is int else None,
+                planner_step=eff_pstep,
                 cmd_hash=item_cmd_hash,
                 dir_fp=item_dir_fp,
                 has_open_call_flag=not bool(item.get("unverifiedLaunch")),
@@ -2883,6 +3085,7 @@ def reconcile_pending(
                     session,
                     ev_key,
                     step=item_step,
+                    planner_step=eff_pstep,
                     cmd_hash=item_cmd_hash,
                     dir_fp=item_dir_fp,
                     check_key=str(item.get("key") or ""),
@@ -2900,7 +3103,7 @@ def reconcile_pending(
                     has_id=not item_anon,
                     is_check=True,
                     step=item_step,
-                    planner_step=own_step if type(own_step) is int else None,
+                    planner_step=eff_pstep,
                     cmd_hash=item_cmd_hash,
                     dir_fp=item_dir_fp,
                 )
@@ -2960,6 +3163,7 @@ def reconcile_pending(
                     member_keys=mkeys,
                     step=item_step,
                     event_key=ev_key,
+                    cmd_hash=item_cmd_hash,
                     anon=item_anon,
                     dir_fp=item_dir_fp,
                 )
@@ -2977,6 +3181,7 @@ def reconcile_pending(
                     member_keys=mkeys,
                     step=item_step,
                     event_key=ev_key,
+                    cmd_hash=item_cmd_hash,
                     anon=item_anon,
                     dir_fp=item_dir_fp,
                 )
