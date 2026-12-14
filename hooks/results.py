@@ -335,13 +335,13 @@ def outcome_with_step(
         if type(found_step) is int:
             matched_step = found_step
     if state in ("ERROR", "FAILED", "FAILURE"):
-        if not error:
-            error = "tool execution failed"
         # 明确失败态下不采纳来自日志的矛盾退出码 0
         if code == 0 and "exitCode" not in payload and "exit_code" not in payload:
             code = None
     if code and not error:
         error = f"exit status {code}"
+    if state in ("ERROR", "FAILED", "FAILURE") and not error:
+        error = "tool execution failed"
     if error:
         match = re.search(r"(?:exit status|exited with code|exit code)\s+(-?\d+)", error, re.I)
         if code is None and match:
@@ -1193,6 +1193,14 @@ def reconcile_pending(
             queue.remove(item)
             verification.remember_claim(session, item.get("step"))
             close_call(session, _item_event_key(item))
+            verification.cancel_pending_call(
+                session,
+                check_key=str(item.get("key") or ""),
+                member_keys=[m[0] for m in (item.get("members") or [])],
+                revision=item["revision"],
+                seq=item["seq"],
+                config=config,
+            )
             if update_failures:
                 session["pauseRetries"] = True
             changed = True

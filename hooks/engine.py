@@ -1022,6 +1022,25 @@ def _handle_post_tool_use(
             changed = True
         if is_not_exec:
             verification.drop_pending_call(session, tool_call_id, event_key)
+            if tool_name == "run_command" and type(call_seq) is int and call_seq > 0:
+                cancel_key = known_key
+                cancel_members = list(known_members)
+                if not cancel_key and cmd_text:
+                    c_key, _, c_mpairs, _, c_parts, _ = results.resolve_command_targets(
+                        cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+                    )
+                    if c_parts:
+                        cancel_key = c_key
+                        cancel_members = [m[0] for m in c_mpairs]
+                if cancel_key:
+                    verification.cancel_pending_call(
+                        session,
+                        check_key=cancel_key,
+                        member_keys=cancel_members,
+                        revision=revision,
+                        seq=call_seq,
+                        config=config,
+                    )
             if type(matched_step) is int:
                 verification.remember_claim(session, matched_step)
             session["pauseRetries"] = True

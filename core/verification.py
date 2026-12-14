@@ -718,11 +718,31 @@ def _recompute_keys(
             and old.get("seq") == revoked_seq
         )
         old_is_placeholder = isinstance(old, dict) and old.get("status") == "unknown" and old.get("seq") == 0
+        pending_for_key = [
+            it for it in _queue(session)
+            if isinstance(it, dict) and it.get("key") == key and type(it.get("seq")) is int
+        ]
+        latest_pending = (
+            max(pending_for_key, key=lambda it: (int(it.get("revision") or 0), it["seq"]))
+            if pending_for_key
+            else None
+        )
         if winner is None:
             passes.pop(key, None)
-            if is_revoked_entry and old.get("status") == "passed":
+            if latest_pending is not None and (is_revoked_entry or old is None or old_is_placeholder):
+                if _reserve_slot(session, key):
+                    checks[key] = {
+                        "name": command_label(str(latest_pending.get("label") or ""))
+                        or (old.get("name") if isinstance(old, dict) else "")
+                        or "",
+                        "revision": int(latest_pending.get("revision") or cur_rev),
+                        "exitCode": None,
+                        "status": "unknown",
+                        "seq": latest_pending["seq"],
+                    }
+            elif is_revoked_entry and old.get("status") in ("passed", "unknown"):
                 if ledger_complete:
-                    # 账本未满且完整包含被撤销记录：无候选等价于该调用从未通过，移除撤销行（必需项自动回到 untested）
+                    # 账本未满、无待对账项且完整包含被撤销记录：无候选等价于该调用从未生效，移除撤销行（必需项回到 untested）
                     checks.pop(key, None)
                 else:
                     # 账本满载或旧会话缺历史时保守退化为 unknown(seq=0)，绝不恢复通过且不阻挡迟到有效结果
@@ -754,7 +774,18 @@ def _recompute_keys(
 
         if newer_pending_covers(session, key, w_seq):
             passes.pop(key, None)
-            if is_revoked_entry and old.get("status") == "passed":
+            if latest_pending is not None and (is_revoked_entry or old is None or old_is_placeholder):
+                if _reserve_slot(session, key):
+                    checks[key] = {
+                        "name": command_label(str(latest_pending.get("label") or ""))
+                        or (old.get("name") if isinstance(old, dict) else "")
+                        or "",
+                        "revision": int(latest_pending.get("revision") or cur_rev),
+                        "exitCode": None,
+                        "status": "unknown",
+                        "seq": latest_pending["seq"],
+                    }
+            elif is_revoked_entry and old.get("status") in ("passed", "unknown"):
                 old.update(exitCode=None, status="unknown", seq=0)
             continue
 
@@ -894,5 +925,30 @@ def revoke_pass(
         revoked_rev=revision,
         revoked_seq=seq,
         ledger_complete=found and len(log) < MAX_EVIDENCE_LOG,
+    )
+    _sync_verdict(session)
+
+
+def cancel_pending_call(
+    session: dict[str, Any],
+    *,
+    check_key: str,
+    member_keys: list[str] | tuple[str, ...] = (),
+    revision: int,
+    seq: int,
+    config: dict[str, Any] | None = None,
+) -> None:
+    """在途 RUNNING/unknown 调用被取消或未执行时，清理其遗留的 unknown 占位并基于证据账本重算受影响检查项。"""
+    if config is not None:
+        sync_requirements(session, config)
+    if not check_key or type(seq) is not int or seq <= 0:
+        return
+    log = _evidence_log(session)
+    _recompute_keys(
+        session,
+        [check_key, *member_keys],
+        revoked_rev=revision,
+        revoked_seq=seq,
+        ledger_complete=len(log) < MAX_EVIDENCE_LOG,
     )
     _sync_verdict(session)
