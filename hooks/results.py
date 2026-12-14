@@ -47,7 +47,13 @@ def _has_check_evidence(session: dict[str, Any]) -> bool:
     - calls 仅统计已锁定检查目标（ckey）的在途调用，保护已登记检查的启动目录；
     - settledCalls 仅统计关联了检查键（key）的结算摘要。
     """
-    if session.get("checks") or session.get("pendingReconciles") or session.get("evidenceLog"):
+    if (
+        session.get("checks")
+        or session.get("pendingReconciles")
+        or session.get("evidenceLog")
+        or session.get("evidenceFloor")
+        or session.get("chainPasses")
+    ):
         return True
     calls = session.get("calls")
     if isinstance(calls, dict) and any(
@@ -746,6 +752,7 @@ def revoke_passed_call(
         member_keys=member_keys,
         revision=revision,
         seq=seq,
+        label=label,
         config=config,
     )
     if remove_outcome:

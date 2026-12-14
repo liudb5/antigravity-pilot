@@ -4230,3 +4230,79 @@ class TenthRoundAuditRegressionTests(_AuditRegressionBase):
         self.assertTrue(repaired["stateRecovered"])
         self.assertEqual(list(repaired["evidenceFloor"]), ["k1"])
         self.assertEqual(repaired["turnPendingSeq"], 0)
+
+    def test_I_adversarial_upgrade_and_turn_edges(self):
+        """对抗自检补强：第九轮升级不重复播种、在途 RUNNING 升级取消不留幽灵、满载旧账本标截断、新文案不继承歧义旧轮。"""
+        lint, test = self.LINT, self.TEST
+
+        # 1. 第九轮会话（已有未满 evidenceLog、无 evidenceFloor）升级后取消最新通过：必须恢复账本内原失败而非降为 unknown
+        self._reset_case("r10-i-r9-upgrade-exact")
+        self._logged(1, lint, 1)
+        self._logged(2, test, 0)
+        self._logged(3, lint, 0)
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("evidenceFloor", "evidenceTruncated"):
+            raw.pop(key, None)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded = load_session(self.cid, self.data)
+        self.assertEqual(loaded["evidenceFloor"], {})
+        self.assertFalse(loaded["evidenceTruncated"])
+        self._post(self._tc(lint, "c3"), stepIdx=3, status="CANCELLED")
+        rep = build_verification_report(self.cid, self.data)
+        self.assertIs(rep["passed"], False)
+        self.assertTrue(any(r["name"] == lint and r["status"] == "failed" for r in rep["checks"]))
+
+        # 2. 旧会话（无 evidenceFloor）中存在在途 RUNNING 调用（checks 为 unknown 且在 pendingReconciles），升级后取消不留幽灵 unknown
+        self._reset_case("r10-i-legacy-running-cancel")
+        self._logged(1, test, 0)
+        c_run = self._tc(lint, "c_run")
+        self._pre(c_run)
+        self._post(c_run, stepIdx=2, status="RUNNING")
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("evidenceLog", "evidenceFloor", "evidenceTruncated"):
+            raw.pop(key, None)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        self._post(c_run, stepIdx=2, status="CANCELLED")
+        rep2 = build_verification_report(self.cid, self.data)
+        self.assertIs(rep2["passed"], True)
+        self.assertFalse(any(r["status"] == "unknown" for r in rep2["checks"]))
+
+        # 3. 第九轮满载账本（128 条）升级时标记 evidenceTruncated=True，取消后保守拦截不恢复通过
+        self._reset_case("r10-i-r9-full-ledger-upgrade")
+        for i in range(1, 131):
+            self._done(i, test if i % 2 else lint, 0)
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.pop("evidenceFloor", None)
+        raw.pop("evidenceTruncated", None)
+        self.assertEqual(len(raw["evidenceLog"]), 128)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertTrue(load_session(self.cid, self.data)["evidenceTruncated"])
+
+        # 4. 歧义回合编辑+失败且旧用户行晚落盘后，用户发不同新文案（新行尚未落盘）不得把旧轮编辑/失败带入新回合
+        self._turn_case("i-input-changed-no-bleed")
+        self._call(3, 0)
+        self._call(0, 10)
+        self._edit_step11()
+        self._logged(12, self.TEST, 1)
+        # 旧轮 step 10 的同文案 USER_INPUT 晚落盘
+        self._user_row()
+        # 第 3 轮发全新只读文案（新用户行尚未落盘，transcript 最新仍是 step 10）
+        self.event("PreInvocation", lastUserInput="不要修改代码，仅总结现状", invocationNum=0, initialNumSteps=15,
+                   transcriptPath=str(self.tp))
+        st = self.state()
+        self.assertFalse(st["turnSourceEdited"])
+        self.assertEqual(st["editedSourceFiles"], [])
+        self.assertEqual(st["consecutiveCmdFailures"], 0)
+        self.assertEqual(self._stop(), {})
+
+        # 5. turnPendingSeq 负数净化
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["turnPendingSeq"] = -3
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        repaired = load_session(self.cid, self.data)
+        self.assertTrue(repaired["stateRecovered"])
+        self.assertEqual(repaired["turnPendingSeq"], 0)

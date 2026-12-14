@@ -231,8 +231,10 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["stateRecovered"] = True
         return session, "damaged"
     previous_recovery = data.pop("stateRecovered", False)
-    # 缺少账本外水位的旧会话（含无账本的更早版本）需在净化后以既有检查行播种
+    # 缺少账本外水位的旧会话（含无账本的更早版本与第九轮版本）需按原始账本完整度决定是否播种水位
     needs_floor_seed = "evidenceFloor" not in data
+    had_raw_ledger = "evidenceLog" in data and isinstance(data.get("evidenceLog"), list)
+    raw_ledger_len = len(data["evidenceLog"]) if had_raw_ledger else 0
     for key, default in DEFAULT_SESSION.items():
         if key == "conversationId" or key not in data:
             continue
@@ -408,6 +410,9 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     if session.get("callsOverflows", 0) < 0:
         session["callsOverflows"] = 0
         session["stateRecovered"] = True
+    if session.get("turnPendingSeq", 0) < 0:
+        session["turnPendingSeq"] = 0
+        session["stateRecovered"] = True
     raw_evicted = session.get("evictedCalls")
     if isinstance(raw_evicted, list):
         clean_evicted = [k for k in raw_evicted if isinstance(k, str) and k and len(k) <= 64]
@@ -473,7 +478,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session[key] = sanitized
     if needs_floor_seed:
         session["evidenceFloor"] = {}
-        seed_evidence_floor(session)
+        seed_evidence_floor(session, had_ledger=had_raw_ledger, raw_ledger_len=raw_ledger_len)
     _sanitize_state(session)
     damaged = session["stateRecovered"] or not isinstance(previous_recovery, bool)
     session["stateRecovered"] = damaged or previous_recovery

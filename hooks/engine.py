@@ -514,14 +514,17 @@ def _handle_pre_invocation(
                 directives["isApproval"] = False
             had_prev_turn = bool(session.get("lastTurnInputHash"))
             user_row_seen = has_new_explicit_user if had_prev_turn else (latest_user_step is not None)
-            # 显式 USER_INPUT 步号推进时，步号更大的编辑与结算必然发生在该用户输入之后，属于新回合：
-            # 统一按该步号回溯重置（与 Stop 的晚到用户行确认采用同一规则，不再依赖 initialNumSteps 水位）
+            # 同文案且显式 USER_INPUT 步号推进时，步号更大的编辑与结算必然发生在该用户输入之后，属于新回合：
+            # 统一按该步号回溯重置（与 Stop 的晚到用户行确认采用同一规则，不再依赖 initialNumSteps 水位）；
+            # 若输入文本已变化（input_changed），当前 PreInvocation 本身为新回合起点，必须全量重置绝不继承旧轮编辑。
             retroactive_cutoff: int | None = None
-            if has_new_explicit_user and type(latest_user_step) is int:
+            if not input_changed and has_new_explicit_user and type(latest_user_step) is int:
                 retroactive_cutoff = latest_user_step
             # 此前处于歧义待确认状态时，无步号结算按歧义重启时的调用序号水位归属
             stepless_floor = (
-                int(session.get("turnPendingSeq") or 0) if session.get("turnPendingConfirm") else None
+                int(session.get("turnPendingSeq") or 0)
+                if (not input_changed and session.get("turnPendingConfirm"))
+                else None
             )
             session["userRowPending"] = bool(not user_row_seen)
             session["turnPendingConfirm"] = False
@@ -1297,8 +1300,9 @@ def _handle_stop(
         breaker_triggered = False
         # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
         reconciled, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
-        if session.get("turnPendingConfirm"):
-            latest_u, _, _ = inspect_wakeup_steps(transcript_path)
+        pending_confirm_active = bool(session.get("turnPendingConfirm"))
+        if pending_confirm_active:
+            latest_u, has_sys_notice, latest_sys = inspect_wakeup_steps(transcript_path)
             last_u = session.get("lastUserInputStep")
             last_init = session.get("lastTurnInitialSteps")
             has_late_user = (
@@ -1308,23 +1312,40 @@ def _handle_stop(
                     or (last_u is None and type(last_init) is int and latest_u > last_init)
                 )
             )
-            session["turnPendingConfirm"] = False
-            reconciled = True
+            has_sys_wakeup = has_sys_notice and (
+                latest_sys is None
+                or not isinstance(last_init, int)
+                or latest_sys > last_init
+            )
             if has_late_user:
+                session["turnPendingConfirm"] = False
+                pending_confirm_active = False
                 session["lastUserInputStep"] = latest_u
                 session["userRowPending"] = False
+                reconciled = True
                 _reset_turn_state(
                     session, config, cutoff_step=latest_u,
                     stepless_floor_seq=int(session.get("turnPendingSeq") or 0),
                 )
+            elif has_sys_wakeup:
+                session["turnPendingConfirm"] = False
+                pending_confirm_active = False
+                reconciled = True
         overrides = session.get("turnOverrides") or {}
+
+        def allow_stop() -> bool:
+            """允许结束回合时清除尚未落定的歧义待确认标记；若拉回继续则保留，待后续事件或晚到用户行确认。"""
+            if pending_confirm_active:
+                session["turnPendingConfirm"] = False
+                return True
+            return reconciled
 
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。
         has_source_edits = bool(session["turnSourceEdited"] or session["editedSourceFiles"] or session["dirtySinceLastTest"])
         if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not has_source_edits:
-            return reconciled
+            return allow_stop()
         if session["pauseRetries"] or overrides.get("skipTests") or overrides.get("readOnlyOnly"):
-            return reconciled
+            return allow_stop()
         total_actions = int(session.get("totalActionCount") or 0)
 
         def pull_back(reason: str, *, audit: bool = True) -> bool:
@@ -1339,7 +1360,7 @@ def _handle_stop(
         breaker_mode = _breaker_mode(config)
         if session.get("circuitBreakerTripped") and breaker_mode != "off":
             if (breaker_mode == "force_ask" and session.get("breakerAskTriggered")) or session.get("breakerPrompted"):
-                return reconciled
+                return allow_stop()
             session["breakerPrompted"] = True
             if _plan_locked(session, config):
                 return pull_back(
@@ -1363,7 +1384,7 @@ def _handle_stop(
         last_stop = session.get("lastStopActionCount")
         last_stop_actions = int(last_stop if last_stop is not None else -1)
         if last_stop_actions >= 0 and total_actions <= last_stop_actions:
-            return reconciled
+            return allow_stop()
 
         # 2. Hunk 级反削弱断言审计：检测到未豁免的 skip 净增或断言净减 -> 拉回质询一次
         weak_events = list(session.get("testWeakeningEvents") or [])
@@ -1385,12 +1406,12 @@ def _handle_stop(
 
         # 仅在当前回合确实修改了源码（或存在跨 /compact 延续的未验证源码修改）时触发测试门禁
         if not has_source_edits and not carryover_dirty:
-            return reconciled
+            return allow_stop()
 
         effective_max = int(overrides["maxRetries"] if "maxRetries" in overrides else config.get("maxRetries", 3))
         current_retries = int(session.get("retryCount") or 0)
         if current_retries >= effective_max or (continuation_active and effective_max <= 0):
-            return reconciled
+            return allow_stop()
 
         rows = verification.snapshot(session)
         blocking = [row["name"] for row in rows if row["blocking"]]
@@ -1434,7 +1455,7 @@ def _handle_stop(
                 "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（含跨文件引用方核查），再向用户汇报最终结果。"
             )
 
-        return reconciled
+        return allow_stop()
 
     update_session(conv_id, _mutate, data_dir=data_dir)
     if breaker_triggered:
