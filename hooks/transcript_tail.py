@@ -513,6 +513,102 @@ def inspect_wakeup_context(path: Path | None) -> tuple[int | None, bool]:
     return latest_user_step, has_system_msg
 
 
+def lookup_step_call_id(path: Path | None, step: int | None) -> str:
+    """只读查找 transcript.jsonl 尾部窗口中指定结果步号对应的 tool_call_id（供省略 ID 升级兼容精确还原调用身份）。"""
+    if not path or type(step) is not int:
+        return ""
+    for rec in _iter_tail_records(path):
+        rec_type = str(rec.get("type") or "").upper()
+        if rec_type in _NON_RESULT_TYPES:
+            continue
+        if rec.get("step_index") != step:
+            continue
+        actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
+        if isinstance(actual_id, str) and actual_id.strip():
+            return actual_id.strip()
+    return ""
+
+
+def inspect_step_results_window(
+    path: Path | None, step: int | None
+) -> tuple[bool, bool, list[dict[str, Any]]]:
+    """扫描 transcript.jsonl 尾部窗口，提取全部有效结果行及可关联的规划命令/目录信息。
+
+    返回 (是否覆盖到 <= step 的锚点, 尾读是否截断了文件头部, 按步号升序排列的结果行列表)。
+    每行包含 step/callId/failed/passed/code/cmd/cwd，供旧会话升级撤销精准排除无关命令失败。
+    """
+    if not path or type(step) is not int:
+        return False, True, []
+    loaded = _read_tail_chunk(path, TAIL_READ_BYTES)
+    if loaded is None:
+        return False, True, []
+    raw_text, drop_first = loaded
+    records = list(_iter_jsonl_dicts(raw_text, drop_first_partial=drop_first))
+    planner_specs: dict[str, tuple[str, str]] = {}
+    bg_results: dict[str, tuple[int | None, str]] = {}
+    for rec in records:
+        rec_type = str(rec.get("type") or "").upper()
+        if rec_type == "PLANNER_RESPONSE":
+            tool_calls = rec.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                tname = str(tc.get("name") or "").strip().lower()
+                args = tc.get("args")
+                if not tc_id or tname not in ("run_command", "run_shell_command", "bash", "execute_command") or not isinstance(args, dict):
+                    continue
+                raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+                decoded = _decode_planner_cmd(raw_cmd)
+                raw_cwd = args.get("Cwd") or args.get("cwd") or args.get("WorkingDirectory") or args.get("workingDirectory")
+                cwd_val = _decode_planner_cmd(raw_cwd) if isinstance(raw_cwd, str) else ""
+                if decoded:
+                    planner_specs[tc_id] = (decoded, cwd_val)
+        elif rec_type == "SYSTEM_MESSAGE":
+            sys_content = str(rec.get("content") or "")
+            done_m = _BG_TASK_DONE_RE.search(sys_content)
+            if done_m:
+                rec_idx = rec.get("step_index")
+                bg_results[done_m.group(1)] = (
+                    rec_idx if type(rec_idx) is int else None,
+                    sys_content,
+                )
+    saw_anchor = False
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        idx = rec.get("step_index")
+        if type(idx) is not int:
+            continue
+        if idx <= step:
+            saw_anchor = True
+        rec_type = str(rec.get("type") or "").upper()
+        if rec_type in _NON_RESULT_TYPES:
+            continue
+        status = str(rec.get("status") or "").upper()
+        if status in NOT_EXECUTED_STATUSES:
+            continue
+        err, code = _extract_result_from_record(rec, bg_results)
+        failed = bool((code is not None and code != 0) or (err and status in ("ERROR", "FAILED", "FAILURE")))
+        passed = bool(code == 0 and not err)
+        if not failed and not passed:
+            continue
+        cid = str(rec.get("tool_call_id") or rec.get("toolCallId") or "").strip()
+        cmd_str, cwd_str = planner_specs.get(cid, ("", "")) if cid else ("", "")
+        rows.append({
+            "step": idx,
+            "callId": cid,
+            "failed": failed,
+            "passed": passed,
+            "code": code,
+            "cmd": cmd_str,
+            "cwd": cwd_str,
+        })
+    rows.sort(key=lambda r: r["step"])
+    return saw_anchor, drop_first, rows
+
+
 def has_failure_after_step(path: Path | None, step: int | None) -> bool | None:
     """扫描 transcript.jsonl 尾部窗口，判断 step 之后是否存在明确命令失败结果行。
 

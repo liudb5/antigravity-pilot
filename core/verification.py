@@ -376,6 +376,8 @@ def record(
     check_key: str = "",
     check_label: str = "",
     member_pairs: list[list[str]] | None = None,
+    anon: bool = False,
+    dir_fp: str = "",
 ) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
@@ -416,6 +418,8 @@ def record(
             item["eventKey"] = str(event_key)[:64]
         if cmd_hash:
             item["cmdHash"] = str(cmd_hash)[:64]
+        if dir_fp:
+            item["dirFp"] = str(dir_fp)[:64]
         if type(min_step) is int:
             item["minStep"] = min_step
             floor = launch_floor(session, revision)
@@ -442,6 +446,7 @@ def record(
                 members=members_pairs,
                 event_key=event_key,
                 result_step=step,
+                anon=anon,
             )
             _sync_verdict(session)
         return
@@ -457,6 +462,7 @@ def record(
             members=members_pairs,
             event_key=event_key,
             result_step=step,
+            anon=anon,
         )
     else:
         target_entries = [(resolved_key, resolved_label)] if (group or check_key) else [
@@ -584,6 +590,8 @@ def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> Non
     step_val = cand.get("step")
     if type(step_val) is int:
         entry["step"] = step_val
+    if cand.get("anon") is True:
+        entry["anon"] = True
     raw_members = cand.get("members")
     if isinstance(raw_members, (list, tuple)):
         mkeys = [str(mk)[:64] for mk in raw_members[:32] if isinstance(mk, str) and mk]
@@ -607,6 +615,7 @@ def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     base = {"rev": r_rev, "seq": r_seq, "code": rec.get("code")}
     ekey = str(rec.get("ekey") or "")[:64]
     r_step = rec.get("step") if type(rec.get("step")) is int else None
+    is_anon = rec.get("anon") is True
     out: list[tuple[str, dict[str, Any]]] = []
     key = rec.get("key")
     if isinstance(key, str) and key:
@@ -616,6 +625,8 @@ def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
                 cand["ekey"] = ekey
             if r_step is not None:
                 cand["step"] = r_step
+            if is_anon:
+                cand["anon"] = True
             out.append((key, cand))
         elif status == "passed":
             kind = "chain_pass" if members else "direct_pass"
@@ -624,6 +635,8 @@ def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
                 cand["ekey"] = ekey
             if r_step is not None:
                 cand["step"] = r_step
+            if is_anon:
+                cand["anon"] = True
             if members:
                 cand["members"] = [m[0] for m in members if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]]
             out.append((key, cand))
@@ -672,8 +685,9 @@ def find_evidence_by_step(
     check_key: str,
     event_key: str = "",
     require_unclaimed_ekey: bool = False,
+    anon_only: bool = False,
 ) -> dict[str, Any] | None:
-    """按精确结果步号与检查键回查证据账本和账本外水位（用于省略 callId 或旧会话精确步号定位）。"""
+    """按精确结果步号与检查键回查证据账本和账本外水位（用于省略 callId、反向补 ID 或旧会话精确步号定位）。"""
     if type(step) is not int or not check_key:
         return None
     for rec in reversed(_evidence_log(session)):
@@ -682,8 +696,11 @@ def find_evidence_by_step(
             and rec.get("key") == check_key
             and rec.get("step") == step
         ):
+            rec_anon = rec.get("anon") is True
+            if anon_only and not rec_anon:
+                continue
             ek = rec.get("ekey")
-            if require_unclaimed_ekey and isinstance(ek, str) and ek and ek != event_key:
+            if require_unclaimed_ekey and not rec_anon and isinstance(ek, str) and ek and ek != event_key:
                 continue
             members = [
                 m[0] for m in (rec.get("members") or [])
@@ -699,11 +716,16 @@ def find_evidence_by_step(
             }
             if isinstance(ek, str) and ek:
                 out["ekey"] = ek
+            if rec_anon:
+                out["anon"] = True
             return out
     ent = _evidence_floor(session).get(check_key)
     if isinstance(ent, dict) and ent.get("step") == step:
+        ent_anon = ent.get("anon") is True
+        if anon_only and not ent_anon:
+            return None
         ek = ent.get("ekey")
-        if not (require_unclaimed_ekey and isinstance(ek, str) and ek and ek != event_key):
+        if not (require_unclaimed_ekey and not ent_anon and isinstance(ek, str) and ek and ek != event_key):
             out = {
                 "rev": ent["rev"],
                 "seq": ent["seq"],
@@ -714,6 +736,8 @@ def find_evidence_by_step(
             }
             if isinstance(ek, str) and ek:
                 out["ekey"] = ek
+            if ent_anon:
+                out["anon"] = True
             return out
     return None
 
@@ -879,6 +903,18 @@ def _evict_to_floor(session: dict[str, Any], rec: Any) -> None:
             cancelled.append(ek)
             if len(cancelled) > 256:
                 del cancelled[:-256]
+            c_entries = session.get("cancelledEntries")
+            if not isinstance(c_entries, list):
+                c_entries = session["cancelledEntries"] = []
+            if not any(isinstance(e, dict) and e.get("ekey") == ek for e in c_entries):
+                ce: dict[str, Any] = {
+                    "ekey": ek,
+                    "hasId": rec.get("anon") is not True,
+                    "isCheck": True,
+                }
+                if type(rec.get("step")) is int:
+                    ce["step"] = rec["step"]
+                c_entries.append(ce)
         return
     for key, cand in _record_candidates(rec):
         _floor_merge(session, key, cand)
@@ -968,6 +1004,7 @@ def _record_evidence(
     cancelled: bool = False,
     event_key: str = "",
     result_step: int | None = None,
+    anon: bool = False,
 ) -> None:
     """将脱敏确定结果写入证据账本（即便当前被更新证据覆盖也记录，供后续撤销/改判重算）。"""
     if revision < 0 or type(seq) is not int or seq <= 0 or not key or status not in ("passed", "failed"):
@@ -991,6 +1028,8 @@ def _record_evidence(
         entry["ekey"] = str(event_key)[:64]
     if type(result_step) is int:
         entry["step"] = result_step
+    if anon:
+        entry["anon"] = True
     log = _evidence_log(session)
     for idx, rec in enumerate(log):
         if isinstance(rec, dict) and rec.get("seq") == seq:
@@ -998,6 +1037,8 @@ def _record_evidence(
                 entry["ekey"] = rec["ekey"][:64]
             if "step" not in entry and type(rec.get("step")) is int:
                 entry["step"] = rec["step"]
+            if "anon" not in entry and rec.get("anon") is True:
+                entry["anon"] = True
             log[idx] = entry
             return
     log.append(entry)
@@ -1019,6 +1060,7 @@ def _apply_result(
     members: list[list[str]] | tuple[list[str], ...] = (),
     event_key: str = "",
     result_step: int | None = None,
+    anon: bool = False,
 ) -> None:
     """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
     if revision < 0:
@@ -1034,6 +1076,7 @@ def _apply_result(
         members=members,
         event_key=event_key,
         result_step=result_step,
+        anon=anon,
     )
     checks = session["checks"]
     if status == "passed" and members:
@@ -1326,6 +1369,7 @@ def settle(
     if config is not None:
         sync_requirements(session, config)
     item_step = item.get("step") if type(item.get("step")) is int else None
+    item_anon = not bool(str(item.get("callId") or "").strip())
     _apply_result(
         session,
         key=item["key"],
@@ -1337,6 +1381,7 @@ def settle(
         members=item.get("members") or (),
         event_key=event_key or str(item.get("eventKey") or ""),
         result_step=item_step,
+        anon=item_anon,
     )
     _sync_verdict(session)
 
@@ -1354,6 +1399,7 @@ def apply_settled_failure(
     event_key: str = "",
     result_step: int | None = None,
     config: dict[str, Any] | None = None,
+    anon: bool = False,
 ) -> None:
     """按已脱敏检查键写入或改判失败结果；改判既有通过时同步更新账本并重算组合键与所有成员键。"""
     if config is not None:
@@ -1376,6 +1422,7 @@ def apply_settled_failure(
             cancelled=False,
             event_key=event_key,
             result_step=result_step,
+            anon=anon,
         )
         _recompute_keys(
             session,
@@ -1398,6 +1445,7 @@ def apply_settled_failure(
             members=(),
             event_key=event_key,
             result_step=result_step,
+            anon=anon,
         )
     _sync_verdict(session)
 

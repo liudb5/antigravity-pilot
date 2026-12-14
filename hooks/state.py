@@ -35,8 +35,12 @@ SESSION_TTL_SECONDS = 7 * 24 * 3600
 MAX_PENDING_PLAIN = 16
 # 非只读普通命令启动顺序表上限（PreToolUse 占位 seq，独立于 calls 与检查表，静默 FIFO 淘汰）
 MAX_PLAIN_CALL_ORDER = 64
-# 上一回合脱敏失败流水快照上限（供跨回合迟到的旧轮失败独立检测旧轮熔断，绝不混入新轮计数）
+# 上一回合脱敏失败流水快照上限（向后兼容镜像）
 MAX_PRIOR_OUTCOMES = 16
+# 历史回合分桶熔断流水上限（按回合独立保留边界、流水与熔断状态，支持跨三轮以上延迟结算与撤销重算）
+MAX_PRIOR_TURNS = 8
+# 结构化终态取消记录上限（检查命令优先保留，普通命令取消绝不挤出检查命令取消记录）
+MAX_CANCELLED_ENTRIES = 256
 
 DEFAULT_HOST_PAYLOAD_STATS: dict[str, int] = {
     "runCommandTotal": 0,
@@ -71,8 +75,14 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastPassSeq": 0,
     # 脱敏结算流水（最多 64 条），供乱序回填时按 seq 顺序重放失败与熔断计数
     "outcomeLog": [],
-    # 上一回合脱敏结算流水快照（最多 16 条），用于新轮收到旧轮迟到失败时独立核验旧轮真实熔断
+    # 当前回合结算流水是否曾发生容量裁剪（裁剪后禁止仅凭乱序插入自动解除熔断）
+    "outcomeTrimmed": False,
+    # 上一回合脱敏结算流水快照（兼容镜像，最多 16 条）
     "priorTurnOutcomes": [],
+    # 按回合分桶的历史脱敏结算流水（最多 8 个历史回合，各自维护边界、流水与独立熔断状态）
+    "priorTurns": [],
+    # 无流水预置/旧版会话保留的粘性熔断标记（仅在明确解锁时清除）
+    "breakerSticky": False,
     # 待对账非只读普通命令队列（独立于 pendingReconciles，仅用于真实宿主晚落盘时的失败与熔断回填，最多 16 条）
     "pendingPlainOutcomes": [],
     # 非只读普通命令启动顺序表（eventKey -> {"rev": int, "seq": int, "step"?: int}，独立于 calls，最多 64 条）
@@ -101,8 +111,13 @@ DEFAULT_SESSION: dict[str, Any] = {
     # 已结算调用的脱敏摘要（eventKey -> {"rev": int, "seq": int, "ok": bool}），供冲突终态回调撤销认证
     "settledCalls": {},
     "recentCalls": [],
-    # 已取消、被硬拒绝或冲突改判的调用键（最多 256 条，不受普通成功调用滚动挤出，阻止迟到 DONE/0 重放复活）
+    # 已取消、被硬拒绝或冲突改判的调用键（最多 256 条，向后兼容旧版去重列表）
     "cancelledCalls": [],
+    # 结构化终态取消/拒执行记录（含 hasId/isCheck/step/cmdHash/dirFp，区分独立 ID 与匿名调用，检查取消优先保留）
+    "cancelledEntries": [],
+    # 检查取消记录是否发生过容量溢出，以及被淘汰检查取消的最大步号（溢出时保守阻断无 PreToolUse 迟到成功）
+    "cancelledCheckOverflow": False,
+    "cancelledEvictedMaxStep": None,
     "lastFailureKey": "",
     "failureKind": "",
     "repeatedFailures": 0,
@@ -266,7 +281,10 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         valid = type(value) is type(default)
         if default is None:
             valid = value is None or type(value) is (
-                int if key in ("lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep", "turnStartStep") else bool
+                int if key in (
+                    "lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep",
+                    "turnStartStep", "cancelledEvictedMaxStep",
+                ) else bool
             )
         if key == "updatedAt":
             valid = type(value) in (int, float)
@@ -413,6 +431,18 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                         entry["step"] = v["step"]
                     else:
                         session["stateRecovered"] = True
+                if "anon" in v:
+                    if type(v["anon"]) is bool:
+                        if v["anon"]:
+                            entry["anon"] = True
+                    else:
+                        session["stateRecovered"] = True
+                if "dirFp" in v:
+                    if isinstance(v["dirFp"], str) and len(v["dirFp"]) <= 64:
+                        if v["dirFp"]:
+                            entry["dirFp"] = v["dirFp"]
+                    else:
+                        session["stateRecovered"] = True
                 clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -475,6 +505,48 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["cancelledCalls"] = clean_cancelled[-256:]
     else:
         session["cancelledCalls"] = []
+        session["stateRecovered"] = True
+    raw_c_entries = session.get("cancelledEntries")
+    if isinstance(raw_c_entries, list):
+        clean_c_entries: list[dict[str, Any]] = []
+        for item in raw_c_entries:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("ekey"), str) and item["ekey"] and len(item["ekey"]) <= 64
+                and type(item.get("hasId", True)) is bool
+                and type(item.get("isCheck", False)) is bool
+                and (item.get("step") is None or type(item.get("step")) is int)
+                and (item.get("plannerStep") is None or type(item.get("plannerStep")) is int)
+                and isinstance(item.get("cmdHash", ""), str) and len(item.get("cmdHash", "")) <= 64
+                and isinstance(item.get("dirFp", ""), str) and len(item.get("dirFp", "")) <= 64
+            ):
+                ce: dict[str, Any] = {
+                    "ekey": item["ekey"],
+                    "hasId": bool(item.get("hasId", True)),
+                    "isCheck": bool(item.get("isCheck", False)),
+                }
+                if type(item.get("step")) is int:
+                    ce["step"] = item["step"]
+                if type(item.get("plannerStep")) is int:
+                    ce["plannerStep"] = item["plannerStep"]
+                if item.get("cmdHash"):
+                    ce["cmdHash"] = item["cmdHash"]
+                if item.get("dirFp"):
+                    ce["dirFp"] = item["dirFp"]
+                clean_c_entries.append(ce)
+            else:
+                session["stateRecovered"] = True
+        if len(clean_c_entries) > MAX_CANCELLED_ENTRIES:
+            checks_only = [e for e in clean_c_entries if e.get("isCheck")]
+            plains_only = [e for e in clean_c_entries if not e.get("isCheck")]
+            keep_checks = checks_only[-MAX_CANCELLED_ENTRIES:]
+            rem = MAX_CANCELLED_ENTRIES - len(keep_checks)
+            keep_plains = plains_only[-rem:] if rem > 0 else []
+            keep_set = {id(e) for e in keep_checks} | {id(e) for e in keep_plains}
+            clean_c_entries = [e for e in clean_c_entries if id(e) in keep_set]
+        session["cancelledEntries"] = clean_c_entries
+    else:
+        session["cancelledEntries"] = []
         session["stateRecovered"] = True
     raw_marks = session.get("turnPendingMarks")
     if isinstance(raw_marks, list):
@@ -662,10 +734,21 @@ def record_run_command_payload(
 
 
 def clear_breaker_state(session: dict[str, Any]) -> None:
-    """统一重置熔断锁状态与失败计数。"""
-    session.update(circuitBreakerTripped=False, breakerPrompted=False, breakerAskTriggered=False,
-                   pendingBreakerUnlockCallIds=[], outcomeLog=[], priorTurnOutcomes=[],
-                   pendingPlainOutcomes=[], lastFailSeq=0, lastPassSeq=0)
+    """统一重置熔断锁状态、各回合失败流水与失败计数（仅在明确解锁或关闭熔断时调用）。"""
+    session.update(
+        circuitBreakerTripped=False,
+        breakerSticky=False,
+        breakerPrompted=False,
+        breakerAskTriggered=False,
+        pendingBreakerUnlockCallIds=[],
+        outcomeLog=[],
+        outcomeTrimmed=False,
+        priorTurnOutcomes=[],
+        priorTurns=[],
+        pendingPlainOutcomes=[],
+        lastFailSeq=0,
+        lastPassSeq=0,
+    )
     reset_failures(session)
 
 
@@ -772,7 +855,7 @@ def cleanup_old_sessions(
 
 
 _QUEUE_INT_FIELDS = ("step", "minStep", "launchFloor")
-_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64}
+_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64, "dirFp": 64}
 
 
 def _clean_members(raw: Any) -> list[list[str]] | None:
@@ -877,6 +960,18 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                         item_out["cmdHash"] = rec["cmdHash"][:64]
                     else:
                         session["stateRecovered"] = True
+                if "anon" in rec:
+                    if type(rec["anon"]) is bool:
+                        if rec["anon"]:
+                            item_out["anon"] = True
+                    else:
+                        session["stateRecovered"] = True
+                if "dirFp" in rec:
+                    if isinstance(rec["dirFp"], str) and len(rec["dirFp"]) <= 64:
+                        if rec["dirFp"]:
+                            item_out["dirFp"] = rec["dirFp"]
+                    else:
+                        session["stateRecovered"] = True
                 cleaned.append(item_out)
             else:
                 session["stateRecovered"] = True
@@ -887,6 +982,47 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     session["priorTurnOutcomes"] = _clean_outcome_list(
         session.get("priorTurnOutcomes") if "priorTurnOutcomes" in session else [], MAX_PRIOR_OUTCOMES
     )
+    raw_prior_turns = session.get("priorTurns")
+    if isinstance(raw_prior_turns, list):
+        clean_turns: list[dict[str, Any]] = []
+        for turn in raw_prior_turns:
+            if (
+                isinstance(turn, dict)
+                and (turn.get("startStep") is None or type(turn.get("startStep")) is int)
+                and (turn.get("endStep") is None or type(turn.get("endStep")) is int)
+                and type(turn.get("startSeq", 0)) is int and turn.get("startSeq", 0) >= 0
+                and type(turn.get("endSeq", 0)) is int and turn.get("endSeq", 0) >= 0
+                and type(turn.get("trimmed", False)) is bool
+                and type(turn.get("tripped", False)) is bool
+                and isinstance(turn.get("outcomes", []), list)
+            ):
+                t_outcomes = _clean_outcome_list(turn.get("outcomes") or [], 64)
+                clean_turns.append({
+                    "startStep": turn.get("startStep"),
+                    "endStep": turn.get("endStep"),
+                    "startSeq": int(turn.get("startSeq", 0)),
+                    "endSeq": int(turn.get("endSeq", 0)),
+                    "outcomes": t_outcomes,
+                    "trimmed": bool(turn.get("trimmed", False)),
+                    "tripped": bool(turn.get("tripped", False)),
+                })
+            else:
+                session["stateRecovered"] = True
+        if not clean_turns and session["priorTurnOutcomes"]:
+            # 从第十四轮会话平滑迁移：仅含 priorTurnOutcomes 无 priorTurns 时构造单历史桶
+            clean_turns.append({
+                "startStep": None,
+                "endStep": session.get("turnStartStep") if type(session.get("turnStartStep")) is int else None,
+                "startSeq": 0,
+                "endSeq": int(session.get("turnStartSeq") or 0),
+                "outcomes": list(session["priorTurnOutcomes"]),
+                "trimmed": False,
+                "tripped": False,
+            })
+        session["priorTurns"] = clean_turns[-MAX_PRIOR_TURNS:]
+    else:
+        session["priorTurns"] = []
+        session["stateRecovered"] = True
     raw_plain = session.get("pendingPlainOutcomes")
     if isinstance(raw_plain, list):
         clean_plain: list[dict[str, Any]] = []
@@ -977,8 +1113,14 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 ev_item["step"] = rec["step"]
             else:
                 session["stateRecovered"] = True
+        if "anon" in rec:
+            if type(rec["anon"]) is bool:
+                if rec["anon"]:
+                    ev_item["anon"] = True
+            else:
+                session["stateRecovered"] = True
         clean_evidence.append(ev_item)
-        # 跨版本升级兼容：旧版 evidenceLog 中已取消且带 ekey 的调用在加载时同步补入 cancelledCalls，
+        # 跨版本升级兼容：旧版 evidenceLog 中已取消且带 ekey 的调用在加载时同步补入 cancelledCalls 与 cancelledEntries，
         # 避免升级后账本淘汰该取消记录时迟到 DONE/0 重新复活
         if ev_item["cancelled"] and "ekey" in ev_item:
             cancelled = session.get("cancelledCalls")
@@ -986,6 +1128,18 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 cancelled.append(ev_item["ekey"])
                 if len(cancelled) > 256:
                     del cancelled[:-256]
+            c_entries = session.get("cancelledEntries")
+            if isinstance(c_entries, list) and not any(
+                isinstance(e, dict) and e.get("ekey") == ev_item["ekey"] for e in c_entries
+            ):
+                ce_item: dict[str, Any] = {
+                    "ekey": ev_item["ekey"],
+                    "hasId": not bool(ev_item.get("anon")),
+                    "isCheck": True,
+                }
+                if "step" in ev_item:
+                    ce_item["step"] = ev_item["step"]
+                c_entries.append(ce_item)
     session["evidenceLog"] = clean_evidence[-MAX_EVIDENCE_LOG:]
     raw_floor = session.get("evidenceFloor")
     clean_floor: dict[str, dict[str, Any]] = {}
@@ -1009,6 +1163,12 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 if "step" in fv:
                     if type(fv["step"]) is int:
                         fl_item["step"] = fv["step"]
+                    else:
+                        session["stateRecovered"] = True
+                if "anon" in fv:
+                    if type(fv["anon"]) is bool:
+                        if fv["anon"]:
+                            fl_item["anon"] = True
                     else:
                         session["stateRecovered"] = True
                 if "members" in fv:
