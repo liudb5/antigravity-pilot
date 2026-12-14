@@ -15,6 +15,7 @@ from core.redaction import command_label, redact, safe_path
 from core.verification import (
     MAX_CHAIN_PASSES,
     MAX_CLAIMED_STEPS,
+    MAX_EVIDENCE_LOG,
     MAX_PENDING_RECONCILES,
     MAX_REVISION_STEPS,
     STATES,
@@ -61,6 +62,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastPassSeq": 0,
     # 脱敏结算流水（最多 64 条），供乱序回填时按 seq 顺序重放失败与熔断计数
     "outcomeLog": [],
+    # 脱敏证据账本（最多 128 条，FIFO），供撤销或冲突改判时按 (rev, seq) 全序重算检查状态
+    "evidenceLog": [],
     # 会话执行目录锚点的单向脱敏指纹（优先工作区根路径，缺省取首次 cwd），用于隔离不同执行目录的同名检查
     "scopeAnchor": "",
     "checks": {},
@@ -684,6 +687,43 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             session["stateRecovered"] = True
     clean_outcomes.sort(key=lambda it: it["seq"])
     session["outcomeLog"] = clean_outcomes[-64:]
+    raw_evidence = session.get("evidenceLog") or []
+    clean_evidence: list[dict[str, Any]] = []
+    for rec in raw_evidence:
+        if not (
+            isinstance(rec, dict)
+            and type(rec.get("seq")) is int and rec["seq"] > 0
+            and type(rec.get("rev")) is int and rec["rev"] >= 0
+            and isinstance(rec.get("key"), str) and rec["key"]
+            and rec.get("status") in ("passed", "failed")
+            and (rec.get("code") is None or type(rec.get("code")) is int)
+            and isinstance(rec.get("label", ""), str)
+            and type(rec.get("cancelled", False)) is bool
+        ):
+            session["stateRecovered"] = True
+            continue
+        raw_members = rec.get("members", [])
+        if not (
+            isinstance(raw_members, list)
+            and all(
+                isinstance(m, list) and len(m) == 2
+                and isinstance(m[0], str) and m[0] and isinstance(m[1], str)
+                for m in raw_members
+            )
+        ):
+            session["stateRecovered"] = True
+            continue
+        clean_evidence.append({
+            "seq": rec["seq"],
+            "rev": rec["rev"],
+            "key": rec["key"][:64],
+            "status": rec["status"],
+            "code": rec.get("code"),
+            "label": command_label(rec.get("label", ""))[:120],
+            "members": [[m[0][:64], command_label(m[1])[:120]] for m in raw_members[:32]],
+            "cancelled": bool(rec.get("cancelled", False)),
+        })
+    session["evidenceLog"] = clean_evidence[-MAX_EVIDENCE_LOG:]
     for map_key in ("revisionSteps", "revisionEditSteps"):
         raw_rev_steps = session.get(map_key)
         if isinstance(raw_rev_steps, dict):
@@ -705,6 +745,7 @@ def _downgrade_damaged(session: dict[str, Any]) -> None:
     session["pendingReconciles"] = []
     session["chainPasses"] = {}
     session["settledCalls"] = {}
+    session["evidenceLog"] = []
     for check in session["checks"].values():
         clear_pending_meta(check)
         if check["status"] == "passed":
