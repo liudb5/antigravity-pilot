@@ -4782,3 +4782,388 @@ class TwelfthRoundAuditRegressionTests(_AuditRegressionBase):
         self.assertEqual(repaired["evidenceFloor"]["k1"].get("members"), ["m1", "m2"])
         self.assertNotIn("ekey", repaired["evidenceFloor"]["k2"])
         self.assertNotIn("members", repaired["evidenceFloor"]["k2"])
+
+
+class ThirteenthRoundAuditRegressionTests(_AuditRegressionBase):
+    """第十三轮复检发现的回归与边界场景：普通命令冲突熔断、旧会话升级取消、无 callId 精确步号、128 次后取消重放、双重启边界与多用户行交错。"""
+
+    LINT, TEST = "npm run lint", "npm test"
+    PLAIN = "python3 scripts/missing.py"
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _cancel(self, step: int, cmd: str) -> None:
+        self._post(self._tc(cmd, f"c{step}"), stepIdx=step, status="CANCELLED")
+
+    def _patch_state(self, **patch) -> dict:
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.update(patch)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return raw
+
+    def _r13_turn_case(self, tag: str) -> None:
+        self.cid = f"r13-{tag}"
+        self.tp = self.root / f"r13_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            requiredChecks=[self.TEST],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+        )
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "修复接口"}],
+        )
+        self.event(
+            "PreInvocation",
+            lastUserInput="修复接口",
+            invocationNum=3,
+            initialNumSteps=0,
+            transcriptPath=str(self.tp),
+        )
+        self._post({"name": "edit_file", "id": "e1", "args": {"Path": str(self.workspace / "app.ts")}}, stepIdx=1)
+
+    def _inv(self, n: int, start: int, text: str = "修复接口") -> None:
+        self.event(
+            "PreInvocation",
+            lastUserInput=text,
+            invocationNum=n,
+            initialNumSteps=start,
+            transcriptPath=str(self.tp),
+        )
+
+    def _notice(self, step: int) -> None:
+        self._append_jsonl(
+            self.tp,
+            [{
+                "step_index": step,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": 'Task id "task6" finished with result:\nCommand exited with code 0.\n',
+            }],
+        )
+
+    def _msg(self, step: int, text: str = "修复接口") -> None:
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": step, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": text}],
+        )
+
+    def test_A_plain_command_late_failure_error_and_cancel_account_breaker(self):
+        """场景 A：非只读普通命令的迟到 FAILED/error 与 CANCELLED 正确回溯 outcomeLog 并触发熔断（含旧会话无 ekey 与省略 callId）。"""
+        for mode in ("late", "late_error", "late_legacy_no_ekey", "late_no_id"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r13-a-{mode}")
+                self._logged(2, self.TEST, 0)
+                self._logged(3, self.PLAIN, 0)
+                if mode == "late_legacy_no_ekey":
+                    raw = self.state()
+                    for rec in raw["outcomeLog"]:
+                        rec.pop("ekey", None)
+                    self._patch_state(outcomeLog=raw["outcomeLog"])
+                tc3 = self._tc(self.PLAIN, None if mode == "late_no_id" else "c3")
+                if mode == "late_error":
+                    self._post(tc3, stepIdx=3, error="Command failed")
+                else:
+                    self._post(tc3, stepIdx=3, status="FAILED", exitCode=1)
+                self._logged(4, self.PLAIN, 1)
+                self._logged(5, self.PLAIN, 1)
+                st = self.state()
+                self.assertEqual((st["consecutiveCmdFailures"], st["circuitBreakerTripped"]), (3, True))
+                self.assertEqual(self._stop().get("decision"), "continue")
+
+        # 两次失败后普通命令成功但随后被取消：恢复为连续失败 2 次，第 3 次失败触发熔断；未取消则仅计 1 次
+        for cancelled in (True, False):
+            with self.subTest(cancelled=cancelled):
+                self._reset_case(f"r13-a-cancel-{cancelled}")
+                self._logged(2, self.TEST, 0)
+                self._logged(3, self.PLAIN, 1)
+                self._logged(4, self.PLAIN, 2)
+                self._logged(5, self.PLAIN, 0)
+                if cancelled:
+                    self._cancel(5, self.PLAIN)
+                self._logged(6, self.PLAIN, 1)
+                st = self.state()
+                if cancelled:
+                    self.assertEqual((st["consecutiveCmdFailures"], st["circuitBreakerTripped"]), (3, True))
+                else:
+                    self.assertEqual((st["consecutiveCmdFailures"], st["circuitBreakerTripped"]), (1, False))
+
+    def test_B_legacy_recent_call_with_evicted_settled_revokes_single_and_chain(self):
+        """场景 B：旧会话升级后调用仍在 recentCalls 但已被挤出 settledCalls 且账本无 ekey，正反取消单项或组合通过均能正确撤销且不误伤更高步号全新调用。"""
+        lint, test = self.LINT, self.TEST
+        chain = f"{lint} && {test}"
+        for rev_order in (False, True):
+            with self.subTest(case="single", reverse=rev_order):
+                self._reset_case(f"r13-b-single-{rev_order}")
+                self._logged(3, "pytest test_imports.py", 0)
+                self._logged(4, test, 0)
+                self._logged(5, test, 0)
+                raw = self.state()
+                # 模拟 8168cf9 升级：c4/c5 仍在 recentCalls，账本无 ekey/step，且 c4 已从 settledCalls 挤出
+                c4_key = fingerprint("c4")
+                for rec in raw["evidenceLog"]:
+                    rec.pop("ekey", None)
+                    rec.pop("step", None)
+                settled = {k: {fk: fv for fk, fv in v.items() if fk != "step"} for k, v in raw["settledCalls"].items() if k != c4_key}
+                self._patch_state(evidenceLog=raw["evidenceLog"], settledCalls=settled, outcomeLog=[])
+                # 红队防线：更高步号的全新未执行调用（跳过 PreToolUse）不得误撤旧版已通过检查
+                self._post(self._tc(test, "c99"), stepIdx=99, status="CANCELLED")
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+                for step in ([5, 4] if rev_order else [4, 5]):
+                    self._cancel(step, test)
+                self._logged(6, lint, 0)
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+                self.assertEqual(self._stop().get("decision"), "continue")
+
+        # 组合失败后整组通过，升级时 c4 留在 recentCalls 但已滚出 settledCalls 且无 ekey
+        self._reset_case("r13-b-chain")
+        self._logged(2, chain, 1)
+        self._logged(4, chain, 0)
+        raw = self.state()
+        for rec in raw["evidenceLog"]:
+            rec.pop("ekey", None)
+            rec.pop("step", None)
+        self._patch_state(evidenceLog=raw["evidenceLog"], settledCalls={}, outcomeLog=[])
+        self._cancel(4, chain)
+        self._logged(5, lint, 0)
+        self._logged(6, test, 0)
+        self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+        self._logged(7, chain, 0)
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_C_legacy_evicted_from_all_windows_revokes_without_harming_newer_ekey(self):
+        """场景 C：旧会话升级后 c3 已滚出 recentCalls/settledCalls/outcomeLog 且仅留无 ekey 账本/水位，取消 c3 正确撤销且不误伤后续带 ekey 的新版通过。"""
+        test, lint = self.TEST, self.LINT
+        for in_floor in (False, True):
+            with self.subTest(in_floor=in_floor):
+                self._reset_case(f"r13-c-{in_floor}")
+                self._logged(2, test, 1)
+                self._logged(3, test, 0)
+                if in_floor:
+                    for i in range(4, 132):
+                        self._logged(i, lint, 0)
+                raw = self.state()
+                for rec in raw["evidenceLog"]:
+                    rec.pop("ekey", None)
+                    rec.pop("step", None)
+                for fv in raw["evidenceFloor"].values():
+                    fv.pop("ekey", None)
+                    fv.pop("step", None)
+                c3_key = fingerprint("c3")
+                recent = [k for k in raw["recentCalls"] if k != c3_key]
+                settled = {k: v for k, v in raw["settledCalls"].items() if k != c3_key}
+                self._patch_state(
+                    recentCalls=recent,
+                    settledCalls=settled,
+                    outcomeLog=[],
+                    evidenceLog=raw["evidenceLog"],
+                    evidenceFloor=raw["evidenceFloor"],
+                )
+                self._cancel(3, test)
+                self._logged(140, lint, 0)
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+                self._logged(141, test, 0)
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+                # 新版带 ekey 的 test 通过后，收到其他无记录旧调用取消不得误撤新版通过
+                self._post(self._tc(test, "c_legacy_other"), stepIdx=2, status="CANCELLED")
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_D_omit_call_id_cancels_exact_step_without_revoking_newer_pass(self):
+        """场景 D：跨回合清空 outcomeLog 后省略 callId 取消：按精确步号撤销目标，绝不拿旧步号误撤最新通过（兼容旧会话无 step 且后跟其他检查）。"""
+        test, lint = self.TEST, self.LINT
+        for fresh in (True, False):
+            for cancel_step, after_lint in ((2, False), (4, False), (2, True), (4, True)):
+                with self.subTest(fresh=fresh, cancel_step=cancel_step, after_lint=after_lint):
+                    self._reset_case(f"r13-d-{fresh}-{cancel_step}-{after_lint}")
+                    self._logged(2, test, 0)
+                    self._logged(3, test, 1)
+                    self._logged(4, test, 0)
+                    if after_lint:
+                        self._logged(5, lint, 0)
+                    self._msg(6, "检查修复")
+                    self._inv(0, 7, "检查修复")
+                    if not fresh:
+                        raw = self.state()
+                        for rec in raw["evidenceLog"]:
+                            rec.pop("ekey", None)
+                            rec.pop("step", None)
+                        settled = {k: {fk: fv for fk, fv in v.items() if fk != "step"} for k, v in raw["settledCalls"].items()}
+                        self._patch_state(evidenceLog=raw["evidenceLog"], settledCalls=settled)
+                    self._post(self._tc(test, None), stepIdx=cancel_step, status="CANCELLED")
+                    self._logged(8, lint, 0)
+                    passed = build_verification_report(self.cid, self.data)["passed"]
+                    if cancel_step == 4:
+                        self.assertIsNot(passed, True)
+                    else:
+                        self.assertIs(passed, True)
+
+    def test_E_background_wake_then_same_text_resend_clears_old_turn_and_untrips_mixed_breaker(self):
+        """场景 E：后台唤醒期间发生无步号编辑与失败，随后同文案真重发并晚落盘 USER_INPUT 时精准清理旧轮，且解除混算误熔断但绝不自动解锁真实旧熔断。"""
+        for via_pre in (False, True):
+            with self.subTest(case="clear", via_pre=via_pre):
+                self._r13_turn_case(f"e-clear-{via_pre}")
+                self._notice(8)
+                self._inv(0, 9)
+                self._post({"name": "edit_file", "id": "e11", "args": {"Path": str(self.workspace / "app.ts")}})
+                c12 = self._tc(self.TEST, "c12")
+                self._pre(c12)
+                self._post(c12, status="FAILED", exitCode=1)
+                self._inv(0, 19)
+                self._msg(20)
+                if via_pre:
+                    self._inv(1, 22)
+                stop = self._stop()
+                st = self.state()
+                self.assertIsNone(stop.get("decision"))
+                self.assertFalse(st["turnSourceEdited"])
+                self.assertEqual(st["consecutiveCmdFailures"], 0)
+                self.assertEqual(st.get("lastUserInputStep"), 20)
+
+        # 混算误熔断：旧轮仅 1 次失败未熔断，重发后新轮 2 次失败先混算触发熔断，晚到 msg(20) 后清误熔断并保留 2 次真实失败
+        self._r13_turn_case("e-late-more")
+        self._notice(8)
+        self._inv(0, 9)
+        self._post({"name": "edit_file", "id": "e11", "args": {"Path": str(self.workspace / "app.ts")}})
+        c12 = self._tc(self.TEST, "c12")
+        self._pre(c12)
+        self._post(c12, status="FAILED", exitCode=1)
+        self._inv(0, 19)
+        self._msg(20)
+        for i in (21, 22):
+            c = self._tc(self.TEST, f"c{i}")
+            self._pre(c)
+            self._post(c, stepIdx=i, status="FAILED", exitCode=1)
+        self.assertTrue(self.state()["circuitBreakerTripped"])
+        stop = self._stop()
+        st = self.state()
+        self.assertIsNone(stop.get("decision"))
+        self.assertFalse(st["turnSourceEdited"])
+        self.assertEqual((st["consecutiveCmdFailures"], st["circuitBreakerTripped"]), (2, False))
+
+        # 安全底线：若在重发前旧轮已真正触发熔断，晚到 msg(20) 绝不得自动解锁
+        self._r13_turn_case("e-real-tripped")
+        self._notice(8)
+        self._inv(0, 9)
+        for i in (10, 11, 12):
+            c = self._tc(self.TEST, f"c{i}")
+            self._pre(c)
+            self._post(c, status="FAILED", exitCode=1)
+        self.assertTrue(self.state()["circuitBreakerTripped"])
+        self._inv(0, 19)
+        self._msg(20)
+        self._stop()
+        self.assertTrue(self.state()["circuitBreakerTripped"])
+
+    def test_F_multiple_delayed_user_rows_with_notice_starts_new_turn(self):
+        """场景 F：userRowPending 期间同时补落两条显式 USER_INPUT 并伴随系统通知时切入新回合，仅落单条时仍补齐步号保留本轮。"""
+        text = "修正参数"
+        for mode in ("notice", "quiet", "notice_stepless", "single"):
+            with self.subTest(mode=mode):
+                self._r13_turn_case(f"f-{mode}")
+                self._inv(0, 5, text)
+                if mode == "notice_stepless":
+                    self._post({"name": "edit_file", "id": "e6", "args": {"Path": str(self.workspace / "app.ts")}})
+                    c7 = self._tc(self.TEST, "c7")
+                    self._pre(c7)
+                    self._post(c7, status="FAILED", exitCode=1)
+                else:
+                    self._post({"name": "edit_file", "id": "e6", "args": {"Path": str(self.workspace / "app.ts")}}, stepIdx=6)
+                    c7 = self._tc(self.TEST, "c7")
+                    self._pre(c7)
+                    self._post(c7, stepIdx=7, status="FAILED", exitCode=1)
+                self._msg(5, text)
+                if mode != "single":
+                    self._msg(8, text)
+                if mode != "quiet":
+                    self._notice(9)
+                self._inv(0, 10, text)
+                stop = self._stop()
+                st = self.state()
+                if mode == "single":
+                    self.assertTrue(st["turnSourceEdited"])
+                    self.assertEqual(st["consecutiveCmdFailures"], 1)
+                    self.assertEqual(stop.get("decision"), "continue")
+                else:
+                    self.assertFalse(st["turnSourceEdited"])
+                    self.assertEqual(st["consecutiveCmdFailures"], 0)
+                    self.assertEqual(st.get("lastUserInputStep"), 8)
+                    self.assertIsNone(stop.get("decision"))
+
+    def test_H_cancelled_call_stays_blocked_after_128_calls_and_legacy_upgrade(self):
+        """场景 H：取消或改判失败的调用历经 128 次 lint/pwd（或从旧版仅含已取消账本记录升级后淘汰）后，迟到重复 DONE/0 绝不得复活通过。"""
+        test, lint = self.TEST, self.LINT
+        for mode in ("cancel_lint", "cancel_pwd", "fail_lint", "legacy_upgrade_cancel"):
+            with self.subTest(mode=mode):
+                self._reset_case(f"r13-h-{mode}")
+                self._logged(2, test, 1)
+                self._logged(3, test, 0)
+                if mode == "fail_lint":
+                    self._post(self._tc(test, "c3"), stepIdx=3, status="FAILED", exitCode=1)
+                else:
+                    self._cancel(3, test)
+                if mode == "legacy_upgrade_cancel":
+                    # 模拟从 2bf9eaf 升级：无 cancelledCalls 字段，仅 evidenceLog 中保留 cancelled=True 与 ekey
+                    self._patch_state(cancelledCalls=[])
+                filler = "pwd" if mode == "cancel_pwd" else lint
+                for i in range(4, 132):
+                    self._logged(i, filler, 0)
+                self._post(self._tc(test, "c3"), stepIdx=3, status="DONE", exitCode=0)
+                self._logged(135, lint, 0)
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+                self.assertEqual(self._stop().get("decision"), "continue")
+                # 全新调用通过后正常放行
+                self._logged(136, test, 0)
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_I_round13_state_fields_sanitization(self):
+        """第十三轮新增字段（cancelledCalls、turnPendingMarks、outcomeLog.ekey、settledCalls/evidenceLog/evidenceFloor.step）净化损坏项并保留合法项。"""
+        self._reset_case("r13-i-sanitize")
+        self._patch_state(
+            cancelledCalls=["ek1", 123, "", "ek2"],
+            turnPendingMarks=[
+                {"init": 9, "seq": 1, "editSeq": 2, "tripped": False},
+                {"init": "bad", "seq": 1, "editSeq": 1, "tripped": False},
+                {"init": None, "seq": 3, "editSeq": 4, "tripped": True},
+            ],
+            settledCalls={
+                "ev1": {"rev": 1, "seq": 1, "ok": True, "key": "k1", "members": [], "label": "npm test", "step": 4},
+                "ev2": {"rev": 1, "seq": 2, "ok": True, "key": "k2", "members": [], "label": "npm test", "step": "bad"},
+            },
+            outcomeLog=[
+                {"rev": 1, "seq": 1, "ok": True, "key": "", "kind": "", "test": False, "dirty": False, "ckey": "", "mkeys": [], "step": 4, "ekey": "ev1"},
+                {"rev": 1, "seq": 2, "ok": True, "key": "", "kind": "", "test": False, "dirty": False, "ckey": "", "mkeys": [], "step": 5, "ekey": 99},
+            ],
+            evidenceLog=[
+                {"seq": 1, "rev": 1, "key": "k1", "status": "passed", "code": 0, "label": "npm test", "members": [], "cancelled": True, "ekey": "ev_cancelled", "step": 4},
+                {"seq": 2, "rev": 1, "key": "k2", "status": "passed", "code": 0, "label": "npm test", "members": [], "cancelled": False, "step": "bad"},
+            ],
+            evidenceFloor={
+                "k1": {"rev": 1, "seq": 1, "kind": "direct_pass", "code": 0, "label": "npm test", "step": 4},
+                "k2": {"rev": 1, "seq": 2, "kind": "direct_pass", "code": 0, "label": "npm test", "step": "bad"},
+            },
+        )
+        repaired = load_session(self.cid, self.data)
+        self.assertTrue(repaired["stateRecovered"])
+        self.assertEqual(repaired["cancelledCalls"], ["ek1", "ek2", "ev_cancelled"])
+        self.assertEqual(
+            repaired["turnPendingMarks"],
+            [
+                {"init": 9, "seq": 1, "editSeq": 2, "tripped": False},
+                {"init": None, "seq": 3, "editSeq": 4, "tripped": True},
+            ],
+        )
+        self.assertEqual(repaired["settledCalls"]["ev1"].get("step"), 4)
+        self.assertNotIn("step", repaired["settledCalls"]["ev2"])
+        self.assertEqual(repaired["outcomeLog"][0].get("ekey"), "ev1")
+        self.assertNotIn("ekey", repaired["outcomeLog"][1])
+        self.assertEqual(repaired["evidenceLog"][0].get("step"), 4)
+        self.assertNotIn("step", repaired["evidenceLog"][1])
+        self.assertEqual(repaired["evidenceFloor"]["k1"].get("step"), 4)
+        self.assertNotIn("step", repaired["evidenceFloor"]["k2"])
