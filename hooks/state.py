@@ -16,11 +16,14 @@ from core.verification import (
     MAX_CHAIN_PASSES,
     MAX_CLAIMED_STEPS,
     MAX_EVIDENCE_LOG,
+    MAX_EVIDENCE_FLOOR,
+    FLOOR_KINDS,
     MAX_PENDING_RECONCILES,
     MAX_REVISION_STEPS,
     STATES,
     clear_pending_meta,
     has_pending_checks,
+    seed_evidence_floor,
     snapshot,
     verdict,
 )
@@ -64,6 +67,10 @@ DEFAULT_SESSION: dict[str, Any] = {
     "outcomeLog": [],
     # 脱敏证据账本（最多 128 条，FIFO），供撤销或冲突改判时按 (rev, seq) 全序重算检查状态
     "evidenceLog": [],
+    # 账本外证据水位（检查键 -> 最新已淘汰/迁移证据，最多 192 条），撤销重算时与账本共同按 (rev, seq) 比较
+    "evidenceFloor": {},
+    # 水位表溢出、状态降级或旧会话检查表曾满载时为 True：撤销重算一律保守，绝不恢复通过
+    "evidenceTruncated": False,
     # 会话执行目录锚点的单向脱敏指纹（优先工作区根路径，缺省取首次 cwd），用于隔离不同执行目录的同名检查
     "scopeAnchor": "",
     # 锚点来源分级：""（未设或旧会话）、"cwd"（临时目录，无证据前可升格为工作区根）、"ws"（已确认工作区根，永久锁定）
@@ -116,6 +123,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "userRowPending": False,
     # 同文案且调用序号重启时日志既无新 USER_INPUT 也无新 SYSTEM_MESSAGE，暂保留编辑等待后续事件确认
     "turnPendingConfirm": False,
+    # 进入歧义待确认状态时的调用序号水位：确认新回合后，序号更大的无步号结算视为本回合
+    "turnPendingSeq": 0,
     # 本回合每次源码修改对应的最近编辑步号（安全路径或 "__hidden__" -> stepIdx，最多 64 条），供晚落盘回溯重置
     "turnEditSteps": {},
     "sessionPredictionsOverride": None,
@@ -222,6 +231,8 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["stateRecovered"] = True
         return session, "damaged"
     previous_recovery = data.pop("stateRecovered", False)
+    # 缺少账本外水位的旧会话（含无账本的更早版本）需在净化后以既有检查行播种
+    needs_floor_seed = "evidenceFloor" not in data
     for key, default in DEFAULT_SESSION.items():
         if key == "conversationId" or key not in data:
             continue
@@ -460,6 +471,9 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 clean[field] = count
             sanitized.append(clean)
         session[key] = sanitized
+    if needs_floor_seed:
+        session["evidenceFloor"] = {}
+        seed_evidence_floor(session)
     _sanitize_state(session)
     damaged = session["stateRecovered"] or not isinstance(previous_recovery, bool)
     session["stateRecovered"] = damaged or previous_recovery
@@ -771,6 +785,26 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             "cancelled": bool(rec.get("cancelled", False)),
         })
     session["evidenceLog"] = clean_evidence[-MAX_EVIDENCE_LOG:]
+    raw_floor = session.get("evidenceFloor")
+    clean_floor: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_floor, dict):
+        for fk, fv in raw_floor.items():
+            if (isinstance(fk, str) and fk and len(fk) <= 64 and isinstance(fv, dict)
+                    and type(fv.get("rev")) is int and fv["rev"] >= 0
+                    and type(fv.get("seq")) is int and fv["seq"] >= 0
+                    and fv.get("kind") in FLOOR_KINDS
+                    and (fv.get("code") is None or type(fv.get("code")) is int)
+                    and isinstance(fv.get("label", ""), str)):
+                clean_floor[fk] = {"rev": fv["rev"], "seq": fv["seq"], "kind": fv["kind"],
+                                   "code": fv.get("code"), "label": command_label(fv.get("label", ""))[:120]}
+            else:
+                session["stateRecovered"] = True
+    else:
+        session["stateRecovered"] = True
+    if len(clean_floor) > MAX_EVIDENCE_FLOOR:
+        clean_floor = dict(sorted(clean_floor.items(), key=lambda kv: (kv[1]["rev"], kv[1]["seq"]))[-MAX_EVIDENCE_FLOOR:])
+        session["evidenceTruncated"] = True
+    session["evidenceFloor"] = clean_floor
     for map_key in ("revisionSteps", "revisionEditSteps"):
         raw_rev_steps = session.get(map_key)
         if isinstance(raw_rev_steps, dict):
@@ -793,6 +827,9 @@ def _downgrade_damaged(session: dict[str, Any]) -> None:
     session["chainPasses"] = {}
     session["settledCalls"] = {}
     session["evidenceLog"] = []
+    # 损坏记录无法证明完整历史：清空水位并标记截断，后续撤销重算一律保守
+    session["evidenceFloor"] = {}
+    session["evidenceTruncated"] = True
     for check in session["checks"].values():
         clear_pending_meta(check)
         if check["status"] == "passed":

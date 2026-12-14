@@ -33,6 +33,9 @@ MAX_REVISION_STEPS = 32
 MAX_CHAIN_PASSES = MAX_PENDING_RECONCILES
 # 脱敏证据账本上限（先进先出）：撤销或改判时按 (rev, seq) 全序重算受影响检查项
 MAX_EVIDENCE_LOG = 128
+# 账本外证据水位上限：记录被淘汰出账本（或旧会话迁移时既有）的每个检查键最新有效证据，撤销重算时一并参与比较
+MAX_EVIDENCE_FLOOR = 192
+FLOOR_KINDS = frozenset({"direct_fail", "direct_pass", "chain_pass", "member_pass", "unknown"})
 
 
 def normalize_check_command(command: str) -> str:
@@ -541,6 +544,106 @@ def _evidence_log(session: dict[str, Any]) -> list[dict[str, Any]]:
     return log
 
 
+def _evidence_floor(session: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    floor = session.get("evidenceFloor")
+    if not isinstance(floor, dict):
+        floor = session["evidenceFloor"] = {}
+    return floor
+
+
+def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> None:
+    """把账本外证据并入指定检查键的水位：按 (rev, seq) 取较新者，同序号以后到者为准（改判/撤销后的再淘汰）。"""
+    if not key:
+        return
+    floor = _evidence_floor(session)
+    rank = (cand["rev"], cand["seq"])
+    prev = floor.get(key)
+    if isinstance(prev, dict) and (prev.get("rev", -1), prev.get("seq", -1)) > rank:
+        return
+    floor.pop(key, None)
+    floor[key] = {
+        "rev": cand["rev"],
+        "seq": cand["seq"],
+        "kind": cand["kind"],
+        "code": cand.get("code") if type(cand.get("code")) is int else None,
+        "label": command_label(str(cand.get("label") or ""))[:120],
+    }
+    while len(floor) > MAX_EVIDENCE_FLOOR:
+        # 水位表溢出：丢弃最旧的一条并标记历史不完整，此后撤销重算一律保守（绝不恢复通过）
+        victim = min(floor, key=lambda k: (floor[k].get("rev", -1), floor[k].get("seq", -1)))
+        floor.pop(victim, None)
+        session["evidenceTruncated"] = True
+
+
+def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """把一条账本记录展开为 (检查键, 候选证据)：自身键按状态/组合区分，组合通过另为每个成员生成成员通过。"""
+    r_rev, r_seq = rec.get("rev"), rec.get("seq")
+    if type(r_rev) is not int or type(r_seq) is not int or r_rev < 0 or r_seq <= 0:
+        return []
+    status = rec.get("status")
+    members = rec.get("members") or []
+    base = {"rev": r_rev, "seq": r_seq, "code": rec.get("code")}
+    out: list[tuple[str, dict[str, Any]]] = []
+    key = rec.get("key")
+    if isinstance(key, str) and key:
+        if status == "failed":
+            out.append((key, {**base, "kind": "direct_fail", "label": str(rec.get("label") or "")}))
+        elif status == "passed":
+            kind = "chain_pass" if members else "direct_pass"
+            out.append((key, {**base, "kind": kind, "label": str(rec.get("label") or "")}))
+    if status == "passed":
+        for m in members:
+            if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0] and m[0] != key:
+                out.append((m[0], {**base, "kind": "member_pass", "label": str(m[1] or "")}))
+    return out
+
+
+def _evict_to_floor(session: dict[str, Any], rec: Any) -> None:
+    """账本淘汰记录时把其有效证据并入账本外水位（已取消记录不再构成证据）。"""
+    if not isinstance(rec, dict) or rec.get("cancelled"):
+        return
+    for key, cand in _record_candidates(rec):
+        _floor_merge(session, key, cand)
+
+
+def _taint_floor(session: dict[str, Any], keys: list[str] | tuple[str, ...], revision: int, seq: int) -> bool:
+    """被撤销或改判的调用若正是某键的账本外水位，则该键已无法证明次新证据：水位降级为 unknown。"""
+    floor = _evidence_floor(session)
+    hit = False
+    for key in keys:
+        ent = floor.get(key)
+        if isinstance(ent, dict) and ent.get("rev") == revision and ent.get("seq") == seq:
+            ent.update(kind="unknown", code=None)
+            hit = True
+    return hit
+
+
+def seed_evidence_floor(session: dict[str, Any]) -> None:
+    """旧会话迁移：账本缺失或可能已淘汰时，以既有检查行与组合通过水位作为账本外证据，保证撤销后可恢复原状态。"""
+    for key, entry in (session.get("checks") or {}).items():
+        if not (isinstance(key, str) and key and isinstance(entry, dict)):
+            continue
+        rev = entry.get("revision")
+        if type(rev) is not int or rev < 0:
+            continue
+        seq = entry.get("seq")
+        seq = seq if type(seq) is int and seq >= 0 else 0
+        kind = {"failed": "direct_fail", "passed": "direct_pass"}.get(entry.get("status"), "unknown")
+        _floor_merge(session, key, {"rev": rev, "seq": seq, "kind": kind,
+                                    "code": entry.get("exitCode"), "label": entry.get("name") or ""})
+    for key, cpass in (session.get("chainPasses") or {}).items():
+        if (isinstance(key, str) and key and isinstance(cpass, dict)
+                and type(cpass.get("rev")) is int and type(cpass.get("seq")) is int and cpass["rev"] >= 0):
+            prev = _evidence_floor(session).get(key)
+            if isinstance(prev, dict) and (prev["rev"], prev["seq"]) >= (cpass["rev"], cpass["seq"]):
+                continue
+            _floor_merge(session, key, {"rev": cpass["rev"], "seq": cpass["seq"], "kind": "chain_pass",
+                                        "code": None, "label": ""})
+    if len(session.get("checks") or {}) >= MAX_CHECKS or session.get("checksOverflow"):
+        # 旧会话检查表曾满载时可能已淘汰过通过行，无法证明完整历史
+        session["evidenceTruncated"] = True
+
+
 def _record_evidence(
     session: dict[str, Any],
     *,
@@ -578,6 +681,8 @@ def _record_evidence(
             return
     log.append(entry)
     if len(log) > MAX_EVIDENCE_LOG:
+        for old in log[:-MAX_EVIDENCE_LOG]:
+            _evict_to_floor(session, old)
         del log[:-MAX_EVIDENCE_LOG]
 
 
@@ -654,42 +759,19 @@ def _best_evidence_for_key(session: dict[str, Any], key: str) -> dict[str, Any] 
     for rec in _evidence_log(session):
         if not isinstance(rec, dict) or rec.get("cancelled"):
             continue
-        r_rev, r_seq = rec.get("rev"), rec.get("seq")
-        if type(r_rev) is not int or type(r_seq) is not int or r_rev < 0 or r_seq <= 0:
-            continue
-        cand: dict[str, Any] | None = None
-        r_status = rec.get("status")
-        r_members = rec.get("members") or []
-        if rec.get("key") == key:
-            if r_status == "failed":
-                cand = {
-                    "kind": "direct_fail", "rev": r_rev, "seq": r_seq,
-                    "code": rec.get("code"), "label": str(rec.get("label") or ""),
-                }
-            elif r_status == "passed":
-                if r_members:
-                    cand = {
-                        "kind": "chain_pass", "rev": r_rev, "seq": r_seq,
-                        "code": rec.get("code"), "label": str(rec.get("label") or ""),
-                    }
-                else:
-                    cand = {
-                        "kind": "direct_pass", "rev": r_rev, "seq": r_seq,
-                        "code": rec.get("code"), "label": str(rec.get("label") or ""),
-                    }
-        elif r_status == "passed" and r_members:
-            for m in r_members:
-                if isinstance(m, list) and len(m) == 2 and m[0] == key:
-                    cand = {
-                        "kind": "member_pass", "rev": r_rev, "seq": r_seq,
-                        "code": rec.get("code"), "label": str(m[1] or ""),
-                    }
-                    break
-        if cand is not None:
-            rank = (r_rev, r_seq)
+        for c_key, cand in _record_candidates(rec):
+            if c_key != key:
+                continue
+            rank = (cand["rev"], cand["seq"])
             if rank > best_rank:
                 best = cand
                 best_rank = rank
+    # 账本外水位（已淘汰或迁移自旧会话的证据）仅在严格更新时胜出；同序号以账本内记录为准
+    ent = _evidence_floor(session).get(key)
+    if (isinstance(ent, dict) and type(ent.get("rev")) is int and type(ent.get("seq")) is int
+            and ent.get("kind") in FLOOR_KINDS and (ent["rev"], ent["seq"]) > best_rank):
+        best = {"kind": ent["kind"], "rev": ent["rev"], "seq": ent["seq"],
+                "code": ent.get("code"), "label": str(ent.get("label") or "")}
     return best
 
 
@@ -727,6 +809,43 @@ def _recompute_keys(
             if pending_for_key
             else None
         )
+        if winner is not None and session.get("evidenceTruncated") and winner["kind"] != "direct_fail":
+            # 历史已截断：无法证明已丢弃的水位中没有更新失败，通过类候选一律按 unknown 保守处理
+            winner = {**winner, "kind": "unknown"}
+        if winner is not None and winner["kind"] == "unknown":
+            # 账本外水位已失效（被撤销/改判）或历史截断：保持阻塞的 unknown(seq=0)，直至同范围重跑
+            passes.pop(key, None)
+            if latest_pending is not None and (is_revoked_entry or old is None or old_is_placeholder):
+                if _reserve_slot(session, key):
+                    checks[key] = {
+                        "name": command_label(str(latest_pending.get("label") or ""))
+                        or (old.get("name") if isinstance(old, dict) else "")
+                        or "",
+                        "revision": int(latest_pending.get("revision") or cur_rev),
+                        "exitCode": None,
+                        "status": "unknown",
+                        "seq": latest_pending["seq"],
+                    }
+                continue
+            replaceable = (
+                old is None
+                or is_revoked_entry
+                or old_is_placeholder
+                or (isinstance(old, dict)
+                    and (old.get("revision", -1), int(old.get("seq") or 0)) <= (winner["rev"], winner["seq"]))
+            )
+            if replaceable and _reserve_slot(session, key):
+                checks[key] = {
+                    "name": command_label(winner["label"])
+                    or (old.get("name") if isinstance(old, dict) else "")
+                    or (str(latest_pending.get("label") or "") if latest_pending else "")
+                    or "",
+                    "revision": max(int(winner["rev"]), int(old.get("revision", -1)) if isinstance(old, dict) else -1),
+                    "exitCode": None,
+                    "status": "unknown",
+                    "seq": 0,
+                }
+            continue
         if winner is None:
             passes.pop(key, None)
             if latest_pending is not None and (is_revoked_entry or old is None or old_is_placeholder):
@@ -866,6 +985,7 @@ def apply_settled_failure(
     if replace_pass:
         log = _evidence_log(session)
         had_seq = any(isinstance(rec, dict) and rec.get("seq") == seq for rec in log)
+        tainted = _taint_floor(session, [key, *member_keys], revision, seq)
         _record_evidence(
             session,
             key=key,
@@ -882,7 +1002,7 @@ def apply_settled_failure(
             [key, *member_keys],
             revoked_rev=revision,
             revoked_seq=seq,
-            ledger_complete=had_seq and len(log) < MAX_EVIDENCE_LOG,
+            ledger_complete=(had_seq or tainted) and _history_intact(session),
         )
     else:
         _apply_result(
@@ -919,12 +1039,14 @@ def revoke_pass(
             rec["cancelled"] = True
             found = True
             break
+    # 该调用若已被淘汰为账本外水位（或为迁移种子），同步降级为 unknown，避免撤销后仍按水位恢复通过
+    tainted = _taint_floor(session, [check_key, *member_keys], revision, seq)
     _recompute_keys(
         session,
         [check_key, *member_keys],
         revoked_rev=revision,
         revoked_seq=seq,
-        ledger_complete=found and len(log) < MAX_EVIDENCE_LOG,
+        ledger_complete=(found or tainted) and _history_intact(session),
     )
     _sync_verdict(session)
 
@@ -943,12 +1065,16 @@ def cancel_pending_call(
         sync_requirements(session, config)
     if not check_key or type(seq) is not int or seq <= 0:
         return
-    log = _evidence_log(session)
     _recompute_keys(
         session,
         [check_key, *member_keys],
         revoked_rev=revision,
         revoked_seq=seq,
-        ledger_complete=len(log) < MAX_EVIDENCE_LOG,
+        ledger_complete=_history_intact(session),
     )
     _sync_verdict(session)
+
+
+def _history_intact(session: dict[str, Any]) -> bool:
+    """账本与账本外水位共同覆盖全部历史时为真；水位表溢出或旧会话无法证明完整时为假。"""
+    return not session.get("evidenceTruncated")
