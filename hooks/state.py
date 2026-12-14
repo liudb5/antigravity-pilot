@@ -31,6 +31,8 @@ from hooks.config import atomic_write_json, file_lock, load_config, resolve_data
 
 MAX_AUDIT_LINES = 100
 SESSION_TTL_SECONDS = 7 * 24 * 3600
+# 待对账非只读普通命令队列上限（独立于检查队列，静默 FIFO 淘汰，绝不触发检查溢出阻塞）
+MAX_PENDING_PLAIN = 16
 
 DEFAULT_HOST_PAYLOAD_STATS: dict[str, int] = {
     "runCommandTotal": 0,
@@ -65,6 +67,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastPassSeq": 0,
     # 脱敏结算流水（最多 64 条），供乱序回填时按 seq 顺序重放失败与熔断计数
     "outcomeLog": [],
+    # 待对账非只读普通命令队列（独立于 pendingReconciles，仅用于真实宿主晚落盘时的失败与熔断回填，最多 16 条）
+    "pendingPlainOutcomes": [],
     # 脱敏证据账本（最多 128 条，FIFO），供撤销或冲突改判时按 (rev, seq) 全序重算检查状态
     "evidenceLog": [],
     # 账本外证据水位（检查键 -> 最新已淘汰/迁移证据，最多 192 条），撤销重算时与账本共同按 (rev, seq) 比较
@@ -89,7 +93,7 @@ DEFAULT_SESSION: dict[str, Any] = {
     # 已结算调用的脱敏摘要（eventKey -> {"rev": int, "seq": int, "ok": bool}），供冲突终态回调撤销认证
     "settledCalls": {},
     "recentCalls": [],
-    # 已取消、被硬拒绝或冲突改判的调用键（最多 128 条，不受普通成功调用滚动挤出，阻止迟到 DONE/0 重放复活）
+    # 已取消、被硬拒绝或冲突改判的调用键（最多 256 条，不受普通成功调用滚动挤出，阻止迟到 DONE/0 重放复活）
     "cancelledCalls": [],
     "lastFailureKey": "",
     "failureKind": "",
@@ -611,7 +615,8 @@ def record_run_command_payload(
 def clear_breaker_state(session: dict[str, Any]) -> None:
     """统一重置熔断锁状态与失败计数。"""
     session.update(circuitBreakerTripped=False, breakerPrompted=False, breakerAskTriggered=False,
-                   pendingBreakerUnlockCallIds=[], outcomeLog=[], lastFailSeq=0, lastPassSeq=0)
+                   pendingBreakerUnlockCallIds=[], outcomeLog=[], pendingPlainOutcomes=[],
+                   lastFailSeq=0, lastPassSeq=0)
     reset_failures(session)
 
 
@@ -820,6 +825,45 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             session["stateRecovered"] = True
     clean_outcomes.sort(key=lambda it: it["seq"])
     session["outcomeLog"] = clean_outcomes[-64:]
+    raw_plain = session.get("pendingPlainOutcomes")
+    if isinstance(raw_plain, list):
+        clean_plain: list[dict[str, Any]] = []
+        for rec in raw_plain:
+            step_val = rec.get("step") if isinstance(rec, dict) else None
+            cid_val = rec.get("callId") if isinstance(rec, dict) else None
+            has_step = type(step_val) is int
+            has_cid = isinstance(cid_val, str) and bool(cid_val) and len(cid_val) <= 64
+            if (
+                isinstance(rec, dict)
+                and type(rec.get("seq")) is int and rec["seq"] > 0
+                and type(rec.get("rev")) is int and rec["rev"] >= 0
+                and isinstance(rec.get("label", ""), str)
+                and type(rec.get("dirty", False)) is bool
+                and (has_step or has_cid)
+            ):
+                p_item: dict[str, Any] = {
+                    "seq": rec["seq"],
+                    "rev": rec["rev"],
+                    "label": command_label(rec.get("label", ""))[:120],
+                    "dirty": bool(rec.get("dirty", False)),
+                }
+                if has_step:
+                    p_item["step"] = step_val
+                if has_cid:
+                    p_item["callId"] = cid_val
+                if "eventKey" in rec:
+                    if isinstance(rec["eventKey"], str) and rec["eventKey"]:
+                        p_item["eventKey"] = rec["eventKey"][:64]
+                    else:
+                        session["stateRecovered"] = True
+                clean_plain.append(p_item)
+            else:
+                session["stateRecovered"] = True
+        clean_plain.sort(key=lambda it: it["seq"])
+        session["pendingPlainOutcomes"] = clean_plain[-MAX_PENDING_PLAIN:]
+    else:
+        session["pendingPlainOutcomes"] = []
+        session["stateRecovered"] = True
     raw_evidence = session.get("evidenceLog") or []
     clean_evidence: list[dict[str, Any]] = []
     for rec in raw_evidence:

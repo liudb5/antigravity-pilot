@@ -1143,6 +1143,88 @@ def override_settled_failure(
         )
 
 
+MAX_PENDING_PLAIN = 16
+
+
+def _plain_queue(session: dict) -> list[dict[str, Any]]:
+    queue = session.get("pendingPlainOutcomes")
+    if not isinstance(queue, list):
+        queue = session["pendingPlainOutcomes"] = []
+    return queue
+
+
+def _plain_matches(
+    item: dict[str, Any], *, call_id: str = "", event_key: str = "", step: int | None = None
+) -> bool:
+    if event_key and item.get("eventKey") == event_key:
+        return True
+    if call_id and item.get("callId") == call_id:
+        return True
+    if not call_id and type(step) is int and item.get("step") == step:
+        return True
+    return False
+
+
+def find_plain_pending(
+    session: dict, *, call_id: str = "", event_key: str = "", step: int | None = None
+) -> dict[str, Any] | None:
+    """在独立普通命令待回填队列中查找匹配调用（不触碰检查队列与 calls 表）。"""
+    for item in _plain_queue(session):
+        if isinstance(item, dict) and _plain_matches(item, call_id=call_id, event_key=event_key, step=step):
+            return item
+    return None
+
+
+def pop_plain_pending(
+    session: dict, *, call_id: str = "", event_key: str = "", step: int | None = None
+) -> dict[str, Any] | None:
+    """弹出并归还匹配中的普通命令待回填记录，供显式终态回调复用其原序号防重复计次。"""
+    queue = _plain_queue(session)
+    for idx, item in enumerate(queue):
+        if isinstance(item, dict) and _plain_matches(item, call_id=call_id, event_key=event_key, step=step):
+            return queue.pop(idx)
+    return None
+
+
+def enqueue_plain_pending(
+    session: dict,
+    *,
+    seq: int,
+    revision: int,
+    label: str,
+    step: int | None = None,
+    call_id: str = "",
+    event_key: str = "",
+    dirty: bool = False,
+) -> None:
+    """登记结果未确认的非只读普通命令（须具备精确 step 或 callId），独立于检查队列静默 FIFO 淘汰。"""
+    if type(step) is not int and not call_id:
+        return
+    queue = _plain_queue(session)
+    for item in queue:
+        if isinstance(item, dict) and _plain_matches(item, call_id=call_id, event_key=event_key, step=step):
+            if type(step) is int and type(item.get("step")) is not int:
+                item["step"] = step
+            if event_key and not item.get("eventKey"):
+                item["eventKey"] = str(event_key)[:64]
+            return
+    entry: dict[str, Any] = {
+        "seq": seq,
+        "rev": revision,
+        "label": command_label(label)[:120],
+        "dirty": bool(dirty),
+    }
+    if type(step) is int:
+        entry["step"] = step
+    if call_id:
+        entry["callId"] = str(call_id)[:64]
+    if event_key:
+        entry["eventKey"] = str(event_key)[:64]
+    queue.append(entry)
+    if len(queue) > MAX_PENDING_PLAIN:
+        del queue[:-MAX_PENDING_PLAIN]
+
+
 def _item_event_key(item: dict[str, Any]) -> str:
     """从待对账记录还原其去重事件键（与 PostToolUse 的 event_key 一致）。"""
     ev = str(item.get("eventKey") or "")
@@ -1315,6 +1397,30 @@ def finish_command(
             member_keys=open_members,
             step=used_step,
             event_key=event_key,
+        )
+    elif (
+        not parts
+        and not settled_via_fallback
+        and not error
+        and not readonly
+        and not has_masked_exit_code(cmd)
+        and status == "unknown"
+        and (type(used_step) is int or bool(call_id))
+    ):
+        dirty = bool(
+            session.get("dirtySinceLastTest")
+            or session.get("turnSourceEdited")
+            or session.get("editedSourceFiles")
+        )
+        enqueue_plain_pending(
+            session,
+            seq=seq,
+            revision=revision,
+            label=command_label(cmd),
+            step=used_step,
+            call_id=call_id,
+            event_key=event_key,
+            dirty=dirty,
         )
 
 
@@ -1511,115 +1617,177 @@ def reconcile_pending(
     每条结算出的结果都按即时路径的语义更新失败计数并判定熔断，
     使集中回填与逐次回填得到相同的计数与熔断结论。
     """
-    if not path or not verification.has_pending_checks(session):
+    has_checks = verification.has_pending_checks(session)
+    has_plain = bool(update_failures and session.get("pendingPlainOutcomes"))
+    if not path or (not has_checks and not has_plain):
         return False
-    queue = session["pendingReconciles"]
     changed = False
-    # 已认领的结果行：历史已结算调用的步号 + 仍在队列中绑定了步号的调用
-    claimed = verification.claimed_steps(session)
-    for item in sorted(list(queue), key=lambda it: it["seq"]):
-        if item not in queue:
-            continue
-        own_step = item.get("step")
-        err, code, matched = lookup_evidence(
-            path,
-            own_step,
-            str(item.get("callId") or ""),
-            cmd_hash=str(item.get("cmdHash") or ""),
-            min_step=item.get("minStep"),
-            launch_floor=item.get("launchFloor"),
-            max_planner_step=verification.planner_ceiling(
-                session, item["revision"], item.get("launchFloor")
-            ),
-            exclude_steps=claimed - {own_step},
-        )
-        if type(matched) is int:
-            # 命中结果行（哪怕仍在 RUNNING）即绑定并认领，执行更晚的调用不得再用
-            if matched != own_step:
-                item["step"] = matched
+    if has_checks:
+        queue = session["pendingReconciles"]
+        # 已认领的结果行：历史已结算调用的步号 + 仍在队列中绑定了步号的调用
+        claimed = verification.claimed_steps(session)
+        for item in sorted(list(queue), key=lambda it: it["seq"]):
+            if item not in queue:
+                continue
+            own_step = item.get("step")
+            err, code, matched = lookup_evidence(
+                path,
+                own_step,
+                str(item.get("callId") or ""),
+                cmd_hash=str(item.get("cmdHash") or ""),
+                min_step=item.get("minStep"),
+                launch_floor=item.get("launchFloor"),
+                max_planner_step=verification.planner_ceiling(
+                    session, item["revision"], item.get("launchFloor")
+                ),
+                exclude_steps=claimed - {own_step},
+            )
+            if type(matched) is int:
+                # 命中结果行（哪怕仍在 RUNNING）即绑定并认领，执行更晚的调用不得再用
+                if matched != own_step:
+                    item["step"] = matched
+                    changed = True
+                claimed.add(matched)
+            if failure_tracker.cancelled(err):
+                queue.remove(item)
+                verification.remember_claim(session, item.get("step"))
+                ev_key = _item_event_key(item)
+                close_call(session, ev_key)
+                remember_cancelled_call(session, ev_key)
+                verification.cancel_pending_call(
+                    session,
+                    check_key=str(item.get("key") or ""),
+                    member_keys=[m[0] for m in (item.get("members") or [])],
+                    revision=item["revision"],
+                    seq=item["seq"],
+                    config=config,
+                )
+                if update_failures:
+                    session["pauseRetries"] = True
                 changed = True
-            claimed.add(matched)
-        if failure_tracker.cancelled(err):
+                continue
+            if err or (code is not None and code != 0):
+                status = "failed"
+            elif code == 0:
+                status = "passed"
+            else:
+                continue
             queue.remove(item)
-            verification.remember_claim(session, item.get("step"))
+            item_step = item.get("step") if type(item.get("step")) is int else None
+            verification.remember_claim(session, item_step)
+            # 日志回填结算后立即关闭该调用身份并登记结论摘要与检查键，供冲突终态回调核对
             ev_key = _item_event_key(item)
             close_call(session, ev_key)
-            remember_cancelled_call(session, ev_key)
-            verification.cancel_pending_call(
+            members = item.get("members") or []
+            mkeys = [m[0] for m in members] if members else []
+            remember_settled(
                 session,
+                ev_key,
+                item["revision"],
+                item["seq"],
+                ok=(status == "passed"),
                 check_key=str(item.get("key") or ""),
-                member_keys=[m[0] for m in (item.get("members") or [])],
-                revision=item["revision"],
-                seq=item["seq"],
-                config=config,
+                member_keys=mkeys,
+                label=str(item.get("label") or ""),
+                step=item_step,
             )
-            if update_failures:
-                session["pauseRetries"] = True
+            verification.settle(session, item, status, code, config, event_key=ev_key)
             changed = True
-            continue
-        if err or (code is not None and code != 0):
-            status = "failed"
-        elif code == 0:
-            status = "passed"
-        else:
-            continue
-        queue.remove(item)
-        item_step = item.get("step") if type(item.get("step")) is int else None
-        verification.remember_claim(session, item_step)
-        # 日志回填结算后立即关闭该调用身份并登记结论摘要与检查键，供冲突终态回调核对
-        ev_key = _item_event_key(item)
-        close_call(session, ev_key)
-        members = item.get("members") or []
-        mkeys = [m[0] for m in members] if members else []
-        remember_settled(
-            session,
-            ev_key,
-            item["revision"],
-            item["seq"],
-            ok=(status == "passed"),
-            check_key=str(item.get("key") or ""),
-            member_keys=mkeys,
-            label=str(item.get("label") or ""),
-            step=item_step,
-        )
-        verification.settle(session, item, status, code, config, event_key=ev_key)
-        changed = True
-        if not update_failures:
-            continue
-        if status == "failed":
-            dirty = bool(
-                session.get("dirtySinceLastTest")
-                or session.get("turnSourceEdited")
-                or session.get("editedSourceFiles")
+            if not update_failures:
+                continue
+            if status == "failed":
+                dirty = bool(
+                    session.get("dirtySinceLastTest")
+                    or session.get("turnSourceEdited")
+                    or session.get("editedSourceFiles")
+                )
+                account_outcome(
+                    session,
+                    config,
+                    seq=item["seq"],
+                    revision=item["revision"],
+                    ok=False,
+                    command=str(item.get("label") or ""),
+                    error=err or f"exit status {code}",
+                    test=True,
+                    dirty=dirty,
+                    check_key=item["key"],
+                    member_keys=mkeys,
+                    step=item_step,
+                    event_key=ev_key,
+                )
+            else:
+                account_outcome(
+                    session,
+                    config,
+                    seq=item["seq"],
+                    revision=item["revision"],
+                    ok=True,
+                    command=str(item.get("label") or ""),
+                    test=True,
+                    dirty=False,
+                    check_key=item["key"],
+                    member_keys=mkeys,
+                    step=item_step,
+                    event_key=ev_key,
+                )
+    if has_plain:
+        plain_queue = _plain_queue(session)
+        settled_ekeys = {
+            str(rec.get("ekey") or "")
+            for rec in (session.get("outcomeLog") or [])
+            if isinstance(rec, dict) and rec.get("ekey")
+        }
+        for item in sorted(list(plain_queue), key=lambda it: it["seq"]):
+            if item not in plain_queue:
+                continue
+            ev_key = _item_event_key(item)
+            if ev_key and (is_cancelled_call(session, ev_key) or ev_key in settled_ekeys):
+                plain_queue.remove(item)
+                changed = True
+                continue
+            own_step = item.get("step") if type(item.get("step")) is int else None
+            err, code, matched = lookup_evidence(
+                path,
+                own_step,
+                str(item.get("callId") or ""),
             )
+            if type(matched) is int and matched != own_step:
+                item["step"] = matched
+                own_step = matched
+                changed = True
+            if failure_tracker.cancelled(err):
+                plain_queue.remove(item)
+                if ev_key:
+                    touch_recent_call(session, ev_key)
+                    remember_cancelled_call(session, ev_key)
+                session["pauseRetries"] = True
+                changed = True
+                continue
+            if err or (code is not None and code != 0):
+                status = "failed"
+            elif code == 0:
+                status = "passed"
+            else:
+                continue
+            plain_queue.remove(item)
+            if ev_key:
+                touch_recent_call(session, ev_key)
+                settled_ekeys.add(ev_key)
             account_outcome(
                 session,
                 config,
                 seq=item["seq"],
-                revision=item["revision"],
-                ok=False,
+                revision=item["rev"],
+                ok=(status == "passed"),
                 command=str(item.get("label") or ""),
-                error=err or f"exit status {code}",
-                test=True,
-                dirty=dirty,
-                check_key=item["key"],
-                member_keys=mkeys,
-                step=item_step,
+                error=(err or f"exit status {code}") if status == "failed" else "",
+                test=False,
+                dirty=bool(item.get("dirty")) if status == "failed" else False,
+                check_key="",
+                member_keys=(),
+                step=own_step,
                 event_key=ev_key,
             )
-        else:
-            account_outcome(
-                session,
-                config,
-                seq=item["seq"],
-                revision=item["revision"],
-                ok=True,
-                command=str(item.get("label") or ""),
-                test=True,
-                dirty=False,
-                check_key=item["key"],
-                member_keys=mkeys,
-                step=item_step,
-                event_key=ev_key,
-            )
+            changed = True
     return changed

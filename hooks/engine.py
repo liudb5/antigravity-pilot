@@ -452,8 +452,21 @@ def _reset_turn_state(
                 )
             )
         ]
+        old_plain = session.get("pendingPlainOutcomes") if isinstance(session.get("pendingPlainOutcomes"), list) else []
+        kept_plain = [
+            rec for rec in old_plain
+            if isinstance(rec, dict) and (
+                (type(rec.get("step")) is int and rec["step"] > cutoff_step)
+                or (
+                    type(rec.get("step")) is not int
+                    and type(stepless_floor_seq) is int
+                    and type(rec.get("seq")) is int
+                    and rec["seq"] > stepless_floor_seq
+                )
+            )
+        ]
         session.update(_TURN_RESET, editedSourceFiles=kept_files, testWeakeningEvents=[], turnEditSteps=kept_steps,
-                       turnEditOrder=kept_order)
+                       turnEditOrder=kept_order, pendingPlainOutcomes=kept_plain)
         if kept_files or kept_hidden:
             session["turnSourceEdited"] = True
             cur_verdict = verification.verdict(session)
@@ -461,7 +474,9 @@ def _reset_turn_state(
             session["dirtySinceLastTest"] = cur_verdict is not True
     else:
         kept_outcomes = []
-        session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[], turnEditSteps={}, turnEditOrder={})
+        kept_plain = []
+        session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[], turnEditSteps={}, turnEditOrder={},
+                       pendingPlainOutcomes=[])
 
     # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
     breaker_mode = _breaker_mode(config)
@@ -476,6 +491,8 @@ def _reset_turn_state(
             # 歧义回合等待晚落盘用户输入期间，因旧轮失败与本轮失败误混触发的熔断：
             # 清空误熔断并按本轮真实失败流水重放（本轮自身达阈值仍重新触发，否则恢复真实计数）
             clear_breaker_state(session)
+            if kept_plain:
+                session["pendingPlainOutcomes"] = kept_plain
             if kept_outcomes:
                 session["outcomeLog"] = kept_outcomes
                 results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
@@ -485,6 +502,8 @@ def _reset_turn_state(
             session.update(breakerAskTriggered=False, breakerPrompted=False)
     else:
         clear_breaker_state(session)
+        if kept_plain:
+            session["pendingPlainOutcomes"] = kept_plain
         if kept_outcomes:
             session["outcomeLog"] = kept_outcomes
             results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
@@ -1189,11 +1208,28 @@ def _handle_post_tool_use(
                             member_pairs=t_mpairs if t_parts else (),
                         )
                     else:
-                        revision, call_seq = session["revision"], verification.next_seq(session)
+                        existing_plain = results.find_plain_pending(
+                            session, call_id=tool_call_id, event_key=event_key, step=step_int
+                        )
+                        if isinstance(existing_plain, dict):
+                            revision, call_seq = existing_plain["rev"], existing_plain["seq"]
+                        else:
+                            revision, call_seq = session["revision"], verification.next_seq(session)
                 else:
-                    revision, call_seq = results.close_call_identity(
-                        session, event_key, step=inferred_step, call_id=tool_call_id, verify_step=step_int
+                    plain_hit = (
+                        results.pop_plain_pending(
+                            session, call_id=tool_call_id, event_key=event_key, step=step_int
+                        )
+                        if not results.has_open_call(session, event_key, tool_call_id)
+                        else None
                     )
+                    if isinstance(plain_hit, dict):
+                        revision, call_seq = plain_hit["rev"], plain_hit["seq"]
+                        results.touch_recent_call(session, event_key)
+                    else:
+                        revision, call_seq = results.close_call_identity(
+                            session, event_key, step=inferred_step, call_id=tool_call_id, verify_step=step_int
+                        )
             elif in_progress:
                 pending = session["pendingChecks"]
                 if event_key not in pending and len(pending) >= 128:
@@ -1204,6 +1240,8 @@ def _handle_post_tool_use(
             changed = True
         if is_not_exec:
             verification.drop_pending_call(session, tool_call_id, event_key)
+            if tool_name == "run_command":
+                results.pop_plain_pending(session, call_id=tool_call_id, event_key=event_key, step=step_int)
             if tool_name == "run_command" and event_key:
                 results.remember_cancelled_call(session, event_key)
             if tool_name == "run_command" and type(call_seq) is int and call_seq > 0:
