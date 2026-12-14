@@ -41,11 +41,15 @@ def _norm_abs_dir(raw: Any) -> str:
 
 
 def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None) -> bool:
-    """初始化会话执行目录锚点指纹（仅存单向指纹，不存原始路径）；锚点一旦确立在会话内保持稳定。"""
+    """初始化或按来源分级升级会话执行目录锚点指纹（仅存单向指纹，不存原始路径）。
+
+    - 来源为 workspacePaths（"ws"）的锚点永久锁定不漂移；
+    - 仅由首次 cwd 建立的临时锚点（"cwd"），在尚无任何检查证据前遇到明确 workspacePaths 时自动升级为工作区根路径。
+    """
     if not isinstance(payload, dict):
         return False
-    if str(session.get("scopeAnchor") or ""):
-        return False
+    existing = str(session.get("scopeAnchor") or "")
+    source = str(session.get("scopeAnchorSource") or "")
     ws_paths = payload.get("workspacePaths")
     ws_root = ""
     if isinstance(ws_paths, list):
@@ -54,12 +58,27 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
                 ws_root = _norm_abs_dir(item)
                 if ws_root:
                     break
+    if existing:
+        has_evidence = bool(
+            session.get("checks")
+            or session.get("calls")
+            or session.get("pendingReconciles")
+            or session.get("settledCalls")
+            or session.get("evidenceLog")
+        )
+        if source == "cwd" and ws_root and not has_evidence:
+            session["scopeAnchor"] = fingerprint(ws_root)
+            session["scopeAnchorSource"] = "ws"
+            return True
+        return False
     if ws_root:
         session["scopeAnchor"] = fingerprint(ws_root)
+        session["scopeAnchorSource"] = "ws"
         return True
     cwd_norm = _norm_abs_dir(payload.get("cwd"))
     if cwd_norm:
         session["scopeAnchor"] = fingerprint(cwd_norm)
+        session["scopeAnchorSource"] = "cwd"
         return True
     return False
 
@@ -90,14 +109,35 @@ def resolve_exec_dir(payload: dict[str, Any] | None, args: dict[str, Any] | None
     return base_dir
 
 
+def _step_to_target(
+    target: str, cur_dir: str, cur_rel: str, opaque_dir: str
+) -> tuple[str, str, str]:
+    """基于当前目录状态执行一次静态目标目录切换（供 cd、pushd 与 popd 原样相对路径求值共用）。"""
+    target_norm = target.replace("\\", "/")
+    if opaque_dir:
+        if _is_abs_path(target) and cur_dir:
+            return (_norm_abs_dir(target), ".", "")
+        return (cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{target_norm}"))
+    if cur_dir:
+        if _is_abs_path(target):
+            return (_norm_abs_dir(target), ".", "")
+        return (_norm_abs_dir(posixpath.join(cur_dir, target_norm)), ".", "")
+    if _is_abs_path(target):
+        return ("", ".", fingerprint(f"abs:{_norm_abs_dir(target)}"))
+    return ("", posixpath.normpath(posixpath.join(cur_rel, target_norm)), "")
+
+
 def _apply_dir_change(
     part: str,
     cur_dir: str,
     cur_rel: str,
     opaque_dir: str,
-    dir_stack: list[tuple[str, str, str]],
+    dir_stack: list[tuple[Any, ...]],
 ) -> tuple[str, str, str]:
-    """追踪单个 && 子命令（cd/pushd/popd）对执行目录的影响，无法静态解析时转入不透明范围。"""
+    """追踪单个 && 子命令（cd/pushd/popd）对执行目录的影响，无法静态解析时转入不透明范围。
+
+    按 bash 目录栈真实语义：普通 pushd 压入切换前目录快照，pushd -n 原样保存目标路径待 popd 时相对届时 cwd 求值。
+    """
     clean = _strip_env_prefix(part)
     try:
         tokens = shlex.split(clean)
@@ -124,7 +164,14 @@ def _apply_dir_change(
             return cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:popd")
         popped = dir_stack.pop()
         # popd -n 仅从目录栈移除项而不切换当前工作目录（本机 bash 实测语义）
-        return (cur_dir, cur_rel, opaque_dir) if no_cd else popped
+        if no_cd:
+            return cur_dir, cur_rel, opaque_dir
+        kind = popped[0]
+        if kind == "abs":
+            return popped[1], popped[2], popped[3]
+        if kind == "raw":
+            return _step_to_target(popped[1], cur_dir, cur_rel, opaque_dir)
+        return cur_dir, cur_rel, popped[1]
     if prog not in ("cd", "pushd"):
         return cur_dir, cur_rel, opaque_dir
 
@@ -150,21 +197,13 @@ def _apply_dir_change(
             break
         targets.append(a)
 
-    def _finish_dir_op(next_state: tuple[str, str, str]) -> tuple[str, str, str]:
-        if prog == "pushd":
-            if no_cd:
-                # pushd -n 仅把目标压入目录栈，当前工作目录保持不变
-                dir_stack.append(next_state)
-                return prev_state
-            dir_stack.append(prev_state)
-        return next_state
-
-    def _make_opaque() -> tuple[str, str, str]:
-        tok = fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:{clean}")
-        return _finish_dir_op((cur_dir, cur_rel, tok))
-
     if bad_opt or len(targets) != 1:
-        return _make_opaque()
+        tok = fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:{clean}")
+        if prog == "pushd" and not no_cd:
+            dir_stack.append(("abs", *prev_state))
+        elif prog == "pushd":
+            dir_stack.append(("opaque", tok))
+        return cur_dir, cur_rel, tok
     target = targets[0]
     if (
         not target
@@ -172,23 +211,23 @@ def _apply_dir_change(
         or target.startswith(("~", "$"))
         or any(ch in target for ch in ("$", "`", "*", "?", "[", "{"))
     ):
-        return _make_opaque()
-    target_norm = target.replace("\\", "/")
-    if opaque_dir:
-        if _is_abs_path(target) and cur_dir:
-            next_state = (_norm_abs_dir(target), ".", "")
-        else:
-            next_state = (cur_dir, cur_rel, fingerprint(f"{opaque_dir}:{target_norm}"))
-    elif cur_dir:
-        if _is_abs_path(target):
-            next_state = (_norm_abs_dir(target), ".", "")
-        else:
-            next_state = (_norm_abs_dir(posixpath.join(cur_dir, target_norm)), ".", "")
-    elif _is_abs_path(target):
-        next_state = ("", ".", fingerprint(f"abs:{_norm_abs_dir(target)}"))
-    else:
-        next_state = ("", posixpath.normpath(posixpath.join(cur_rel, target_norm)), "")
-    return _finish_dir_op(next_state)
+        tok = fingerprint(f"{opaque_dir}:{cur_dir or cur_rel}:{clean}")
+        if prog == "pushd":
+            if no_cd:
+                # pushd -n 不切换当前目录，但弹出该不可静态解析项时转入不透明范围
+                dir_stack.append(("opaque", tok))
+                return prev_state
+            dir_stack.append(("abs", *prev_state))
+        return cur_dir, cur_rel, tok
+
+    if prog == "pushd" and no_cd:
+        # pushd -n 原样保存路径（含相对路径），不提前求值，当前工作目录不变
+        dir_stack.append(("raw", target))
+        return prev_state
+    next_state = _step_to_target(target, cur_dir, cur_rel, opaque_dir)
+    if prog == "pushd":
+        dir_stack.append(("abs", *prev_state))
+    return next_state
 
 
 def _dir_scope_token(cur_dir: str, cur_rel: str, opaque_dir: str, anchor_fp: str) -> str:
@@ -235,7 +274,7 @@ def resolve_command_targets(
         return key, label, [], [first], [first], False
 
     cur_dir, cur_rel, opaque_dir = init_dir, ".", ""
-    dir_stack: list[tuple[str, str, str]] = []
+    dir_stack: list[tuple[Any, ...]] = []
     members: list[str] = []
     member_pairs: list[list[str]] = []
     for part in all_parts:
