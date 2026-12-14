@@ -37,8 +37,8 @@ MAX_PENDING_PLAIN = 16
 MAX_PLAIN_CALL_ORDER = 64
 # 上一回合脱敏失败流水快照上限（向后兼容镜像）
 MAX_PRIOR_OUTCOMES = 16
-# 历史回合分桶熔断流水上限（按回合独立保留边界、流水与熔断状态，支持跨三轮以上延迟结算与撤销重算）
-MAX_PRIOR_TURNS = 8
+# 历史回合分桶熔断流水上限（死回合自动保持精简，活跃在途回合最多保留 64 轮防漏熔断）
+MAX_PRIOR_TURNS = 64
 # 结构化终态取消记录上限（检查命令优先保留，普通命令取消绝不挤出检查命令取消记录）
 MAX_CANCELLED_ENTRIES = 256
 
@@ -363,6 +363,23 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                             entry["label"] = command_label(v["label"])[:120]
                     else:
                         session["stateRecovered"] = True
+                if "step" in v:
+                    if type(v["step"]) is int:
+                        entry["step"] = v["step"]
+                    else:
+                        session["stateRecovered"] = True
+                if "cmdHash" in v:
+                    if isinstance(v["cmdHash"], str) and len(v["cmdHash"]) <= 64:
+                        if v["cmdHash"]:
+                            entry["cmdHash"] = v["cmdHash"]
+                    else:
+                        session["stateRecovered"] = True
+                if "dirFp" in v:
+                    if isinstance(v["dirFp"], str) and len(v["dirFp"]) <= 64:
+                        if v["dirFp"]:
+                            entry["dirFp"] = v["dirFp"]
+                    else:
+                        session["stateRecovered"] = True
                 clean_calls[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -443,6 +460,12 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                             entry["dirFp"] = v["dirFp"]
                     else:
                         session["stateRecovered"] = True
+                if "cmdHash" in v:
+                    if isinstance(v["cmdHash"], str) and len(v["cmdHash"]) <= 64:
+                        if v["cmdHash"]:
+                            entry["cmdHash"] = v["cmdHash"]
+                    else:
+                        session["stateRecovered"] = True
                 clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -507,6 +530,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         session["cancelledCalls"] = []
         session["stateRecovered"] = True
     raw_c_entries = session.get("cancelledEntries")
+    had_raw_c_entries = "cancelledEntries" in data and isinstance(data.get("cancelledEntries"), list)
     if isinstance(raw_c_entries, list):
         clean_c_entries: list[dict[str, Any]] = []
         for item in raw_c_entries:
@@ -515,6 +539,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 and isinstance(item.get("ekey"), str) and item["ekey"] and len(item["ekey"]) <= 64
                 and type(item.get("hasId", True)) is bool
                 and type(item.get("isCheck", False)) is bool
+                and type(item.get("legacy", False)) is bool
                 and (item.get("step") is None or type(item.get("step")) is int)
                 and (item.get("plannerStep") is None or type(item.get("plannerStep")) is int)
                 and isinstance(item.get("cmdHash", ""), str) and len(item.get("cmdHash", "")) <= 64
@@ -525,6 +550,8 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                     "hasId": bool(item.get("hasId", True)),
                     "isCheck": bool(item.get("isCheck", False)),
                 }
+                if item.get("legacy") is True:
+                    ce["legacy"] = True
                 if type(item.get("step")) is int:
                     ce["step"] = item["step"]
                 if type(item.get("plannerStep")) is int:
@@ -536,6 +563,14 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 clean_c_entries.append(ce)
             else:
                 session["stateRecovered"] = True
+        if not had_raw_c_entries and session["cancelledCalls"]:
+            # 从第十四轮及更早版本平滑迁移：将旧版 cancelledCalls 键迁入受检查池优先保护的 legacy 条目，
+            # 避免升级后经历 256+ 次普通命令取消将旧版取消键挤出
+            existing_eks = {e["ekey"] for e in clean_c_entries}
+            for ck in session["cancelledCalls"]:
+                if ck not in existing_eks:
+                    clean_c_entries.append({"ekey": ck, "hasId": True, "isCheck": True, "legacy": True})
+                    existing_eks.add(ck)
         if len(clean_c_entries) > MAX_CANCELLED_ENTRIES:
             checks_only = [e for e in clean_c_entries if e.get("isCheck")]
             plains_only = [e for e in clean_c_entries if not e.get("isCheck")]
@@ -892,6 +927,12 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             members = _clean_members(raw.get("members"))
             if members:
                 item["members"] = members
+            else:
+                session["stateRecovered"] = True
+        if "unverifiedLaunch" in raw:
+            if type(raw.get("unverifiedLaunch")) is bool:
+                if raw["unverifiedLaunch"]:
+                    item["unverifiedLaunch"] = True
             else:
                 session["stateRecovered"] = True
         if "step" in item or "callId" in item or "cmdHash" in item:

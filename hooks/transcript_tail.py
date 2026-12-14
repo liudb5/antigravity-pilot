@@ -513,12 +513,21 @@ def inspect_wakeup_context(path: Path | None) -> tuple[int | None, bool]:
     return latest_user_step, has_system_msg
 
 
-def lookup_step_call_id(path: Path | None, step: int | None) -> str:
-    """只读查找 transcript.jsonl 尾部窗口中指定结果步号对应的 tool_call_id（供省略 ID 升级兼容精确还原调用身份）。"""
+def lookup_step_call_id(path: Path | None, step: int | None, *, cmd_hash: str = "") -> str:
+    """只读查找 transcript.jsonl 尾部窗口中指定步号对应的 tool_call_id。
+
+    优先读取精确结果行（step_index == step）的 tool_call_id；若未命中再结合 PLANNER_RESPONSE
+    按唯一命令指纹（step 为规划步）或按偏移量（p_step + 1 + offset == step，且校验 cmd_hash）精准还原，
+    绝不盲配同规划步多条同名调用。
+    """
     if not path or type(step) is not int:
         return ""
+    planners: list[dict[str, Any]] = []
     for rec in _iter_tail_records(path):
         rec_type = str(rec.get("type") or "").upper()
+        if rec_type == "PLANNER_RESPONSE":
+            planners.append(rec)
+            continue
         if rec_type in _NON_RESULT_TYPES:
             continue
         if rec.get("step_index") != step:
@@ -526,6 +535,37 @@ def lookup_step_call_id(path: Path | None, step: int | None) -> str:
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
         if isinstance(actual_id, str) and actual_id.strip():
             return actual_id.strip()
+    for rec in planners:
+        p_step = rec.get("step_index")
+        tool_calls = rec.get("tool_calls")
+        if type(p_step) is not int or not isinstance(tool_calls, list):
+            continue
+        if p_step == step and cmd_hash:
+            offset = _match_planner_tool_offset(rec, cmd_hash)
+            if offset is not None and 0 <= offset < len(tool_calls):
+                tc = tool_calls[offset]
+                tc_id = str(tc.get("id") or "").strip() if isinstance(tc, dict) else ""
+                if tc_id:
+                    return tc_id
+        offset = step - p_step - 1
+        if 0 <= offset < len(tool_calls):
+            tc = tool_calls[offset]
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "").strip().lower()
+            if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                continue
+            args = tc.get("args")
+            if cmd_hash:
+                if not isinstance(args, dict):
+                    continue
+                raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+                decoded = _decode_planner_cmd(raw_cmd)
+                if not decoded or fingerprint(decoded) != cmd_hash:
+                    continue
+            tc_id = str(tc.get("id") or "").strip()
+            if tc_id:
+                return tc_id
     return ""
 
 

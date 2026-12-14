@@ -378,6 +378,7 @@ def record(
     member_pairs: list[list[str]] | None = None,
     anon: bool = False,
     dir_fp: str = "",
+    unverified_launch: bool = False,
 ) -> None:
     sync_requirements(session, config)
     checks = session["checks"]
@@ -420,6 +421,8 @@ def record(
             item["cmdHash"] = str(cmd_hash)[:64]
         if dir_fp:
             item["dirFp"] = str(dir_fp)[:64]
+        if unverified_launch:
+            item["unverifiedLaunch"] = True
         if type(min_step) is int:
             item["minStep"] = min_step
             floor = launch_floor(session, revision)
