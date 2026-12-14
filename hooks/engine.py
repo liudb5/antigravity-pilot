@@ -16,7 +16,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 from core import failure_tracker, verification  # noqa: E402
-from core.redaction import command_label, fingerprint  # noqa: E402
+from core.redaction import command_label, fingerprint, safe_path  # noqa: E402
 from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
 from hooks.guards import (  # noqa: E402
@@ -342,6 +342,60 @@ def _handle_session_start(
     return {"injectSteps": inject_steps} if inject_steps else {}
 
 
+def _reset_turn_state(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    directives: dict[str, Any] | None = None,
+    cutoff_step: int | None = None,
+) -> None:
+    """重置本回合源码编辑与失败计数；若指定晚落盘用户输入步号 cutoff_step，则回溯保留其后本回合的编辑与失败。"""
+    if type(cutoff_step) is int:
+        old_steps = session.get("turnEditSteps") if isinstance(session.get("turnEditSteps"), dict) else {}
+        kept_steps = {
+            k: v for k, v in old_steps.items()
+            if isinstance(k, str) and k and type(v) is int and v > cutoff_step
+        }
+        kept_files = [
+            p for p in (session.get("editedSourceFiles") or [])
+            if isinstance(p, str) and type(kept_steps.get(p)) is int and kept_steps[p] > cutoff_step
+        ]
+        kept_hidden = type(kept_steps.get("__hidden__")) is int and kept_steps["__hidden__"] > cutoff_step
+        old_outcomes = session.get("outcomeLog") if isinstance(session.get("outcomeLog"), list) else []
+        kept_outcomes = [
+            rec for rec in old_outcomes
+            if isinstance(rec, dict) and type(rec.get("step")) is int and rec["step"] > cutoff_step
+        ]
+        session.update(_TURN_RESET, editedSourceFiles=kept_files, testWeakeningEvents=[], turnEditSteps=kept_steps)
+        if kept_files or kept_hidden:
+            session["turnSourceEdited"] = True
+            cur_verdict = verification.verdict(session)
+            session["lastTestPassed"] = cur_verdict
+            session["dirtySinceLastTest"] = cur_verdict is not True
+    else:
+        kept_outcomes = []
+        session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[], turnEditSteps={})
+
+    # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
+    breaker_mode = _breaker_mode(config)
+    if session.get("circuitBreakerTripped"):
+        if breaker_mode == "off":
+            clear_breaker_state(session)
+        elif (directives or {}).get("unlockBreaker"):
+            clear_breaker_state(session)
+            if directives is not None:
+                directives["breakerUnlocked"] = True
+        else:
+            # 仍处于熔断状态的新回合：重置本回合级弹窗/Stop 提示标记，避免上一轮拒绝残留跳过本轮引导
+            session.update(breakerAskTriggered=False, breakerPrompted=False)
+    else:
+        clear_breaker_state(session)
+        if kept_outcomes:
+            session["outcomeLog"] = kept_outcomes
+            results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
+            session["lastTestPassed"] = verification.verdict(session)
+
+
 def _handle_pre_invocation(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
@@ -412,9 +466,19 @@ def _handle_pre_invocation(
             and has_new_explicit_user
             and continuing_same_turn
         )
+        # 歧义回合延迟确认：有 transcript 时，同文案 + 调用序号重启 + 日志既无新 USER_INPUT 也无新 SYSTEM_MESSAGE，
+        # 无法区分后台唤醒通知晚落盘与同文案新回合用户行晚落盘，先保留编辑并标记待后续事件确认。
+        ambiguous_restart = (
+            bool(user_input)
+            and not input_changed
+            and not has_new_explicit_user
+            and invocation_restarted
+            and not is_system_wakeup_now
+            and transcript_path is not None
+        )
         # 显式 USER_INPUT 步号推进必定是新回合（不受后续系统通知干扰）；
-        # 若步号尚未推进但调用序号已重启且无对应当前步号的系统唤醒通知，说明同文案新回合的用户行晚落盘，同样启动新回合并标待补齐。
-        if delayed_user_row_catchup:
+        # 无 transcript 时仍沿用 invocation_restarted 判定同文案新回合。
+        if delayed_user_row_catchup or ambiguous_restart:
             same_input_new_round = False
         else:
             same_input_new_round = has_new_explicit_user or (
@@ -438,7 +502,18 @@ def _handle_pre_invocation(
                 directives["isApproval"] = False
             had_prev_turn = bool(session.get("lastTurnInputHash"))
             user_row_seen = has_new_explicit_user if had_prev_turn else (latest_user_step is not None)
+            # 若显式 USER_INPUT 步号不晚于上一次 PreInvocation 起始步号，说明是晚落盘用户行补到，按该步号回溯重置
+            retroactive_cutoff: int | None = None
+            if (
+                not input_changed
+                and has_new_explicit_user
+                and type(latest_user_step) is int
+                and isinstance(last_initial_steps, int)
+                and latest_user_step <= last_initial_steps
+            ):
+                retroactive_cutoff = latest_user_step
             session["userRowPending"] = bool(not user_row_seen)
+            session["turnPendingConfirm"] = False
             session["lastTurnInputHash"] = input_hash
             if isinstance(initial_steps, int):
                 session["lastTurnInitialSteps"] = initial_steps
@@ -461,20 +536,7 @@ def _handle_pre_invocation(
                 session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
             ):
                 session["compactCarryoverDirty"] = True
-            session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[])
-            # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
-            breaker_mode = _breaker_mode(config)
-            if session.get("circuitBreakerTripped"):
-                if breaker_mode == "off":
-                    clear_breaker_state(session)
-                elif directives.get("unlockBreaker"):
-                    clear_breaker_state(session)
-                    directives["breakerUnlocked"] = True
-                else:
-                    # 仍处于熔断状态的新回合：重置本回合级弹窗/Stop 提示标记，避免上一轮拒绝残留跳过本轮引导
-                    session.update(breakerAskTriggered=False, breakerPrompted=False)
-            else:
-                clear_breaker_state(session)
+            _reset_turn_state(session, config, directives=directives, cutoff_step=retroactive_cutoff)
 
             if directives.get("planRequested"):
                 session.update(planApproved=False, planLockActive=True)
@@ -511,7 +573,17 @@ def _handle_pre_invocation(
                 if notice_md and (notice_mode == "all" or (notice_mode == "events_only" and has_special)):
                     inject_steps.append(_user_markdown_step(notice_md))
         else:
-            # 同一回合内不重置源码编辑/失败计数，仅同步推进调用游标；若中途切模型则补发零 Token 预警
+            # 同一回合或歧义延迟确认：不清空源码编辑/失败计数，推进调用游标并在必要时锚定旧轮用户步号上界
+            if (ambiguous_restart or is_system_wakeup_now) and session.get("lastUserInputStep") is None and isinstance(last_initial_steps, int):
+                session["lastUserInputStep"] = last_initial_steps
+                session_dirty = True
+            if ambiguous_restart:
+                if not session.get("turnPendingConfirm"):
+                    session["turnPendingConfirm"] = True
+                    session_dirty = True
+            elif session.get("turnPendingConfirm"):
+                session["turnPendingConfirm"] = False
+                session_dirty = True
             if isinstance(invocation_num, int) and invocation_num != last_invocation:
                 session["lastInvocationNum"] = invocation_num
                 session_dirty = True
@@ -1047,6 +1119,21 @@ def _handle_post_tool_use(
                 session["postPlanReviewDone"] = False
                 if len(args) > 1:
                     failure_tracker.patch(session, json.dumps(args, sort_keys=True))
+            edit_steps = session.get("turnEditSteps")
+            if not isinstance(edit_steps, dict):
+                edit_steps = session["turnEditSteps"] = {}
+            if step_int is not None:
+                edit_step: int | None = step_int
+            else:
+                # 无显式 stepIdx 时，以已观测的步号水位（当前日志末步或最近 PreInvocation 起始步号）加 1 作为下界，
+                # 确保新回合启动后的无 stepIdx 编辑在晚落盘回溯重置中得以保留，而旧回合编辑仍被准确清除。
+                step_bases = [
+                    s for s in (
+                        latest_step_index(transcript_path) if transcript_path else None,
+                        session.get("lastTurnInitialSteps"),
+                    ) if type(s) is int
+                ]
+                edit_step = (max(step_bases) + 1) if step_bases else None
             for p in paths:
                 if is_source_file(p):
                     if p not in edited:
@@ -1055,9 +1142,18 @@ def _handle_post_tool_use(
                     if p in sess_edited:
                         sess_edited.remove(p)
                     sess_edited.append(p)
+                    if edit_step is not None:
+                        step_key = p if safe_path(p) else "__hidden__"
+                        prev_s = edit_steps.get(step_key)
+                        if type(prev_s) is not int or edit_step > prev_s:
+                            edit_steps[step_key] = edit_step
                     session["dirtySinceLastTest"] = True
                     session["sessionDirtySinceLastTest"] = True
                     changed = True
+            if len(edit_steps) > 64:
+                session["turnEditSteps"] = dict(
+                    sorted(((k, v) for k, v in edit_steps.items() if type(v) is int), key=lambda kv: kv[1])[-64:]
+                )
             session["editedSourceFiles"] = edited
             session["sessionEditedFiles"] = sess_edited[-SESSION_EDITED_FILES_CAP:]
 
@@ -1165,6 +1261,23 @@ def _handle_stop(
         breaker_triggered = False
         # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
         reconciled, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        if session.get("turnPendingConfirm"):
+            latest_u, _, _ = inspect_wakeup_steps(transcript_path)
+            last_u = session.get("lastUserInputStep")
+            last_init = session.get("lastTurnInitialSteps")
+            has_late_user = (
+                latest_u is not None
+                and (
+                    (type(last_u) is int and latest_u > last_u)
+                    or (last_u is None and type(last_init) is int and latest_u > last_init)
+                )
+            )
+            session["turnPendingConfirm"] = False
+            reconciled = True
+            if has_late_user:
+                session["lastUserInputStep"] = latest_u
+                session["userRowPending"] = False
+                _reset_turn_state(session, config, cutoff_step=latest_u)
         overrides = session.get("turnOverrides") or {}
 
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。

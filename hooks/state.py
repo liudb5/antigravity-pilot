@@ -114,6 +114,10 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastUserInputStep": None,
     # 因输入文本变化已启动新回合但对应显式 USER_INPUT 行尚未落盘，待补齐步号避免二次重置
     "userRowPending": False,
+    # 同文案且调用序号重启时日志既无新 USER_INPUT 也无新 SYSTEM_MESSAGE，暂保留编辑等待后续事件确认
+    "turnPendingConfirm": False,
+    # 本回合每次源码修改对应的最近编辑步号（安全路径或 "__hidden__" -> stepIdx，最多 64 条），供晚落盘回溯重置
+    "turnEditSteps": {},
     "sessionPredictionsOverride": None,
     "sessionQuotaSaverOverride": None,
     "lastInjectedPolicyKey": "",
@@ -180,6 +184,23 @@ def _sanitize_state(session: dict) -> None:
             session["hasHiddenEdits"] = True
             if key == "editedSourceFiles":
                 session["turnSourceEdited"] = True
+    raw_edit_steps = session.get("turnEditSteps")
+    if isinstance(raw_edit_steps, dict):
+        clean_edit_steps: dict[str, int] = {}
+        for p, s in raw_edit_steps.items():
+            if not (isinstance(p, str) and p and type(s) is int):
+                continue
+            target_k = p if (p == "__hidden__" or safe_path(p)) else "__hidden__"
+            if target_k == "__hidden__" and p != "__hidden__":
+                session["hasHiddenEdits"] = True
+                session["turnSourceEdited"] = True
+            prev_s = clean_edit_steps.get(target_k)
+            if prev_s is None or s > prev_s:
+                clean_edit_steps[target_k] = s
+        if len(clean_edit_steps) > 64:
+            ordered_steps = sorted(clean_edit_steps.items(), key=lambda kv: kv[1])[-64:]
+            clean_edit_steps = dict(ordered_steps)
+        session["turnEditSteps"] = clean_edit_steps
     for key in ("testWeakeningEvents", "assertionFindings"):
         for finding in session.get(key, []):
             if isinstance(finding, dict) and isinstance(finding.get("files"), list):
@@ -392,6 +413,20 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     anchor_src = session.get("scopeAnchorSource", "")
     if anchor_src not in ("", "cwd", "ws"):
         session["scopeAnchorSource"] = ""
+        session["stateRecovered"] = True
+    raw_turn_steps = session.get("turnEditSteps")
+    if isinstance(raw_turn_steps, dict):
+        clean_turn_steps: dict[str, int] = {}
+        for k, v in raw_turn_steps.items():
+            if isinstance(k, str) and k and type(v) is int and (k == "__hidden__" or safe_path(k)):
+                clean_turn_steps[k] = v
+            else:
+                session["stateRecovered"] = True
+        if len(clean_turn_steps) > 64:
+            clean_turn_steps = dict(sorted(clean_turn_steps.items(), key=lambda kv: kv[1])[-64:])
+        session["turnEditSteps"] = clean_turn_steps
+    else:
+        session["turnEditSteps"] = {}
         session["stateRecovered"] = True
     raw_stats = session.get("hostPayloadStats")
     if isinstance(raw_stats, dict):
@@ -683,12 +718,18 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 and type(rec.get("dirty")) is bool and isinstance(rec.get("ckey"), str)
                 and isinstance(rec.get("mkeys"), list)
                 and all(isinstance(mk, str) for mk in rec["mkeys"])):
-            clean_outcomes.append({
+            item_out: dict[str, Any] = {
                 "seq": rec["seq"], "rev": rec["rev"], "ok": rec["ok"],
                 "key": rec["key"][:64], "kind": rec["kind"][:32], "test": rec["test"],
                 "dirty": rec["dirty"], "ckey": rec["ckey"][:64],
                 "mkeys": [mk[:64] for mk in rec["mkeys"][:32]],
-            })
+            }
+            if "step" in rec:
+                if type(rec["step"]) is int:
+                    item_out["step"] = rec["step"]
+                else:
+                    session["stateRecovered"] = True
+            clean_outcomes.append(item_out)
         else:
             session["stateRecovered"] = True
     clean_outcomes.sort(key=lambda it: it["seq"])

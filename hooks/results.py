@@ -798,6 +798,7 @@ def override_settled_failure(
             dirty=dirty,
             check_key=check_key,
             member_keys=member_keys,
+            step=claimed_step,
         )
 
 
@@ -859,9 +860,9 @@ def finish_command(
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     if type(seq) is not int or seq <= 0:
         seq = verification.next_seq(session)
+    used_step = claimed_step if type(claimed_step) is int else step
     if status in ("passed", "failed"):
         # 即时结算时同步登记已消耗的结果行步号，防止后续调用重复认领
-        used_step = claimed_step if type(claimed_step) is int else step
         if type(used_step) is int:
             verification.remember_claim(session, used_step)
     effective_status = status if reliable or error else "unknown"
@@ -951,6 +952,7 @@ def finish_command(
             dirty=dirty,
             check_key=open_key,
             member_keys=open_members,
+            step=used_step,
         )
     elif not error and reliable and status == "passed" and not readonly:
         label = open_label if parts else command_label(cmd)
@@ -965,6 +967,7 @@ def finish_command(
             dirty=False,
             check_key=open_key,
             member_keys=open_members,
+            step=used_step,
         )
 
 
@@ -1039,6 +1042,17 @@ def _replay_outcomes(
     return latest_full_pass
 
 
+def replay_outcomes(
+    session: dict[str, Any],
+    config: dict[str, Any] | None,
+    log: list[dict[str, Any]],
+    *,
+    allow_untrip: bool = False,
+) -> bool:
+    """公开重放入口，供晚落盘新回合回溯保留该回合后续失败记录时重算计数与熔断状态。"""
+    return _replay_outcomes(session, config, log, allow_untrip=allow_untrip)
+
+
 def account_outcome(
     session: dict[str, Any],
     config: dict[str, Any] | None,
@@ -1052,6 +1066,7 @@ def account_outcome(
     dirty: bool = False,
     check_key: str = "",
     member_keys: list[str] | tuple[str, ...] = (),
+    step: int | None = None,
 ) -> None:
     """即时结果与延迟回填共用的失败/通过统计入口。
 
@@ -1060,7 +1075,7 @@ def account_outcome(
     外部预置计数（兼容旧会话与单测手动预置），则退回顺序增量更新。
     """
     if ok:
-        entry = {
+        entry: dict[str, Any] = {
             "seq": seq, "rev": revision, "ok": True, "key": "", "kind": "",
             "test": bool(test), "dirty": False,
             "ckey": check_key[:64], "mkeys": [mk[:64] for mk in member_keys],
@@ -1072,6 +1087,8 @@ def account_outcome(
             "test": bool(test), "dirty": bool(dirty),
             "ckey": check_key[:64], "mkeys": [mk[:64] for mk in member_keys],
         }
+    if type(step) is int:
+        entry["step"] = step
     log = session.get("outcomeLog")
     if not isinstance(log, list):
         log = session["outcomeLog"] = []
@@ -1207,6 +1224,7 @@ def reconcile_pending(
         changed = True
         if not update_failures:
             continue
+        item_step = item.get("step") if type(item.get("step")) is int else None
         if status == "failed":
             dirty = bool(
                 session.get("dirtySinceLastTest")
@@ -1225,6 +1243,7 @@ def reconcile_pending(
                 dirty=dirty,
                 check_key=item["key"],
                 member_keys=mkeys,
+                step=item_step,
             )
         else:
             account_outcome(
@@ -1238,5 +1257,6 @@ def reconcile_pending(
                 dirty=False,
                 check_key=item["key"],
                 member_keys=mkeys,
+                step=item_step,
             )
     return changed
