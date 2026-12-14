@@ -6316,12 +6316,19 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
         )
 
     def test_A_same_batch_anonymous_cancel_never_masks_sibling_failure_or_allows_both_cancelled(self):
-        """A 类 + both_norow：同规划步并行的两个同名检查中 call_a4 匿名取消、call_a5 明确失败（或延迟日志失败）不得误放行；call_a5 明确通过不被误杀；两者均匿名取消不得放行。"""
-        for mode in ("immediate_fail", "reconcile_fail", "both_norow_fail", "sibling_pass", "both_anon_cancelled"):
+        """A 类 + both_norow：同规划步并行的两个同名检查中 call_a4 匿名取消、call_a5 明确失败（或延迟日志失败）不得误放行；call_a5 明确通过（含 call_a4 重复匿名取消）不被误杀；两者均落盘取消不得复活放行。"""
+        for mode in (
+            "immediate_fail",
+            "reconcile_fail",
+            "both_norow_fail",
+            "sibling_pass",
+            "twice_anon_cancel_sibling_pass",
+            "both_logged_cancelled",
+        ):
             with self.subTest(mode=mode):
                 self._reset_case(f"r17-a-{mode}")
                 self._logged(1, self.LINT, 0)
-                init_code = 1 if mode == "both_anon_cancelled" else 0
+                init_code = 1 if mode in ("twice_anon_cancel_sibling_pass", "both_logged_cancelled") else 0
                 self._logged(2, self.TEST, init_code)
                 tc4 = self._tc(self.TEST, "call_a4")
                 tc5 = self._tc(self.TEST, "call_a5")
@@ -6341,7 +6348,7 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
                         }
                     ],
                 )
-                if mode not in ("both_norow_fail", "both_anon_cancelled"):
+                if mode not in ("both_norow_fail", "twice_anon_cancel_sibling_pass"):
                     self._append_jsonl(
                         self.tp,
                         [{"step_index": 4, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "call_a4"}],
@@ -6357,8 +6364,17 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
                 elif mode == "sibling_pass":
                     self._row(5, 0, "call_a5")
                     self._post(tc5, stepIdx=3, status="DONE", exitCode=0)
+                elif mode == "twice_anon_cancel_sibling_pass":
+                    # call_a4 重复送达两次匿名取消，不得提前抹销仍在运行的兄弟调用 call_a5
+                    self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+                    self._row(5, 0, "call_a5")
+                    self._post(self._tc(self.TEST, None), stepIdx=5, status="DONE", exitCode=0)
                 else:
-                    # 两个兄弟调用都在日志落盘前收到匿名取消，其后迟到成功不得复活
+                    # 两个兄弟调用都落盘 CANCELED 后，迟到 DONE 不得复活
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 5, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "call_a5"}],
+                    )
                     self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
                     self._row(5, 0, "call_a5")
                     self._post(self._tc(self.TEST, None), stepIdx=5, status="DONE", exitCode=0)
@@ -6366,7 +6382,7 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
                 self._logged(7, self.LINT, 0)
                 stop_res = self._stop()
                 rep = build_verification_report(self.cid, self.data)
-                if mode == "sibling_pass":
+                if mode in ("sibling_pass", "twice_anon_cancel_sibling_pass"):
                     self.assertEqual(stop_res, {})
                     self.assertIs(rep["passed"], True)
                 else:
@@ -6659,3 +6675,362 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
         self.assertTrue(reloaded["assertionFindings"])
         self.assertEqual(reloaded["assertionFindings"][-1]["level"], "loss")
         self.assertEqual(reloaded["testWeakeningEvents"][-1]["level"], "loss")
+
+
+class EighteenthRoundAuditRegressionTests(_AuditRegressionBase):
+    """第十八轮复检 7 类问题回归：匿名启动升级身份继承（跨版本 r1->r2、同名先后序号、子目录作用域）、同批重复匿名取消隔离、跨轮迟到取消不误停当前轮重试、延迟分批 USER_INPUT 同轮失败归并、软上限对可反转通过回合的保护。"""
+
+    LINT, TEST, PLAIN = "npm run lint", "npm test", "python3 build_step.py"
+
+    def setUp(self):
+        super().setUp()
+        save_config(
+            {
+                "deliveryTestCmd": f"{self.LINT} && {self.TEST}",
+                "circuitBreakerMode": "force_ask",
+                "circuitBreakerThreshold": 3,
+                "maxRetries": 3,
+            },
+            self.data,
+        )
+
+    def _fresh_case(self, tag: str) -> None:
+        self.cid = f"r18-{tag}"
+        self.tp = self.root / f"r18_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            deliveryTestCmd=f"{self.LINT} && {self.TEST}",
+            requiredChecks=[self.LINT, self.TEST],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+            maxRetries=3,
+        )
+
+    def _edit_at(self, step: int, call_id: str):
+        return self._ev(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": call_id, "args": {"Path": str(self.workspace / "app.ts")}},
+            stepIdx=step,
+        )
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc, stepIdx=step)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _ev(self, name: str, cur_cwd: Path | None = None, **kw):
+        return process_hook_event(
+            dict(
+                hookEventName=name,
+                conversationId=self.cid,
+                cwd=str(cur_cwd or self.workspace),
+                workspacePaths=[str(self.workspace)],
+                transcriptPath=str(self.tp),
+                **kw,
+            ),
+            self.data,
+        )
+
+    def test_G_old_revision_anonymous_or_nopre_pass_never_clears_new_revision(self):
+        """G 类：r1 匿名启动（或缺失 PreToolUse）通过的测试在源码修改到 r2 后送达回调，恢复或携带 callId 后仍须归属 r1，不得放行 r2。"""
+        for mode in ("anon", "anon_direct", "plan", "plan_late", "postid", "nopre"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"g-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._logged(2, self.LINT, 0)
+                if mode != "nopre":
+                    self._pre(self._tc(self.TEST, None), stepIdx=3)
+                if mode in ("plan", "plan_late"):
+                    self._append_jsonl(
+                        self.tp,
+                        [
+                            {
+                                "step_index": 3,
+                                "type": "PLANNER_RESPONSE",
+                                "status": "DONE",
+                                "tool_calls": [{"id": "c3", "name": "run_command", "args": {"CommandLine": self.TEST}}],
+                            }
+                        ],
+                    )
+                row_step = 4 if mode in ("plan", "plan_late") else 3
+                if mode != "plan_late":
+                    self._row(row_step, 0, "c3")
+                # 修改源码进入 r2
+                self._edit_at(5, "e5")
+                post_tc = self._tc(self.TEST, "c3" if mode == "postid" else None)
+                post_kw = {"status": "DONE", "exitCode": 0} if mode == "anon_direct" else {}
+                if mode == "plan_late":
+                    self._post(post_tc, stepIdx=3, status="RUNNING")
+                    self._row(row_step, 0, "c3")
+                else:
+                    self._post(post_tc, stepIdx=3, **post_kw)
+                self._logged(6, self.LINT, 0)
+                self.assertEqual(self._stop().get("decision"), "continue")
+                rep = build_verification_report(self.cid, self.data)
+                self.assertEqual(rep["revision"], 2)
+                self.assertIsNot(rep["passed"], True)
+
+    def test_A_same_name_anonymous_pre_preserves_launch_seq_over_later_failure(self):
+        """A 类：较早匿名 PreToolUse 启动的成功检查在恢复或携带 callId 后保留原始启动 seq，不论回调先后均不得覆盖后启动的失败检查。"""
+        for mode in ("ordered", "reverse", "explicit", "reverse_explicit", "reverse_postid"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"a-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._pre(self._tc(self.TEST, None), stepIdx=2)
+                self._row(2, 0, "c2")
+                self._pre(self._tc(self.TEST, "c3"), stepIdx=3)
+                self._row(3, 1, "c3")
+                c2_tc = self._tc(self.TEST, "c2" if mode == "reverse_postid" else None)
+                c2_kw = {"status": "DONE", "exitCode": 0} if "explicit" in mode else {}
+                c3_tc = self._tc(self.TEST, "c3")
+                c3_kw = {"status": "ERROR", "exitCode": 1, "error": "exit status 1"} if "explicit" in mode else {}
+                if "reverse" in mode:
+                    self._post(c3_tc, stepIdx=3, **c3_kw)
+                    self._post(c2_tc, stepIdx=2, **c2_kw)
+                else:
+                    self._post(c2_tc, stepIdx=2, **c2_kw)
+                    self._post(c3_tc, stepIdx=3, **c3_kw)
+                self._logged(4, self.LINT, 0)
+                self.assertEqual(self._stop().get("decision"), "continue")
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_B_subdir_anonymous_pre_never_overwrites_root_failure(self):
+        """B 类：根目录测试失败后，子目录匿名 PreToolUse 启动的测试成功（PostToolUse 省略 Cwd，恢复或携带 callId）不得覆盖根目录失败。"""
+        sub = self.workspace / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        for mode in ("omit", "explicit", "plan", "plan_late", "postid", "plan_postid"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"b-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._logged(2, self.TEST, 1)
+                sub_pre = self._tc(self.TEST, None)
+                sub_pre["args"]["Cwd"] = str(sub)
+                self.assertEqual(self._ev("PreToolUse", sub, toolCall=sub_pre, stepIdx=3)["decision"], "allow")
+                has_plan = mode.startswith("plan")
+                if has_plan:
+                    self._append_jsonl(
+                        self.tp,
+                        [
+                            {
+                                "step_index": 3,
+                                "type": "PLANNER_RESPONSE",
+                                "status": "DONE",
+                                "tool_calls": [
+                                    {"id": "c_sub", "name": "run_command", "args": {"CommandLine": self.TEST, "Cwd": str(sub)}}
+                                ],
+                            }
+                        ],
+                    )
+                r_step = 4 if has_plan else 3
+                if mode != "plan_late":
+                    self._row(r_step, 0, "c_sub")
+                post_tc = self._tc(self.TEST, "c_sub" if "postid" in mode else None)
+                if mode == "plan_late":
+                    self._ev("PostToolUse", self.workspace, toolCall=post_tc, stepIdx=3, status="RUNNING")
+                    self._row(r_step, 0, "c_sub")
+                elif mode == "explicit":
+                    self._ev("PostToolUse", self.workspace, toolCall=post_tc, stepIdx=3, status="DONE", exitCode=0)
+                else:
+                    self._ev("PostToolUse", self.workspace, toolCall=post_tc, stepIdx=3)
+                self._logged(5, self.LINT, 0)
+                self.assertEqual(self._stop().get("decision"), "continue")
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_C_duplicate_anonymous_cancel_never_consumes_sibling_fail_or_pass(self):
+        """C 类：同规划步两个并行测试中 c4 连续两次送达匿名取消回调，c5 无论失败或成功均不得丢失真实结果。"""
+        for mode in ("twice_fail", "twice_direct_fail", "twice_result_step_fail", "twice_late_fail", "twice_good"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"c-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._logged(2, self.TEST, 1 if mode == "twice_good" else 0)
+                tc4 = self._tc(self.TEST, "c4")
+                tc5 = self._tc(self.TEST, "c5")
+                self._pre(tc4, stepIdx=3)
+                self._pre(tc5, stepIdx=3)
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {
+                            "step_index": 3,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [
+                                {"id": "c4", "name": "run_command", "args": {"CommandLine": self.TEST}},
+                                {"id": "c5", "name": "run_command", "args": {"CommandLine": self.TEST}},
+                            ],
+                        },
+                        {
+                            "step_index": 4,
+                            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                            "status": "CANCELED",
+                            "tool_call_id": "c4",
+                        },
+                    ],
+                )
+                self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+                self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+                if mode == "twice_good":
+                    self._row(5, 0, "c5")
+                    self._post(self._tc(self.TEST, None), stepIdx=3, status="DONE", exitCode=0)
+                elif mode == "twice_late_fail":
+                    self._post(self._tc(self.TEST, None), stepIdx=3, status="RUNNING")
+                    self._row(5, 1, "c5")
+                else:
+                    self._row(5, 1, "c5")
+                    st_step = 5 if mode == "twice_result_step_fail" else 3
+                    kw = {"status": "ERROR", "exitCode": 1, "error": "exit status 1"} if mode == "twice_direct_fail" else {}
+                    self._post(self._tc(self.TEST, None), stepIdx=st_step, **kw)
+                self._logged(6, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if mode == "twice_good":
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_D_prior_turn_late_cancel_never_pauses_current_turn_retries(self):
+        """D 类：上一轮 RUNNING 命令的 CANCELED 日志在当前轮编辑后才落盘，对账不得将当前轮 pauseRetries 置 True；当前轮自身取消仍正常暂停重试。"""
+        for cmd, is_current_cancel in ((self.PLAIN, False), (self.TEST, False), (self.PLAIN, True), (self.TEST, True)):
+            with self.subTest(cmd=cmd, is_current_cancel=is_current_cancel):
+                self._fresh_case(f"d-{int(cmd == self.TEST)}-{int(is_current_cancel)}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "第一轮", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="第一轮")
+                if not is_current_cancel:
+                    tc_prev = self._tc(cmd, "c2")
+                    self._pre(tc_prev, stepIdx=2)
+                    self._post(tc_prev, stepIdx=2, status="RUNNING")
+                self._stop()
+
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "第二轮修复", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=2, initialNumSteps=10, lastUserInput="第二轮修复")
+                self._edit_at(11, "e11")
+                if is_current_cancel:
+                    tc_cur = self._tc(cmd, "c12")
+                    self._pre(tc_cur, stepIdx=12)
+                    self._post(tc_cur, stepIdx=12, status="RUNNING")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 12, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "c12"}],
+                    )
+                else:
+                    # 上一轮 step=2 的取消日志晚到
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 2, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "c2"}],
+                    )
+
+                stop_res = self._stop()
+                if is_current_cancel:
+                    self.assertEqual(stop_res, {})
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+
+    def test_E_staggered_user_input_rows_keep_same_turn_failures_together(self):
+        """E 类：第二轮唤醒时 USER_INPUT 尚未落盘，第三轮开始前第二轮与第三轮 USER_INPUT 分批落盘，第三轮连续三次失败不得被延迟补账拆散。"""
+        for cmd, codes, expect_decision in (
+            (self.TEST, (1, 1, 1), "force_ask"),
+            (self.PLAIN, (1, 1, 1), "force_ask"),
+            (self.TEST, (1, 0, 1), "allow"),
+            (self.PLAIN, (1, 0, 1), "allow"),
+        ):
+            with self.subTest(cmd=cmd, codes=codes):
+                self._fresh_case(f"e-{int(cmd == self.TEST)}-{'-'.join(map(str, codes))}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "第一轮", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="第一轮")
+                self._edit_at(1, "e1")
+                self._logged(2, cmd, 1)
+                # 第二轮唤醒时 step=10 的 USER_INPUT 尚未写入 transcript
+                self._ev("PreInvocation", invocationNum=2, initialNumSteps=10, lastUserInput="第二轮")
+                self._logged(11, cmd, 0)
+                # 第二轮 USER_INPUT (step=10) 与第三轮 USER_INPUT (step=20) 先后落盘
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "第二轮", "source": "USER_EXPLICIT"},
+                        {"step_index": 20, "type": "USER_INPUT", "status": "DONE", "content": "第三轮", "source": "USER_EXPLICIT"},
+                    ],
+                )
+                self._ev("PreInvocation", invocationNum=3, initialNumSteps=20, lastUserInput="第三轮")
+                self._logged(21, cmd, codes[0])
+                self._logged(22, cmd, codes[1])
+                self._logged(23, cmd, codes[2])
+                res = self._ev(
+                    "PreToolUse",
+                    toolCall={"id": "edit_after", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                    stepIdx=24,
+                )
+                self.assertEqual(res["decision"], expect_decision)
+
+    def test_F_soft_cap_preserves_fail_fail_pass_bucket_for_conflict_override(self):
+        """F 类：已有 8-9 个历史回合占满 SOFT_PRIOR_TURNS 后，目标轮 [fail, fail, pass] 归档后若第 3 次通过被终态 FAILED 更正覆盖，仍须保留该回合并触发熔断（CANCELLED 仅撤销不熔断）。"""
+        for cmd in (self.TEST, self.PLAIN):
+            for hist_turns, terminal, expect_decision in ((8, "FAILED", "force_ask"), (9, "FAILED", "force_ask"), (8, "CANCELLED", "allow")):
+                with self.subTest(cmd=cmd, hist_turns=hist_turns, terminal=terminal):
+                    self._fresh_case(f"f-{int(cmd == self.TEST)}-{hist_turns}-{terminal}")
+                    for i in range(hist_turns):
+                        s = 10 * i
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": s, "type": "USER_INPUT", "status": "DONE", "content": f"历史-{i}", "source": "USER_EXPLICIT"}],
+                        )
+                        self._ev("PreInvocation", invocationNum=0, initialNumSteps=s, lastUserInput=f"历史-{i}")
+                        self._pre(self._tc(cmd, f"ch{i}"), stepIdx=s + 1)
+                    t = 10 * hist_turns
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": t, "type": "USER_INPUT", "status": "DONE", "content": "目标轮", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=t, lastUserInput="目标轮")
+                    self._edit_at(t + 1, "e_target")
+                    self._logged(t + 2, cmd, 1)
+                    self._logged(t + 3, cmd, 2)
+                    self._logged(t + 4, cmd, 0)
+                    # 切换到后续轮触发 archive_turn_outcomes 与 _prune_prior_turns
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": t + 10, "type": "USER_INPUT", "status": "DONE", "content": "后续轮", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=t + 10, lastUserInput="后续轮")
+                    self._edit_at(t + 11, "e_next")
+                    if terminal == "CANCELLED":
+                        self._post(self._tc(cmd, f"c{t + 4}"), stepIdx=t + 4, status="CANCELLED")
+                    else:
+                        self._post(self._tc(cmd, f"c{t + 4}"), stepIdx=t + 4, status="FAILED", exitCode=3)
+                    res = self._ev(
+                        "PreToolUse",
+                        toolCall={"id": "edit_f", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                        stepIdx=t + 15,
+                    )
+                    self.assertEqual(res["decision"], expect_decision)
