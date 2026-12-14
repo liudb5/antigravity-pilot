@@ -5167,3 +5167,133 @@ class ThirteenthRoundAuditRegressionTests(_AuditRegressionBase):
         self.assertNotIn("step", repaired["evidenceLog"][1])
         self.assertEqual(repaired["evidenceFloor"]["k1"].get("step"), 4)
         self.assertNotIn("step", repaired["evidenceFloor"]["k2"])
+
+
+class PlainCommandDelayedReconcileTests(_AuditRegressionBase):
+    """非只读普通命令独立延迟回填队列 pendingPlainOutcomes 的端到端与防污染回归测试。"""
+
+    PLAIN = 'python3 -c "import sys; sys.exit(1)"'
+
+    def test_delayed_plain_failures_reconcile_and_trip_breaker_without_polluting_checks(self):
+        """真实宿主省略 exitCode 且日志晚于 PostToolUse 落盘：3 次普通命令失败经独立队列回填触发熔断，且绝不污染检查队列与调用表。"""
+        self._reset_case("plain-delayed-3fail")
+        for idx, step in enumerate((2, 4, 6), 1):
+            tc = self._tc(self.PLAIN, f"p{step}")
+            self._pre(tc)
+            # 模拟真实 Antigravity 宿主：PostToolUse 省略 exitCode/error 且 transcript 尚未落盘
+            self._post(tc, stepIdx=step)
+            st_mid = self.state()
+            self.assertEqual(st_mid["pendingReconciles"], [])
+            self.assertEqual(st_mid["calls"], {})
+            self.assertEqual(st_mid["callsOverflows"], 0)
+            self.assertEqual(st_mid["pendingQueueOverflows"], 0)
+            self.assertEqual(len(st_mid["pendingPlainOutcomes"]), 1)
+            # 日志随后落盘退出码 1；下一次事件（第 3 次由 Stop）回填结算
+            self._row(step, 1, f"p{step}")
+            if idx < 3:
+                self.event("PreInvocation", lastUserInput="修复接口", invocationNum=idx, initialNumSteps=step + 1,
+                           transcriptPath=str(self.tp))
+                st_after = self.state()
+                self.assertEqual(st_after["consecutiveCmdFailures"], idx)
+                self.assertFalse(st_after["circuitBreakerTripped"])
+                self.assertEqual(st_after["pendingPlainOutcomes"], [])
+        stop = self._stop()
+        st = self.state()
+        self.assertEqual((st["consecutiveCmdFailures"], st["circuitBreakerTripped"]), (3, True))
+        self.assertEqual(st["pendingPlainOutcomes"], [])
+        self.assertEqual(len(st["outcomeLog"]), 3)
+        self.assertTrue(all(rec.get("ekey") and type(rec.get("step")) is int for rec in st["outcomeLog"]))
+        self.assertEqual(stop.get("decision"), "continue")
+
+    def test_readonly_and_masked_commands_excluded_and_overflow_never_blocks_checks(self):
+        """只读命令与掩盖退出码命令绝不入队；超过 16 条普通命令静默 FIFO 淘汰且不触发任何检查溢出阻塞。"""
+        self._reset_case("plain-exclusions")
+        # 只读命令与掩盖退出码命令都不入队
+        for step, cmd in ((2, "pwd"), (3, "git status"), (4, "python3 scripts/missing.py || true")):
+            tc = self._tc(cmd, f"r{step}")
+            self._pre(tc)
+            self._post(tc, stepIdx=step)
+        self.assertEqual(self.state()["pendingPlainOutcomes"], [])
+        # 连续 20 次未落盘普通命令：队列上限 16，检查队列与溢出计数保持 0
+        for step in range(10, 30):
+            tc = self._tc(self.PLAIN, f"ov{step}")
+            self._pre(tc)
+            self._post(tc, stepIdx=step)
+        st = self.state()
+        self.assertEqual(len(st["pendingPlainOutcomes"]), 16)
+        self.assertEqual(st["pendingQueueOverflows"], 0)
+        self.assertEqual(st["callsOverflows"], 0)
+        self.assertFalse(st["evidenceTruncated"])
+        # 随后正常跑通必需检查仍顺利通过
+        tc_ok = self._tc("npm test", "t_ok")
+        self._pre(tc_ok)
+        self._row(35, 0, "t_ok")
+        self._post(tc_ok, stepIdx=35)
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_explicit_second_callback_and_post_reconcile_conflict_deduplicate_cleanly(self):
+        """等待回填期间收到显式 FAILED/CANCELLED 二次回调时复用原序号不重复计次；延迟回填通过后再遭冲突改判或取消仍完整生效。"""
+        # 1. 显式二次 FAILED 回调弹出 pendingPlainOutcomes 仅计 1 次
+        self._reset_case("plain-second-cb")
+        tc = self._tc(self.PLAIN, "p2")
+        self._pre(tc)
+        self._post(tc, stepIdx=2)
+        self.assertEqual(len(self.state()["pendingPlainOutcomes"]), 1)
+        self._post(tc, stepIdx=2, status="FAILED", exitCode=1)
+        self._row(2, 1, "p2")
+        self.event("PreInvocation", lastUserInput="修复接口", invocationNum=1, initialNumSteps=3,
+                   transcriptPath=str(self.tp))
+        st = self.state()
+        self.assertEqual(st["pendingPlainOutcomes"], [])
+        self.assertEqual(st["consecutiveCmdFailures"], 1)
+
+        # 2. 延迟回填通过后收到冲突 CANCELLED，恢复前序 2 次失败，第 3 次失败触发熔断
+        self._reset_case("plain-delayed-pass-then-cancel")
+        for step in (2, 3):
+            c = self._tc(self.PLAIN, f"f{step}")
+            self._pre(c)
+            self._row(step, 1, f"f{step}")
+            self._post(c, stepIdx=step)
+        c4 = self._tc(self.PLAIN, "p4")
+        self._pre(c4)
+        self._post(c4, stepIdx=4)
+        self._row(4, 0, "p4")
+        self.event("PreInvocation", lastUserInput="修复接口", invocationNum=1, initialNumSteps=5,
+                   transcriptPath=str(self.tp))
+        self.assertEqual(self.state()["consecutiveCmdFailures"], 0)
+        self._post(c4, stepIdx=4, status="CANCELLED")
+        c5 = self._tc(self.PLAIN, "f5")
+        self._pre(c5)
+        self._row(5, 1, "f5")
+        self._post(c5, stepIdx=5)
+        st = self.state()
+        self.assertEqual((st["consecutiveCmdFailures"], st["circuitBreakerTripped"]), (3, True))
+
+    def test_turn_reset_and_sanitization_of_pending_plain_outcomes(self):
+        """新回合清空 pendingPlainOutcomes，且损坏项在 load_session 时净化并标记 stateRecovered。"""
+        self._reset_case("plain-turn-sanitize")
+        tc = self._tc(self.PLAIN, "p2")
+        self._pre(tc)
+        self._post(tc, stepIdx=2)
+        self.assertEqual(len(self.state()["pendingPlainOutcomes"]), 1)
+        # 切新回合清空待回填普通命令
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 5, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "新任务"}],
+        )
+        self.event("PreInvocation", lastUserInput="新任务", invocationNum=0, initialNumSteps=6,
+                   transcriptPath=str(self.tp))
+        self.assertEqual(self.state()["pendingPlainOutcomes"], [])
+        # 状态清洗验证
+        path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["pendingPlainOutcomes"] = [
+            {"seq": 2, "rev": 1, "label": "python3", "dirty": True, "step": 8, "callId": "p8", "eventKey": "ek8"},
+            {"seq": 0, "rev": 1, "label": "bad", "dirty": False, "step": 9},
+            {"seq": 3, "rev": 1, "label": "no-anchor", "dirty": False},
+        ]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        repaired = load_session(self.cid, self.data)
+        self.assertTrue(repaired["stateRecovered"])
+        self.assertEqual(len(repaired["pendingPlainOutcomes"]), 1)
+        self.assertEqual(repaired["pendingPlainOutcomes"][0]["step"], 8)
