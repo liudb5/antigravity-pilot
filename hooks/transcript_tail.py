@@ -479,11 +479,11 @@ def is_host_idle_notice(user_input: str | None) -> bool:
     return bool(_HOST_IDLE_NOTICE_RE.search(text))
 
 
-def inspect_wakeup_steps(path: Path | None) -> tuple[int | None, bool, int | None]:
-    """扫描 transcript.jsonl 尾部窗口，返回 (最新显式用户输入步号, 是否存在系统通知, 最新系统通知步号)。"""
+def inspect_wakeup_details(path: Path | None) -> tuple[list[int], bool, int | None]:
+    """扫描 transcript.jsonl 尾部窗口，返回 (升序去重的显式用户输入步号列表, 是否存在系统通知, 最新系统通知步号)。"""
     if not path:
-        return None, False, None
-    latest_user_step: int | None = None
+        return [], False, None
+    user_steps: set[int] = set()
     has_system_msg = False
     latest_sys_step: int | None = None
     for rec in _iter_tail_records(path):
@@ -497,9 +497,14 @@ def inspect_wakeup_steps(path: Path | None) -> tuple[int | None, bool, int | Non
             source = str(rec.get("source") or "").upper()
             idx = rec.get("step_index")
             if source in ("", "USER_EXPLICIT") and type(idx) is int:
-                if latest_user_step is None or idx > latest_user_step:
-                    latest_user_step = idx
-    return latest_user_step, has_system_msg, latest_sys_step
+                user_steps.add(idx)
+    return sorted(user_steps), has_system_msg, latest_sys_step
+
+
+def inspect_wakeup_steps(path: Path | None) -> tuple[int | None, bool, int | None]:
+    """扫描 transcript.jsonl 尾部窗口，返回 (最新显式用户输入步号, 是否存在系统通知, 最新系统通知步号)。"""
+    user_steps, has_system_msg, latest_sys_step = inspect_wakeup_details(path)
+    return (user_steps[-1] if user_steps else None), has_system_msg, latest_sys_step
 
 
 def inspect_wakeup_context(path: Path | None) -> tuple[int | None, bool]:
