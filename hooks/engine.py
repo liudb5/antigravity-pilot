@@ -349,22 +349,33 @@ def _reset_turn_state(
     directives: dict[str, Any] | None = None,
     cutoff_step: int | None = None,
     stepless_floor_seq: int | None = None,
+    stepless_edit_floor: int | None = None,
 ) -> None:
     """重置本回合源码编辑与失败计数；若指定晚落盘用户输入步号 cutoff_step，则回溯保留其后本回合的编辑与失败。
 
-    stepless_floor_seq：歧义回合开始时的调用序号水位。无步号的结算流水若序号更大，可确认发生在新回合内，同样保留。
+    stepless_floor_seq：本回合起点（歧义重启或用户行待补时）的调用序号水位，序号更大的无步号结算流水同样保留；
+    stepless_edit_floor：同一起点的编辑序号水位，仅有推算步号的编辑若编辑序号更大，按真实发生顺序保留。
     """
     if type(cutoff_step) is int:
         old_steps = session.get("turnEditSteps") if isinstance(session.get("turnEditSteps"), dict) else {}
+        old_order = session.get("turnEditOrder") if isinstance(session.get("turnEditOrder"), dict) else {}
+        kept_order = {
+            k: v for k, v in old_order.items()
+            if isinstance(k, str) and k and type(v) is int
+            and type(stepless_edit_floor) is int and v > stepless_edit_floor
+        }
         kept_steps = {
             k: v for k, v in old_steps.items()
-            if isinstance(k, str) and k and type(v) is int and v > cutoff_step
+            if isinstance(k, str) and k and type(v) is int and (v > cutoff_step or k in kept_order)
         }
+        for k in kept_order:
+            # 无步号且无可推算步号的本回合编辑：以回溯起点之后作为保守步号下界
+            kept_steps.setdefault(k, cutoff_step + 1)
         kept_files = [
             p for p in (session.get("editedSourceFiles") or [])
-            if isinstance(p, str) and type(kept_steps.get(p)) is int and kept_steps[p] > cutoff_step
+            if isinstance(p, str) and type(kept_steps.get(p)) is int
         ]
-        kept_hidden = type(kept_steps.get("__hidden__")) is int and kept_steps["__hidden__"] > cutoff_step
+        kept_hidden = type(kept_steps.get("__hidden__")) is int
         old_outcomes = session.get("outcomeLog") if isinstance(session.get("outcomeLog"), list) else []
         kept_outcomes = [
             rec for rec in old_outcomes
@@ -378,7 +389,8 @@ def _reset_turn_state(
                 )
             )
         ]
-        session.update(_TURN_RESET, editedSourceFiles=kept_files, testWeakeningEvents=[], turnEditSteps=kept_steps)
+        session.update(_TURN_RESET, editedSourceFiles=kept_files, testWeakeningEvents=[], turnEditSteps=kept_steps,
+                       turnEditOrder=kept_order)
         if kept_files or kept_hidden:
             session["turnSourceEdited"] = True
             cur_verdict = verification.verdict(session)
@@ -386,7 +398,7 @@ def _reset_turn_state(
             session["dirtySinceLastTest"] = cur_verdict is not True
     else:
         kept_outcomes = []
-        session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[], turnEditSteps={})
+        session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[], turnEditSteps={}, turnEditOrder={})
 
     # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
     breaker_mode = _breaker_mode(config)
@@ -520,12 +532,22 @@ def _handle_pre_invocation(
             retroactive_cutoff: int | None = None
             if not input_changed and has_new_explicit_user and type(latest_user_step) is int:
                 retroactive_cutoff = latest_user_step
-            # 此前处于歧义待确认状态时，无步号结算按歧义重启时的调用序号水位归属
-            stepless_floor = (
-                int(session.get("turnPendingSeq") or 0)
-                if (not input_changed and session.get("turnPendingConfirm"))
-                else None
+            # 本回合起点水位：此前处于歧义待确认，或上一次新回合开始时用户行尚未落盘（本次为补到），
+            # 无步号结算与仅有推算步号的编辑按起点时的序号水位归属
+            had_turn_floor = not input_changed and bool(
+                session.get("turnPendingConfirm") or session.get("userRowPending")
             )
+            # 若新用户行步号不早于本次调用起始步数，说明它就是本次调用自身的新用户消息（用户重发），
+            # 其前发生的无步号编辑/失败都属于上一轮，不按起点水位保留
+            if (
+                had_turn_floor
+                and isinstance(initial_steps, int)
+                and type(latest_user_step) is int
+                and latest_user_step >= initial_steps
+            ):
+                had_turn_floor = False
+            stepless_floor = int(session.get("turnPendingSeq") or 0) if had_turn_floor else None
+            stepless_edit_floor = int(session.get("turnPendingEditSeq") or 0) if had_turn_floor else None
             session["userRowPending"] = bool(not user_row_seen)
             session["turnPendingConfirm"] = False
             session["lastTurnInputHash"] = input_hash
@@ -553,7 +575,12 @@ def _handle_pre_invocation(
             _reset_turn_state(
                 session, config, directives=directives,
                 cutoff_step=retroactive_cutoff, stepless_floor_seq=stepless_floor,
+                stepless_edit_floor=stepless_edit_floor,
             )
+            if session.get("userRowPending"):
+                # 新回合已开始但用户行尚未落盘：记住本轮起点，补到后据此保留其后的无步号失败与编辑
+                session["turnPendingSeq"] = int(session.get("checkSeq") or 0)
+                session["turnPendingEditSeq"] = int(session.get("editSeq") or 0)
 
             if directives.get("planRequested"):
                 session.update(planApproved=False, planLockActive=True)
@@ -597,13 +624,12 @@ def _handle_pre_invocation(
             if ambiguous_restart:
                 if not session.get("turnPendingConfirm"):
                     session["turnPendingConfirm"] = True
-                    # 记录歧义重启时的调用序号水位，确认为新回合后据此保留无步号的本回合结算
+                    # 记录歧义重启时的调用与编辑序号水位，确认为新回合后据此保留无步号的本回合结算与编辑
                     session["turnPendingSeq"] = int(session.get("checkSeq") or 0)
+                    session["turnPendingEditSeq"] = int(session.get("editSeq") or 0)
                     session_dirty = True
-            elif is_system_wakeup_now and session.get("turnPendingConfirm"):
-                # 只有明确的系统唤醒信号才能确认为同一回合；普通后续调用保留待确认状态，等待晚到用户行或 Stop
-                session["turnPendingConfirm"] = False
-                session_dirty = True
+            # 系统唤醒通知不再提前结束待确认：无关任务通知可能先于晚到用户行落盘，
+            # 保留待确认状态交由后续用户行或 Stop 核对（Stop 无新用户行时视为同一回合并清除）
             if isinstance(invocation_num, int) and invocation_num != last_invocation:
                 session["lastInvocationNum"] = invocation_num
                 session_dirty = True
@@ -959,7 +985,13 @@ def _handle_post_tool_use(
         )
         known_members = [m[0] for m in known_mpairs]
         if event_key:
-            if event_key in session["recentCalls"]:
+            settled_hit = (
+                (session.get("settledCalls") or {}).get(event_key) if tool_name == "run_command" else None
+            )
+            # 已认证通过且仍保留结算摘要的调用，即使已滚出 recentCalls 去重窗口，也必须走撤回分支
+            if event_key in session["recentCalls"] or (
+                isinstance(settled_hit, dict) and settled_hit.get("ok") is True
+            ):
                 # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
                 settled = (session.get("settledCalls") or {}).get(event_key) if tool_name == "run_command" else None
                 if not (isinstance(settled, dict) and settled.get("ok") is True):
@@ -1164,6 +1196,16 @@ def _handle_post_tool_use(
             if step_int is not None:
                 edit_step: int | None = step_int
             else:
+                # 无显式 stepIdx 时记录会话内单调递增的编辑序号，回溯重置时按真实发生顺序（而非推算步号）判定归属
+                session["editSeq"] = int(session.get("editSeq") or 0) + 1
+                edit_order = session.get("turnEditOrder")
+                if not isinstance(edit_order, dict):
+                    edit_order = session["turnEditOrder"] = {}
+                for p in paths:
+                    if is_source_file(p):
+                        edit_order[p if safe_path(p) else "__hidden__"] = session["editSeq"]
+                if len(edit_order) > 64:
+                    session["turnEditOrder"] = dict(sorted(edit_order.items(), key=lambda kv: kv[1])[-64:])
                 # 无显式 stepIdx 时，以已观测的步号水位（当前日志末步或最近 PreInvocation 起始步号）加 1 作为下界，
                 # 确保新回合启动后的无 stepIdx 编辑在晚落盘回溯重置中得以保留，而旧回合编辑仍被准确清除。
                 step_bases = [
@@ -1326,6 +1368,7 @@ def _handle_stop(
                 _reset_turn_state(
                     session, config, cutoff_step=latest_u,
                     stepless_floor_seq=int(session.get("turnPendingSeq") or 0),
+                    stepless_edit_floor=int(session.get("turnPendingEditSeq") or 0),
                 )
             elif has_sys_wakeup:
                 session["turnPendingConfirm"] = False
