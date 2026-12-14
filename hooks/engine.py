@@ -54,6 +54,7 @@ from hooks.transcript_tail import (  # noqa: E402
     inspect_wakeup_steps,
     is_host_idle_notice,
     latest_step_index,
+    lookup_step_call_id,
     resolve_transcript_path,
 )
 
@@ -421,12 +422,28 @@ def _reset_turn_state(
     stepless_floor_seq: int | None = None,
     stepless_edit_floor: int | None = None,
     allow_untrip_on_reset: bool = False,
+    new_turn_start_step: int | None = None,
+    new_turn_start_seq: int | None = None,
+    archive_previous: bool = True,
 ) -> None:
-    """重置本回合源码编辑与失败计数；若指定晚落盘用户输入步号 cutoff_step，则回溯保留其后本回合的编辑与失败。
+    """重置本回合源码编辑与失败计数；将封口回合归档进 priorTurns 独立保账，并在回溯时保留新回合编辑与失败。
 
     stepless_floor_seq：本回合起点（歧义重启或用户行待补时）的调用序号水位，序号更大的无步号结算流水同样保留；
     stepless_edit_floor：同一起点的编辑序号水位，仅有推算步号的编辑若编辑序号更大，按真实发生顺序保留。
     """
+    old_start_step = session.get("turnStartStep")
+    old_start_seq = int(session.get("turnStartSeq") or 0)
+    old_trimmed = bool(session.get("outcomeTrimmed"))
+    was_tripped = bool(session.get("circuitBreakerTripped"))
+    was_sticky = bool(session.get("breakerSticky"))
+    had_prior_tripped = results._any_prior_tripped(session)
+    has_inflight = bool(
+        session.get("calls")
+        or session.get("pendingReconciles")
+        or session.get("plainCallOrder")
+        or session.get("pendingPlainOutcomes")
+    )
+
     if type(cutoff_step) is int:
         old_steps = session.get("turnEditSteps") if isinstance(session.get("turnEditSteps"), dict) else {}
         old_order = session.get("turnEditOrder") if isinstance(session.get("turnEditOrder"), dict) else {}
@@ -496,42 +513,78 @@ def _reset_turn_state(
 
     # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
     breaker_mode = _breaker_mode(config)
-    if session.get("circuitBreakerTripped"):
-        if breaker_mode == "off":
-            clear_breaker_state(session)
-        elif (directives or {}).get("unlockBreaker"):
-            clear_breaker_state(session)
-            if directives is not None:
-                directives["breakerUnlocked"] = True
-        elif (
-            allow_untrip_on_reset
-            and type(cutoff_step) is int
-            and not results.outcomes_would_trip(session, config, prior_outcomes)
-        ):
-            # 歧义回合等待晚落盘用户输入期间，仅当旧轮失败子集独自未达熔断阈值时，
-            # 才说明熔断纯粹由旧新混算触发：清空误熔断并按本轮真实失败流水重放，真实旧轮熔断绝不解除
-            clear_breaker_state(session)
-            if prior_outcomes:
-                session["priorTurnOutcomes"] = prior_outcomes[-results.MAX_PRIOR_OUTCOMES:]
-            if kept_plain:
-                session["pendingPlainOutcomes"] = kept_plain
-            if kept_outcomes:
-                session["outcomeLog"] = kept_outcomes
-                results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
-                session["lastTestPassed"] = verification.verdict(session)
-        else:
-            # 仍处于熔断状态的新回合：重置本回合级弹窗/Stop 提示标记，避免上一轮拒绝残留跳过本轮引导
-            session.update(breakerAskTriggered=False, breakerPrompted=False)
-    else:
+    if breaker_mode == "off":
         clear_breaker_state(session)
-        if prior_outcomes:
-            session["priorTurnOutcomes"] = prior_outcomes[-results.MAX_PRIOR_OUTCOMES:]
-        if kept_plain:
-            session["pendingPlainOutcomes"] = kept_plain
-        if kept_outcomes:
-            session["outcomeLog"] = kept_outcomes
-            results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
-            session["lastTestPassed"] = verification.verdict(session)
+        return
+    if was_tripped and (directives or {}).get("unlockBreaker"):
+        clear_breaker_state(session)
+        if directives is not None:
+            directives["breakerUnlocked"] = True
+        return
+
+    # 正常切轮或晚落盘回溯切轮：保留历史回合桶（绝不擦除更早回合的流水与真实熔断），将刚封口的回合归档入 priorTurns
+    if was_tripped and not was_sticky and not had_prior_tripped and not old_outcomes and not allow_untrip_on_reset:
+        session["breakerSticky"] = True
+    end_step = new_turn_start_step if type(new_turn_start_step) is int else (
+        cutoff_step if type(cutoff_step) is int else None
+    )
+    end_seq = (
+        new_turn_start_seq
+        if type(new_turn_start_seq) is int
+        else (
+            stepless_floor_seq
+            if (type(cutoff_step) is int and type(stepless_floor_seq) is int)
+            else int(session.get("checkSeq") or 0)
+        )
+    )
+    should_archive = archive_previous and (
+        bool(prior_outcomes)
+        or end_seq > old_start_seq
+        or type(old_start_step) is int
+        or has_inflight
+    )
+    if should_archive:
+        force_prior_trip = bool(
+            was_tripped
+            and not allow_untrip_on_reset
+            and not was_sticky
+            and not had_prior_tripped
+            and old_trimmed
+        )
+        results.archive_turn_outcomes(
+            session,
+            config,
+            outcomes=prior_outcomes,
+            start_step=old_start_step if type(old_start_step) is int else None,
+            end_step=end_step,
+            start_seq=old_start_seq,
+            end_seq=end_seq,
+            trimmed=old_trimmed,
+            force_tripped=force_prior_trip,
+        )
+
+    # 重置当前回合局部计数器，再按保留的新轮流水与全部历史回合桶合成最终熔断状态；
+    # 若切换前已处于真实熔断且本轮未解锁、无新轮保留流水，则保留展示用的失败计数（如 3/3）供弹窗提示
+    session.update(
+        outcomeLog=[],
+        outcomeTrimmed=False,
+        lastFailSeq=0,
+        lastPassSeq=0,
+        breakerAskTriggered=False,
+        breakerPrompted=False,
+        pendingBreakerUnlockCallIds=[],
+    )
+    if kept_plain:
+        session["pendingPlainOutcomes"] = kept_plain
+    if kept_outcomes:
+        failure_tracker.reset(session)
+        session["outcomeLog"] = kept_outcomes
+        results.replay_outcomes(session, config, kept_outcomes, allow_untrip=True)
+        session["lastTestPassed"] = verification.verdict(session)
+    else:
+        still_tripped = results.sync_breaker_state(session, config, current_tripped=False, allow_untrip=True)
+        if not (was_tripped and still_tripped):
+            failure_tracker.reset(session)
 
 
 def _handle_pre_invocation(
@@ -704,21 +757,26 @@ def _handle_pre_invocation(
                 session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
             ):
                 session["compactCarryoverDirty"] = True
+            new_start_step = (
+                latest_user_step if (user_row_seen and type(latest_user_step) is int) else None
+            )
+            new_start_seq = (
+                stepless_floor
+                if (type(retroactive_cutoff) is int and type(stepless_floor) is int)
+                else int(session.get("checkSeq") or 0)
+            )
             _reset_turn_state(
                 session, config, directives=directives,
                 cutoff_step=retroactive_cutoff, stepless_floor_seq=stepless_floor,
                 stepless_edit_floor=stepless_edit_floor,
                 allow_untrip_on_reset=allow_untrip,
+                new_turn_start_step=new_start_step,
+                new_turn_start_seq=new_start_seq,
+                archive_previous=had_prev_turn,
             )
             # 锚定本回合边界：回溯模式以所选起点的 seq 为界（保留该起点后新轮调用），新起回合以当前 checkSeq 为界
-            session["turnStartStep"] = (
-                latest_user_step if (user_row_seen and type(latest_user_step) is int) else None
-            )
-            session["turnStartSeq"] = (
-                stepless_floor
-                if (type(retroactive_cutoff) is int and type(stepless_floor) is int)
-                else int(session.get("checkSeq") or 0)
-            )
+            session["turnStartStep"] = new_start_step
+            session["turnStartSeq"] = new_start_seq
             if session.get("userRowPending"):
                 # 新回合已开始但用户行尚未落盘：记住本轮起点，补到后据此保留其后的无步号失败与编辑
                 _push_turn_mark(session, initial_steps, reset=True)
@@ -879,11 +937,24 @@ def _handle_pre_tool_use(
     def decide(decision: str, reason: str) -> dict[str, Any]:
         if decision == "deny" and tool_name == "run_command" and tool_call_id and not is_subagent:
             key = fingerprint(tool_call_id)
+            deny_step = payload.get("stepIdx", payload.get("step_idx"))
+            deny_step_int = deny_step if type(deny_step) is int else None
+            deny_cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
+            deny_dir_fp = results.dir_fingerprint(results.resolve_exec_dir(payload, args))
+            deny_is_check = bool(cmd and results.check_parts(cmd, config)[0])
 
             def mark_denied(current: dict) -> bool:
                 changed = False
                 if not results.is_cancelled_call(current, key):
-                    results.remember_cancelled_call(current, key)
+                    results.remember_cancelled_call(
+                        current,
+                        key,
+                        has_id=True,
+                        is_check=deny_is_check,
+                        step=deny_step_int,
+                        cmd_hash=deny_cmd_hash,
+                        dir_fp=deny_dir_fp,
+                    )
                     changed = True
                 if key not in current["recentCalls"]:
                     results.close_call(current, key)
@@ -1142,12 +1213,31 @@ def _handle_post_tool_use(
         )
         known_members = [m[0] for m in known_mpairs]
         cmd_hash = fingerprint(cmd_text.strip()) if (tool_name == "run_command" and cmd_text and cmd_text.strip()) else ""
-        step_ekey = results.step_event_key(step_int, cmd_hash=cmd_hash) if tool_name == "run_command" else ""
+        eff_step = matched_step if type(matched_step) is int else step_int
+        dir_fp = results.dir_fingerprint(exec_dir) if tool_name == "run_command" else ""
+        is_check_cmd = bool(
+            tool_name == "run_command"
+            and (known_key or (cmd_text and results.check_parts(cmd_text, config)[0]))
+        )
+        has_open_invocation = bool(
+            tool_name == "run_command"
+            and (
+                results.has_open_call(session, event_key, tool_call_id)
+                or results.has_plain_call(session, event_key, call_id=tool_call_id)
+            )
+        )
         if event_key:
-            # 凡已处于取消、硬拒绝或冲突改判失败终态的调用键（含步号伴生键），永久阻断带 ID 或省略 ID 的迟到重放
-            if tool_name == "run_command" and (
-                results.is_cancelled_call(session, event_key)
-                or (step_ekey and results.is_cancelled_call(session, step_ekey))
+            # 按结构化身份拦截已取消/硬拒绝/冲突改判终态（区分不同明确 ID，彻底避免同规划步误伤独立调用）
+            if tool_name == "run_command" and results.is_cancelled_invocation(
+                session,
+                event_key=event_key,
+                has_call_id=bool(tool_call_id),
+                step=eff_step,
+                cmd_hash=cmd_hash,
+                dir_fp=dir_fp,
+                has_open_call_flag=has_open_invocation,
+                is_passed=(not in_progress and not is_not_exec and not error and status == "passed"),
+                is_check=is_check_cmd,
             ):
                 return changed
             settled_hit = (
@@ -1157,14 +1247,22 @@ def _handle_post_tool_use(
                 tool_name == "run_command"
                 and (is_not_exec or (not in_progress and (status == "failed" or error)))
             )
-            # 冲突终态未按 event_key 直接命中，或省略 callId 按步号重投（含成功/失败/取消）时：
-            # 优先按精确 (step, key/cmdHash) 查重与归属；仅冲突终态启用旧会话无 ekey/无 step 兼容回查
+            # 三类精准回查：
+            # 1) 冲突终态未按 event_key 直接命中（含旧会话升级）；
+            # 2) 省略 callId 按步号重投（含成功/失败/取消）；
+            # 3) 带 callId 但无独立 PreToolUse 在途记录的重复成功回调：按 anon_only=True 反向回查同一步匿名结算记录。
+            need_anon_reverse = bool(
+                tool_name == "run_command"
+                and bool(tool_call_id)
+                and not is_conflict_terminal
+                and type(eff_step) is int
+            )
             if (
                 tool_name == "run_command"
-                and (is_conflict_terminal or (not tool_call_id and type(step_int) is int))
+                and (is_conflict_terminal or (not tool_call_id and type(eff_step) is int) or need_anon_reverse)
                 and settled_hit is None
                 and cmd_text
-                and not results.has_open_call(session, event_key, tool_call_id)
+                and not has_open_invocation
             ):
                 l_key, l_label, l_mpairs, _, l_parts, _ = results.resolve_command_targets(
                     cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp
@@ -1172,7 +1270,7 @@ def _handle_post_tool_use(
                 if l_parts:
                     settled_hit = results.lookup_conflict_target(
                         session,
-                        step=step_int,
+                        step=eff_step,
                         check_key=l_key,
                         member_keys=[m[0] for m in l_mpairs],
                         label=l_label,
@@ -1180,24 +1278,34 @@ def _handle_post_tool_use(
                         has_call_id=bool(tool_call_id),
                         transcript_path=transcript_path,
                         allow_legacy_fallback=is_conflict_terminal,
+                        config=config,
+                        anchor_fp=anchor_fp,
+                        anon_only=need_anon_reverse,
+                        dir_fp=dir_fp,
                     )
-                elif type(step_int) is int:
+                elif type(eff_step) is int:
                     settled_hit = results.lookup_plain_by_step(
                         session,
-                        step=step_int,
+                        step=eff_step,
                         event_key=event_key,
                         has_call_id=bool(tool_call_id),
                         cmd_hash=cmd_hash,
+                        transcript_path=transcript_path if is_conflict_terminal else None,
+                        anon_only=need_anon_reverse,
+                        dir_fp=dir_fp,
                     )
-            # 凡在去重窗口内，或能通过 settledCalls/evidenceLog/evidenceFloor/outcomeLog/兼容查找定位到已结算记录的调用，
+            # 凡在去重窗口内，或能通过 settledCalls/evidenceLog/evidenceFloor/各回合流水/兼容查找定位到已结算记录的调用，
             # 均走冲突撤销/改判或去重忽略路径，绝不再分配新序号
             if event_key in session["recentCalls"] or isinstance(settled_hit, dict):
                 # 同一次调用此前已被认证为通过，但本次最终回调给出明确失败或未执行状态：撤销认证，宁可保守不放行
                 settled = settled_hit if isinstance(settled_hit, dict) else None
                 if not (isinstance(settled, dict) and settled.get("ok") is True):
+                    if isinstance(settled, dict) and event_key not in session["recentCalls"]:
+                        results.touch_recent_call(session, event_key)
+                        return True
                     return changed
-                eff_step = matched_step if type(matched_step) is int else step_int
                 if is_not_exec:
+                    was_tripped = bool(session.get("circuitBreakerTripped"))
                     results.revoke_passed_call(
                         session,
                         config,
@@ -1206,12 +1314,16 @@ def _handle_post_tool_use(
                         cmd=cmd_text,
                         remove_outcome=True,
                         step=eff_step,
+                        planner_step=step_int,
+                        has_call_id=bool(tool_call_id),
                         exec_dir=exec_dir,
                         anchor_fp=anchor_fp,
                     )
                     if type(eff_step) is int:
                         verification.remember_claim(session, eff_step)
                     session["pauseRetries"] = True
+                    if not was_tripped and session.get("circuitBreakerTripped"):
+                        breaker_triggered = True
                     return True
                 if not in_progress and (status == "failed" or error):
                     was_tripped = bool(session.get("circuitBreakerTripped"))
@@ -1225,6 +1337,8 @@ def _handle_post_tool_use(
                         code=code,
                         readonly=is_readonly_shell_command(cmd_text),
                         claimed_step=eff_step,
+                        planner_step=step_int,
+                        has_call_id=bool(tool_call_id),
                         exec_dir=exec_dir,
                         anchor_fp=anchor_fp,
                     )
@@ -1309,9 +1423,35 @@ def _handle_post_tool_use(
                     session, event_key, step=step_int, cmd_hash=cmd_hash, has_call_id=bool(tool_call_id)
                 )
             if tool_name == "run_command" and event_key:
-                results.remember_cancelled_call(session, event_key)
-                if step_ekey and step_ekey != event_key:
-                    results.remember_cancelled_call(session, step_ekey)
+                results.remember_cancelled_call(
+                    session,
+                    event_key,
+                    has_id=bool(tool_call_id),
+                    is_check=is_check_cmd,
+                    step=eff_step,
+                    planner_step=step_int,
+                    cmd_hash=cmd_hash,
+                    dir_fp=dir_fp,
+                )
+                # 省略 callId 收到取消但 transcript 精确结果行记录了原 tool_call_id 时，同步关闭并拦截该 ID 防迟到 DONE/0 重放
+                if not tool_call_id and type(eff_step) is int and transcript_path:
+                    row_cid = lookup_step_call_id(transcript_path, eff_step)
+                    if row_cid:
+                        row_ekey = fingerprint(row_cid)
+                        verification.drop_pending_call(session, row_cid, row_ekey)
+                        results.close_call(session, row_ekey)
+                        results.pop_plain_pending(session, call_id=row_cid, event_key=row_ekey, step=eff_step)
+                        results.pop_plain_call(session, row_ekey, step=eff_step, cmd_hash=cmd_hash, has_call_id=True)
+                        results.remember_cancelled_call(
+                            session,
+                            row_ekey,
+                            has_id=True,
+                            is_check=is_check_cmd,
+                            step=eff_step,
+                            planner_step=step_int,
+                            cmd_hash=cmd_hash,
+                            dir_fp=dir_fp,
+                        )
             if tool_name == "run_command" and type(call_seq) is int and call_seq > 0:
                 cancel_key = known_key
                 cancel_members = list(known_members)
@@ -1604,16 +1744,18 @@ def _handle_stop(
                 session["lastUserInputStep"] = latest_u
                 session["userRowPending"] = False
                 reconciled = True
+                new_stop_seq = s_seq if type(s_seq) is int else int(session.get("checkSeq") or 0)
                 _reset_turn_state(
                     session, config, cutoff_step=latest_u,
                     stepless_floor_seq=s_seq,
                     stepless_edit_floor=s_edit,
                     allow_untrip_on_reset=(not mark_tripped and s_seq is not None),
+                    new_turn_start_step=latest_u,
+                    new_turn_start_seq=new_stop_seq,
+                    archive_previous=True,
                 )
                 session["turnStartStep"] = latest_u
-                session["turnStartSeq"] = (
-                    s_seq if type(s_seq) is int else int(session.get("checkSeq") or 0)
-                )
+                session["turnStartSeq"] = new_stop_seq
         overrides = session.get("turnOverrides") or {}
 
         def allow_stop() -> bool:
