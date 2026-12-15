@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.failure_tracker import reset as reset_failures
-from core.redaction import command_label, redact, safe_path
+from core.redaction import command_label, redact, safe_path, safe_project_label
 from core.verification import (
     MAX_CHAIN_PASSES,
     MAX_CLAIMED_STEPS,
@@ -97,6 +97,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "scopeAnchor": "",
     # 锚点来源分级：""（未设或旧会话）、"cwd"（临时目录，无证据前可升格为工作区根）、"ws"（已确认工作区根，永久锁定）
     "scopeAnchorSource": "",
+    # 脱敏后的工作区/项目短名（仅目录基名，多工作区记为 "projA +N"，不存完整绝对路径）
+    "projectName": "",
     "checks": {},
     "checksOverflow": False,
     # 同一组合检查最近一次完整通过的版本与序号（comboKey -> {"rev": int, "seq": int}），供乱序组合失败判定
@@ -225,6 +227,7 @@ def _session_lock_path(data_dir: Path, conv_id: str) -> Path:
 
 
 def _sanitize_state(session: dict) -> None:
+    session["projectName"] = safe_project_label(session.get("projectName", ""))
     for key in ("lastTestCmd", "sessionLastTestCmd"):
         session[key] = command_label(session.get(key, ""))
     for key in ("editedSourceFiles", "sessionEditedFiles"):
@@ -716,6 +719,13 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     if anchor_src not in ("", "cwd", "ws"):
         session["scopeAnchorSource"] = ""
         session["stateRecovered"] = True
+    raw_project = session.get("projectName", "")
+    if raw_project:
+        clean_project = safe_project_label(raw_project)
+        if clean_project != raw_project:
+            session["projectName"] = clean_project
+            if not clean_project:
+                session["stateRecovered"] = True
     raw_turn_steps = session.get("turnEditSteps")
     if isinstance(raw_turn_steps, dict):
         clean_turn_steps: dict[str, int] = {}
@@ -1581,13 +1591,16 @@ def build_verification_report(conv_id: str | None, data_dir: str | Path | None =
     from core.handoff import report
 
     session, found, warning = _export_target(conv_id, resolve_data_dir(data_dir))
+    project_name = safe_project_label(session.get("projectName", ""))
     notice = f"> {warning}。\n\n" if warning else ""
+    proj_line = f"**项目** `{project_name}`\n\n" if project_name else ""
     return {
         "conversationId": session["conversationId"], "revision": session["revision"],
+        "projectName": project_name,
         "found": found, "recovered": session["stateRecovered"],
         "checks": snapshot(session), "passed": verdict(session),
         "findings": session["assertionFindings"],
-        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + notice + report(session) + "\n",
+        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + notice + proj_line + report(session) + "\n",
     }
 
 
@@ -1646,10 +1659,12 @@ def build_session_handoff_markdown(
     if verified:
         last_test_passed = verdict(session)
     approval = "本会话记录了计划批准" if session["planApproved"] else "未记录计划批准"
+    project_name = safe_project_label(session.get("projectName", ""))
     lines = [
         f"# Session Handoff（{session['conversationId']}）", "",
         "## 1. 目标与已批准计划", f"- {approval}。具体目标与计划内容待补充。", "",
         "## 2. 当前进度",
+        *( [f"- 项目：`{project_name}`"] if project_name else [] ),
         f"- 状态：{lock_desc} · 自动重试 {session['retryCount']} 次 · 连续失败 {session['consecutiveCmdFailures']} 次",
         f"- 源码版本 r{session['revision']} · 最近路由 {session['lastRoute'] or '未记录'}", "",
         f"## 3. 已修改文件（{len(edited_files)} 个）",
@@ -1680,6 +1695,7 @@ def build_session_handoff_markdown(
 
     return {
         "conversationId": session["conversationId"],
+        "projectName": project_name,
         "found": found,
         "recovered": session["stateRecovered"],
         "editedCount": len(edited_files),

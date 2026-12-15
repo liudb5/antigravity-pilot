@@ -111,6 +111,47 @@ def safe_path(path: str) -> bool:
     return not any(word in p for p in parts for word in _SECRET_WORDS)
 
 
+_PROJECT_MULTI_RE = re.compile(r"^(.+?) \+(\d+)$")
+
+
+def safe_project_name(name: str, max_len: int = 48) -> str:
+    """清洗单段工作区/项目目录基名，拒绝路径分隔符、控制字符与敏感目录名。"""
+    if not isinstance(name, str):
+        return ""
+    cleaned = " ".join(name.strip().split())
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    if "/" in cleaned or "\\" in cleaned or chr(96) in cleaned:
+        return ""
+    if any(ord(ch) < 32 for ch in name):
+        return ""
+    # 拒绝 Windows 裸盘符根（如 C:）
+    if len(cleaned) == 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return ""
+    if not safe_path(cleaned):
+        return ""
+    if "[已隐藏]" in redact(cleaned):
+        return ""
+    return cleaned[:max_len]
+
+
+def safe_project_label(label: str) -> str:
+    """校验持久化或展示用的项目标签（支持单项目名或 'projA +N' 多工作区格式）。"""
+    if not isinstance(label, str):
+        return ""
+    raw = label.strip()
+    if not raw or len(raw) > 64 or any(ord(ch) < 32 for ch in label):
+        return ""
+    match = _PROJECT_MULTI_RE.match(raw)
+    if match:
+        extra = int(match.group(2))
+        if extra < 1 or extra > 999 or match.group(2).startswith("0"):
+            return ""
+        base = safe_project_name(match.group(1), max_len=48)
+        return f"{base} +{extra}" if base else ""
+    return safe_project_name(raw, max_len=48)
+
+
 def public_config(config: dict) -> dict:
     """Do not echo sensitive options when displaying older user-supplied config."""
     visible = {k: v for k, v in config.items() if not k.startswith("_")}

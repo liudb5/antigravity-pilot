@@ -26,6 +26,7 @@ from hooks.config import (  # noqa: E402
     validate_list_op,
 )
 from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa: E402
+from hooks.session_meta import resolve_sessions_meta  # noqa: E402
 from hooks.state import (  # noqa: E402
     MAX_AUDIT_LINES,
     build_session_handoff_markdown,
@@ -68,9 +69,16 @@ def _error(text: str) -> dict[str, Any]:
 class PilotMcpServer:
     """实现 MCP 2024-11-05 + SEP-1865 MCP App 扩展的无状态 stdio 服务端。"""
 
-    def __init__(self, data_dir: str | Path | None = None, plugin_root: Path | None = None):
+    def __init__(
+        self,
+        data_dir: str | Path | None = None,
+        plugin_root: Path | None = None,
+        brain_sources: list[tuple[str, Path]] | tuple[tuple[str, Path], ...] | None = None,
+    ):
         self.plugin_root = plugin_root or _PLUGIN_ROOT
         self.data_dir = resolve_data_dir(data_dir)
+        self._brain_sources = brain_sources
+        self._meta_cache: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
         self._cached_privacy: dict[str, Any] | None = None
         self._active_conv_id: str | None = None
 
@@ -85,6 +93,13 @@ class PilotMcpServer:
             sessions.sort(
                 key=lambda s: 0 if s.get("conversationId") == self._active_conv_id else 1
             )
+        visible_sessions = sessions[:30]
+        meta_by_id = resolve_sessions_meta(
+            sessions,
+            visible_sessions,
+            brain_sources=self._brain_sources,
+            cache=self._meta_cache,
+        )
         audit_logs = records[:30]
         if self._cached_privacy is None or refresh_privacy:
             self._cached_privacy = run_privacy_audit(self.plugin_root)
@@ -97,6 +112,11 @@ class PilotMcpServer:
             "sessions": [
                 {
                     "conversationId": s.get("conversationId"),
+                    "projectName": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("projectName", ""),
+                    "title": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("title", ""),
+                    "titleFull": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("titleFull", ""),
+                    "surface": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("surface", ""),
+                    "editedPreview": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("editedPreview", []),
                     "updatedAt": s.get("updatedAt"),
                     "editedCount": len(s.get("sessionEditedFiles") or s.get("editedSourceFiles") or []),
                     "verification": s["verification"],
@@ -111,7 +131,7 @@ class PilotMcpServer:
                     "planApproved": bool(s.get("planApproved")),
                     "circuitBreakerTripped": bool(breaker_enabled and s.get("circuitBreakerTripped")),
                 }
-                for s in sessions[:12]
+                for s in visible_sessions
             ],
             "auditLogs": audit_logs,
             "privacy": privacy,

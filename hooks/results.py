@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from core import failure_tracker, verification
-from core.redaction import command_label, fingerprint
+from core.redaction import command_label, fingerprint, safe_project_label, safe_project_name
 from hooks.guards import _strip_env_prefix, is_test_or_verify_command, has_masked_exit_code
 from hooks.transcript_tail import (
     NOT_EXECUTED_STATUSES,
@@ -144,6 +144,88 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
     if cwd_norm:
         session["scopeAnchor"] = fingerprint(cwd_norm)
         session["scopeAnchorSource"] = "cwd"
+        return True
+    return False
+
+
+def _project_name_from_dir(norm_dir: str) -> str:
+    """从规范化目录路径提取脱敏项目基名（主目录映射为 ~，根路径返回空）。"""
+    if not norm_dir or norm_dir == "/":
+        return ""
+    try:
+        home_norm = _norm_abs_dir(str(Path.home()))
+    except OSError:
+        home_norm = ""
+    if home_norm and norm_dir == home_norm:
+        return "~"
+    base = posixpath.basename(norm_dir.rstrip("/"))
+    return safe_project_name(base)
+
+
+def _find_git_root_project_name(norm_dir: str) -> str:
+    """仅当目录本地存在时，向上有限层查找最近 .git 仓库名（排除根与主目录）。"""
+    if not norm_dir or not os.path.isabs(norm_dir):
+        return ""
+    try:
+        cur = Path(norm_dir)
+        if not cur.exists():
+            return ""
+        home_path = Path.home().resolve()
+    except OSError:
+        return ""
+    for _ in range(7):
+        if cur == cur.parent or cur == home_path:
+            break
+        try:
+            if (cur / ".git").exists():
+                return safe_project_name(cur.name)
+        except OSError:
+            break
+        cur = cur.parent
+    return ""
+
+
+def extract_project_name(payload: dict[str, Any] | None) -> tuple[str, str]:
+    """从 Hook payload 提取脱敏项目标签与来源（'ws' 优先于 'cwd'，绝不保存完整绝对路径）。"""
+    if not isinstance(payload, dict):
+        return "", ""
+    ws_paths = payload.get("workspacePaths")
+    ws_names: list[str] = []
+    seen: set[str] = set()
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            norm = _norm_abs_dir(item)
+            name = _project_name_from_dir(norm)
+            if name and name not in seen:
+                seen.add(name)
+                ws_names.append(name)
+    if ws_names:
+        label = ws_names[0] if len(ws_names) == 1 else f"{ws_names[0]} +{len(ws_names) - 1}"
+        return safe_project_label(label), "ws"
+
+    cwd_norm = _norm_abs_dir(payload.get("cwd"))
+    if cwd_norm:
+        name = _find_git_root_project_name(cwd_norm) or _project_name_from_dir(cwd_norm)
+        if name:
+            return safe_project_label(name), "cwd"
+    return "", ""
+
+
+def ensure_project_name(session: dict[str, Any], payload: dict[str, Any] | None) -> bool:
+    """按来源优先级记录或升级会话的脱敏项目短名（ws 可覆盖 cwd/空值，cwd 仅在空值时补齐）。"""
+    name, source = extract_project_name(payload)
+    if not name:
+        return False
+    existing = str(session.get("projectName") or "")
+    if source == "ws":
+        if existing != name:
+            session["projectName"] = name
+            return True
+        return False
+    if source == "cwd" and not existing:
+        session["projectName"] = name
         return True
     return False
 

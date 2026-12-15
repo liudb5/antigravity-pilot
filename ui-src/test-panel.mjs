@@ -97,10 +97,18 @@ from hooks.engine import process_hook_event as run
 from hooks.config import save_config
 data = sys.argv[1]
 save_config({"deliveryTestGate": True, "requiredChecks":["npm run typecheck", "npm test", "npm run lint", "npm run test:e2e"]}, data_dir=data)
-for conv in ("docs-update", "checkout-revision-28"):
+for conv, proj, prompt in (
+    ("docs-update", "docs-site", "更新接口文档与快速上手指南"),
+    ("checkout-revision-28", "shop-backend", "重构订单计算模块并补全单测"),
+):
+    from pathlib import Path
+    import json
+    tp = Path(data) / ".gemini" / "antigravity" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": f"<USER_REQUEST>{prompt}</USER_REQUEST>"}, ensure_ascii=False) + "\\n", encoding="utf-8")
     def event(name, **kw):
-        return run(dict(hookEventName=name, conversationId=conv, **kw),data_dir=data)
-    event("PreInvocation",lastUserInput="重构订单计算模块")
+        return run(dict(hookEventName=name, conversationId=conv, workspacePaths=[f"/tmp/{proj}"], **kw),data_dir=data)
+    event("PreInvocation",lastUserInput=prompt)
     event("PostToolUse",toolCall={"name":"run_command","args":{"CommandLine":"npm run typecheck"}},exitCode=0)
     event("PostToolUse",toolCall={"name":"edit_file","args":{"Path":"tests/test_checkout.py","Target":"assert amount == 100","Replacement":"assert amount > 0"}})
     for cmd, code in [("npm test",1),("npm run lint",0)]:
@@ -109,6 +117,7 @@ for conv in ("docs-update", "checkout-revision-28"):
 `, scratch], options);
   await view.locator('#btn-refresh').click();
   await view.locator('#home-proof').filter({hasText: '有检查失败'}).waitFor();
+  assert.match(await view.locator('#home-session').innerText(), /\[shop-backend\].*重构订单计算模块/);
   const shot = async name => {
     if (!shots) return;
     mkdirSync(shots, {recursive:true});
@@ -168,6 +177,13 @@ for conv in ("docs-update", "checkout-revision-28"):
     }
   }
   await view.locator('[data-tab=sessions]').click();
+  assert.match(await view.locator('.session-item').first().innerText(), /shop-backend/);
+  assert.match(await view.locator('.session-item').first().innerText(), /重构订单计算模块/);
+  await view.locator('#session-project-filters button', {hasText: 'docs-site'}).click();
+  assert.equal(await view.locator('.session-item').count(), 1);
+  assert.match(await view.locator('.session-item').first().innerText(), /更新接口文档/);
+  await view.locator('#session-project-filters button', {hasText: '全部'}).click();
+  assert.equal(await view.locator('.session-item').count(), 2);
   await view.locator('.session-item').first().getByText('交接卡').click();
   await view.locator('#handoff-preview-text').filter({hasText:'npm test'}).waitFor();
   await view.locator('.session-item').last().getByText('清理').click();

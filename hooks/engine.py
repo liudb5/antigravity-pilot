@@ -329,6 +329,7 @@ def _handle_session_start(
         nonlocal policy_msgs
         key, policy_msgs = _policy_messages(config, session)
         session["lastInjectedPolicyKey"] = key
+        results.ensure_project_name(session, payload)
         verification.sync_requirements(session, config)
         return True
 
@@ -936,6 +937,8 @@ def _handle_pre_invocation(
         session_dirty, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         if results.ensure_scope_anchor(session, payload):
             session_dirty = True
+        if results.ensure_project_name(session, payload):
+            session_dirty = True
 
         if model_name and model_name != prev_model:
             session["lastModelName"] = model_name
@@ -1465,9 +1468,10 @@ def _handle_pre_tool_use(
 
             def _register_pre(current: dict[str, Any]) -> bool:
                 anchored = results.ensure_scope_anchor(current, payload)
+                proj_changed = results.ensure_project_name(current, payload)
                 eff_pre_key, eff_pre_has_id, is_dup_pre, rebound = _resolve_pre_identity(current, split_anon_dir=True)
                 if is_dup_pre or not eff_pre_key:
-                    return anchored or rebound
+                    return anchored or proj_changed or rebound
                 open_key, open_label, member_pairs, _, _, _ = results.resolve_command_targets(
                     cmd, config, exec_dir=pre_exec_dir, anchor_fp=str(current.get("scopeAnchor") or "")
                 )
@@ -1483,7 +1487,7 @@ def _handle_pre_tool_use(
                     dir_fp=pre_dir_fp,
                     has_id=eff_pre_has_id,
                 )
-                return anchored or rebound or began
+                return anchored or proj_changed or rebound or began
 
             update_session(conv_id, _register_pre, data_dir=data_dir)
         elif pre_key and cmd and not is_readonly_shell_command(cmd):
@@ -1573,6 +1577,8 @@ def _handle_post_tool_use(
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
         changed, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
         if results.ensure_scope_anchor(session, payload):
+            changed = True
+        if results.ensure_project_name(session, payload):
             changed = True
         exec_dir = results.resolve_exec_dir(payload, args) if tool_name == "run_command" else ""
         anchor_fp = str(session.get("scopeAnchor") or "")

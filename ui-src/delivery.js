@@ -19,6 +19,60 @@ function line(label, value, status = '') {
   return row;
 }
 
+export function shortSessionId(rawId) {
+  const id = String(rawId || 'default');
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id)) return id.slice(0, 8);
+  return id.length > 14 ? `${id.slice(0, 12)}…` : id;
+}
+
+export function sessionDisplayTitle(sess) {
+  const title = String(sess?.title || '').trim();
+  if (title) return { text: title, isFallback: false };
+  const preview = Array.isArray(sess?.editedPreview) ? sess.editedPreview.filter(Boolean) : [];
+  if (preview.length > 0) {
+    const count = Number(sess?.editedCount || preview.length);
+    if (count > 1) {
+      return { text: `修改 ${preview[0]} 等 ${count} 个文件`, isFallback: true };
+    }
+    return { text: `修改 ${preview[0]}`, isFallback: true };
+  }
+  const rawId = String(sess?.conversationId || 'default');
+  return { text: rawId.length > 22 ? `${rawId.slice(0, 20)}…` : rawId, isFallback: true };
+}
+
+export function sessionCompactLabel(sess, { prefix = '' } = {}) {
+  const rawId = String(sess?.conversationId || 'default');
+  const proj = String(sess?.projectName || '').trim();
+  const { text, isFallback } = sessionDisplayTitle(sess);
+  const shortId = shortSessionId(rawId);
+  const parts = [];
+  if (prefix) parts.push(prefix);
+  if (proj) parts.push(`[${proj}]`);
+  const clipped = text.length > 34 ? `${text.slice(0, 33)}…` : text;
+  if (!isFallback || clipped !== rawId) {
+    parts.push(clipped);
+    if (!clipped.includes(shortId) && clipped !== rawId) {
+      parts.push(`(${shortId})`);
+    }
+  } else {
+    parts.push(rawId);
+  }
+  return parts.join(' ');
+}
+
+export function sessionTooltip(sess) {
+  const rawId = String(sess?.conversationId || 'default');
+  const proj = String(sess?.projectName || '').trim();
+  const full = String(sess?.titleFull || sess?.title || '').trim();
+  const surface = String(sess?.surface || '').trim();
+  const lines = [];
+  if (proj) lines.push(`项目：${proj}`);
+  if (full) lines.push(`对话：${full}`);
+  if (surface) lines.push(`来源：${surface}`);
+  lines.push(`ID：${rawId}`);
+  return lines.join('\n');
+}
+
 export function confirmAction(title, detail, label, onAccept) {
   const dialog = get('confirm-dialog');
   get('confirm-title').textContent = title;
@@ -109,11 +163,20 @@ export function renderDelivery(data, relativeTime) {
   const active = sessions.find(s => s.conversationId === data.activeConversationId);
   const session = active || sessions[0];
   get('home-context').textContent = active ? '当前会话' : '最近会话';
-  get('home-session').textContent = session ? session.conversationId + '  ·  ' + relativeTime(session.updatedAt) : '尚未记录本地操作';
+  const homeEl = get('home-session');
+  homeEl.textContent = session
+    ? sessionCompactLabel(session) + '  ·  ' + relativeTime(session.updatedAt)
+    : '尚未记录本地操作';
+  homeEl.title = session ? sessionTooltip(session) : '';
   summary(get('home-proof'), session);
   const picker = get('verify-session');
   picker.disabled = !sessions.length;
-  picker.replaceChildren(...sessions.map(s => new Option((s === active ? '当前 · ' : '') + s.conversationId, s.conversationId)));
+  picker.replaceChildren(
+    ...sessions.map(s => new Option(
+      sessionCompactLabel(s, { prefix: s === active ? '当前 ·' : '' }),
+      s.conversationId
+    ))
+  );
   if (!sessions.length) picker.add(new Option('暂无本地会话', ''));
   if (followCurrent || !selectedSession()) selected = session?.conversationId || '';
   selectReview(selected);

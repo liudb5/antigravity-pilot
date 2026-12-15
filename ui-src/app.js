@@ -1,4 +1,13 @@
-import { bindDelivery, renderDelivery, selectReview, confirmAction } from './delivery.js';
+import {
+  bindDelivery,
+  renderDelivery,
+  selectReview,
+  confirmAction,
+  shortSessionId,
+  sessionDisplayTitle,
+  sessionCompactLabel,
+  sessionTooltip,
+} from './delivery.js';
 import {
   App,
   applyDocumentTheme,
@@ -32,6 +41,7 @@ const ACTION_META = {
 
 let currentDashboard = null;
 let currentAuditFilter = 'all';
+let currentProjectFilter = 'all';
 let currentWeeklyAuditMarkdown = '';
 let toastTimer = null;
 let receivedInitialResult = false;
@@ -126,9 +136,66 @@ function renderTagList(containerId, items, configKey) {
   }
 }
 
+const UNGROUPED_PROJECT = '__ungrouped__';
+
+function renderProjectFilters(sessions) {
+  const bar = document.getElementById('session-project-filters');
+  if (!bar) return;
+  bar.replaceChildren();
+  const counts = new Map();
+  let ungroupedCount = 0;
+  for (const sess of sessions || []) {
+    const proj = String(sess.projectName || '').trim();
+    if (proj) {
+      counts.set(proj, (counts.get(proj) || 0) + 1);
+    } else {
+      ungroupedCount += 1;
+    }
+  }
+  const groupCount = counts.size + (ungroupedCount > 0 ? 1 : 0);
+  if (counts.size === 0 || groupCount < 2) {
+    currentProjectFilter = 'all';
+    bar.classList.add('hidden');
+    return;
+  }
+  if (
+    currentProjectFilter !== 'all' &&
+    currentProjectFilter !== UNGROUPED_PROJECT &&
+    !counts.has(currentProjectFilter)
+  ) {
+    currentProjectFilter = 'all';
+  }
+  if (currentProjectFilter === UNGROUPED_PROJECT && ungroupedCount === 0) {
+    currentProjectFilter = 'all';
+  }
+  bar.classList.remove('hidden');
+
+  const items = [
+    { key: 'all', label: `全部 (${sessions.length})` },
+    ...[...counts.entries()].map(([name, cnt]) => ({ key: name, label: `${name} (${cnt})` })),
+  ];
+  if (ungroupedCount > 0) {
+    items.push({ key: UNGROUPED_PROJECT, label: `未归类 (${ungroupedCount})` });
+  }
+
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `filter-pill${currentProjectFilter === item.key ? ' active' : ''}`;
+    btn.dataset.projectFilter = item.key;
+    btn.textContent = item.label;
+    btn.addEventListener('click', () => {
+      currentProjectFilter = item.key;
+      renderSessions(currentDashboard?.sessions || [], currentDashboard?.activeConversationId || null);
+    });
+    bar.appendChild(btn);
+  }
+}
+
 function renderSessions(sessions, activeConvId = null) {
   const container = document.getElementById('sessions-list');
   if (!container) return;
+  renderProjectFilters(sessions || []);
   container.replaceChildren();
   if (!sessions || sessions.length === 0) {
     const empty = document.createElement('div');
@@ -138,8 +205,27 @@ function renderSessions(sessions, activeConvId = null) {
     return;
   }
 
-  for (const sess of sessions) {
+  const filtered = sessions.filter((sess) => {
+    if (currentProjectFilter === 'all') return true;
+    const proj = String(sess.projectName || '').trim();
+    if (currentProjectFilter === UNGROUPED_PROJECT) return !proj;
+    return proj === currentProjectFilter;
+  });
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = '当前项目筛选下暂无会话记录';
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const sess of filtered) {
     const rawId = String(sess.conversationId || 'default');
+    const shortId = shortSessionId(rawId);
+    const proj = String(sess.projectName || '').trim();
+    const display = sessionDisplayTitle(sess);
+    const tooltip = sessionTooltip(sess);
     const isCurrent = Boolean(activeConvId && rawId === activeConvId);
     const locked = Boolean(
       sess.circuitBreakerTripped || (sess.planLockActive && !sess.planApproved)
@@ -164,21 +250,21 @@ function renderSessions(sessions, activeConvId = null) {
     } else {
       dot.title = '尚未运行测试';
     }
+    idWrap.appendChild(dot);
 
-    const title = document.createElement('span');
-    title.className = 'session-id';
-    title.textContent = rawId.length > 22 ? `${rawId.slice(0, 20)}…` : rawId;
-    title.title = rawId;
-    idWrap.append(dot, title);
-
-    const actions = document.createElement('div');
-    actions.className = 'session-actions';
+    if (proj) {
+      const projBadge = document.createElement('span');
+      projBadge.className = 'session-project-badge';
+      projBadge.textContent = proj;
+      projBadge.title = `所属项目：${proj}`;
+      idWrap.appendChild(projBadge);
+    }
 
     if (isCurrent) {
       const currentBadge = document.createElement('span');
       currentBadge.className = 'pill-badge pill-current';
       currentBadge.textContent = '当前对话';
-      actions.appendChild(currentBadge);
+      idWrap.appendChild(currentBadge);
     }
 
     const badge = document.createElement('span');
@@ -193,7 +279,36 @@ function renderSessions(sessions, activeConvId = null) {
       badge.classList.add('pill-ok');
       badge.textContent = '正常';
     }
-    actions.appendChild(badge);
+    idWrap.appendChild(badge);
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'session-time';
+    timeEl.textContent = formatRelativeTime(sess.updatedAt);
+
+    head.append(idWrap, timeEl);
+
+    const titleEl = document.createElement('div');
+    titleEl.className = `session-title${display.isFallback ? ' is-fallback' : ''}`;
+    titleEl.textContent = display.text;
+    titleEl.title = tooltip;
+
+    const foot = document.createElement('div');
+    foot.className = 'session-foot';
+
+    const meta = document.createElement('div');
+    meta.className = 'session-meta';
+    const leftMeta = document.createElement('span');
+    const idCode = document.createElement('span');
+    idCode.className = 'session-id';
+    idCode.textContent = `#${shortId}`;
+    idCode.title = rawId;
+    const statsSpan = document.createElement('span');
+    statsSpan.textContent = ` · 改源码 ${sess.editedCount || 0} 个 · 重试 ${sess.retryCount || 0} 次`;
+    leftMeta.append(idCode, statsSpan);
+    meta.appendChild(leftMeta);
+
+    const actions = document.createElement('div');
+    actions.className = 'session-actions';
 
     const handoffBtn = document.createElement('button');
     handoffBtn.type = 'button';
@@ -222,12 +337,16 @@ function renderSessions(sessions, activeConvId = null) {
     review.className = 'btn btn-xs btn-secondary';
     review.textContent = '验收';
     review.addEventListener('click', () => { selectReview(rawId); switchTab('verify'); });
+
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'btn btn-xs btn-danger-ghost';
     remove.textContent = '清理';
+    const confirmLabel = sessionCompactLabel(sess);
     remove.addEventListener('click', () => confirmAction(
-      '清理此会话？', '移除 ' + rawId + ' 的 Pilot 状态、锁与审计记录。保留宿主对话和项目文件。', '确认清理',
+      '清理此会话？',
+      `移除 ${confirmLabel} 的 Pilot 状态、锁与审计记录。保留宿主对话和项目文件。`,
+      '确认清理',
       async () => {
         if (await callServer('pilot_reset_session', {action: 'clear_session', conversationId: rawId})) {
           document.getElementById('handoff-preview-box').classList.add('hidden');
@@ -236,17 +355,9 @@ function renderSessions(sessions, activeConvId = null) {
       }
     ));
     actions.append(review, remove);
-    head.append(idWrap, actions);
+    foot.append(meta, actions);
 
-    const meta = document.createElement('div');
-    meta.className = 'session-meta';
-    const leftMeta = document.createElement('span');
-    leftMeta.textContent = `改源码 ${sess.editedCount || 0} 个 · 重试 ${sess.retryCount || 0} 次`;
-    const rightMeta = document.createElement('span');
-    rightMeta.textContent = formatRelativeTime(sess.updatedAt);
-    meta.append(leftMeta, rightMeta);
-
-    card.append(head, meta);
+    card.append(head, titleEl, foot);
     container.appendChild(card);
   }
 }
@@ -622,7 +733,9 @@ async function exportSessionHandoff(conversationId) {
       return;
     }
     const markdown = res?.structuredContent?.markdown || res?.content?.[0]?.text || '';
-    const convLabel = res?.structuredContent?.conversationId || conversationId || '当前会话';
+    const targetId = res?.structuredContent?.conversationId || conversationId || '';
+    const matchedSess = (currentDashboard?.sessions || []).find((s) => s.conversationId === targetId);
+    const convLabel = matchedSess ? sessionCompactLabel(matchedSess) : (targetId || '当前会话');
     const box = document.getElementById('handoff-preview-box');
     const titleEl = document.getElementById('handoff-preview-title');
     const textEl = document.getElementById('handoff-preview-text');

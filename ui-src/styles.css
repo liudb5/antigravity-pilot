@@ -937,10 +937,11 @@ code {
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   border-radius: 9px;
-  padding: 8px 10px;
+  padding: 9px 10px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .session-item.is-current:not(.is-locked) {
@@ -958,12 +959,14 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
 .session-id-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -978,19 +981,80 @@ code {
 .test-dot.pass { background: var(--success); }
 .test-dot.fail { background: var(--danger); }
 
-.session-id {
-  font-family: var(--font-mono, ui-monospace, Menlo, monospace);
-  font-size: 11.5px;
+.session-project-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 170px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
   font-weight: 600;
-  color: var(--text-main);
+  color: var(--accent-blue);
+  background: rgba(37, 99, 235, 0.12);
+  border: 1px solid rgba(37, 99, 235, 0.22);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+:root[data-theme="dark"] .session-project-badge {
+  color: #93c5fd;
+  background: rgba(96, 165, 250, 0.14);
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .session-project-badge {
+    color: #93c5fd;
+    background: rgba(96, 165, 250, 0.14);
+    border-color: rgba(96, 165, 250, 0.28);
+  }
+}
+
+.session-time {
+  font-size: 11px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.session-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-main);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+.session-title.is-fallback {
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.session-id {
+  font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-subtle);
+}
+
+.session-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
 .session-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
   flex-shrink: 0;
 }
@@ -1306,6 +1370,10 @@ code {
   padding: 3px 9px;
   border-radius: 999px;
   cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
 }
 
