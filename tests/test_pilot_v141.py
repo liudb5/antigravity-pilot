@@ -7034,3 +7034,1534 @@ class EighteenthRoundAuditRegressionTests(_AuditRegressionBase):
                         stepIdx=t + 15,
                     )
                     self.assertEqual(res["decision"], expect_decision)
+
+
+class NineteenthRoundAuditRegressionTests(_AuditRegressionBase):
+    """第十九轮复检 7 类问题回归：同批双取消迟到成功防复活、同规划步双匿名启动顺序与目录隔离、缺步号带 ID 直给退出码防跨版放行、跨用户边界结果步旧取消不误停重试、Stop 边界补齐持久化、全通过历史回合软上限保护。"""
+
+    LINT, TEST, PLAIN = "npm run lint", "npm test", "python3 build_step.py"
+
+    def setUp(self):
+        super().setUp()
+        save_config(
+            {
+                "deliveryTestCmd": f"{self.LINT} && {self.TEST}",
+                "circuitBreakerMode": "force_ask",
+                "circuitBreakerThreshold": 3,
+                "maxRetries": 3,
+            },
+            self.data,
+        )
+
+    def _fresh_case(self, tag: str, *, threshold: int = 3) -> None:
+        self.cid = f"r19-{tag}"
+        self.tp = self.root / f"r19_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            deliveryTestCmd=f"{self.LINT} && {self.TEST}",
+            requiredChecks=[self.LINT, self.TEST],
+            circuitBreakerThreshold=threshold,
+            circuitBreakerMode="force_ask",
+            maxRetries=3,
+        )
+
+    def _edit_at(self, step: int, call_id: str):
+        return self._ev(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": call_id, "args": {"Path": str(self.workspace / "app.ts")}},
+            stepIdx=step,
+        )
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc, stepIdx=step)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _ev(self, name: str, cur_cwd: Path | None = None, **kw):
+        return process_hook_event(
+            dict(
+                hookEventName=name,
+                conversationId=self.cid,
+                cwd=str(cur_cwd or self.workspace),
+                workspacePaths=[str(self.workspace)],
+                transcriptPath=str(self.tp),
+                **kw,
+            ),
+            self.data,
+        )
+
+    def test_CH_both_cancelled_before_log_blocks_late_direct_logged_and_planpost_pass(self):
+        """C/H 类：同规划步两个同名测试先收到匿名取消、再落盘双 CANCELED 行后，无论是直给 exitCode=0、日志追加矛盾 0、省略 ID、规划步回传还是单次取消通知，均不得覆盖红灯；真重跑或仅单项取消仍按预期放行。"""
+        modes = (
+            "c_late",
+            "c_late_first",
+            "c_late_repeat",
+            "c_late_anonpost",
+            "c_late_planpost",
+            "c_once",
+            "h_late",
+            "h_late_anonpost",
+            "c_late_rerun",
+            "sibling_real_pass",
+        )
+        for mode in modes:
+            with self.subTest(mode=mode):
+                self._fresh_case(f"ch-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._logged(2, self.TEST, 1)
+                tc4 = self._tc(self.TEST, "c4")
+                tc5 = self._tc(self.TEST, "c5")
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {
+                            "step_index": 3,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [tc4, tc5],
+                        }
+                    ],
+                )
+                self._pre(tc4, stepIdx=3)
+                self._pre(tc5, stepIdx=3)
+                # 取消日志尚未落盘时先到达匿名取消通知
+                self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+                if mode != "c_once":
+                    self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+
+                if mode == "sibling_real_pass":
+                    # 仅 c4 真正取消，c5 真实通过（反例：不得误伤）
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 4, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "c4"}],
+                    )
+                    self._row(5, 0, "c5")
+                    self._post(tc5, stepIdx=5)
+                else:
+                    # 两个调用均在日志明确落盘为 CANCELED
+                    self._append_jsonl(
+                        self.tp,
+                        [
+                            {"step_index": 4, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "c4"},
+                            {"step_index": 5, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "c5"},
+                        ],
+                    )
+                    target_step = 4 if mode == "c_late_first" else 5
+                    target_cid = f"c{target_step}"
+                    if mode in ("c_late_repeat", "h_late", "h_late_anonpost"):
+                        self._row(target_step, 0, target_cid)
+                    if mode.startswith("h_"):
+                        cb_cid = None if "anonpost" in mode else target_cid
+                        self._post(self._tc(self.TEST, cb_cid), stepIdx=target_step)
+                    elif mode == "c_late_planpost":
+                        self._post(self._tc(self.TEST, "c3"), stepIdx=3, status="DONE", exitCode=0)
+                    else:
+                        cb_cid = None if "anonpost" in mode else target_cid
+                        self._post(self._tc(self.TEST, cb_cid), stepIdx=target_step, status="DONE", exitCode=0)
+                    if mode == "c_late_rerun":
+                        self._logged(6, self.TEST, 0)
+
+                self._logged(7, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if mode in ("c_late_rerun", "sibling_real_pass"):
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_AB_same_planner_step_two_anonymous_launches_keep_order_and_dirs(self):
+        """A/B 类：同一规划步两次匿名启动分别保留启动顺序与目录归属（同目录逆序不得用旧成功覆盖新失败，跨目录双成功逆序省略 Cwd 不得漏记根目录）。"""
+        sub = self.workspace / "beta"
+        sub.mkdir(parents=True, exist_ok=True)
+        for mode in (
+            "a_reverse",
+            "a_reverse_direct",
+            "a_reverse_planpost",
+            "a_reverse_anonpost",
+            "a_reverse_late_planner",
+            "b_green_reverse",
+            "b_green_reverse_direct",
+            "b_green_reverse_anonpost",
+            "b_green_reverse_late_planner",
+            "b_reverse_fallback",
+        ):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"ab-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                is_b = mode.startswith("b_")
+                paths = {4: sub if is_b else self.workspace, 5: self.workspace}
+                codes = {4: 0, 5: 0} if "green" in mode else {4: 0, 5: 1}
+                planned = []
+                for j in (4, 5):
+                    tc = self._tc(self.TEST, f"c{j}")
+                    if is_b:
+                        tc["args"]["Cwd"] = str(paths[j])
+                    planned.append(tc)
+                if "late_planner" not in mode:
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": planned}],
+                    )
+                for j in (4, 5):
+                    pre_tc = dict(planned[j - 4])
+                    pre_tc.pop("id", None)
+                    self.assertEqual(self._ev("PreToolUse", paths[j], toolCall=pre_tc, stepIdx=3)["decision"], "allow")
+                if "late_planner" in mode:
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": planned}],
+                    )
+                for j in (4, 5):
+                    self._row(j, codes[j], f"c{j}")
+                # 逆序回传 c5 再回传 c4，且 PostToolUse 省略 args.Cwd
+                for j in (5, 4):
+                    cb_cid = None if "anonpost" in mode else f"c{j}"
+                    cb_tc = self._tc(self.TEST, cb_cid)
+                    cb_cwd = self.workspace if "fallback" in mode else paths[j]
+                    cb_step = 3 if "planpost" in mode else j
+                    cb_kw = (
+                        {"status": "FAILED" if codes[j] else "DONE", "exitCode": codes[j]}
+                        if "direct" in mode
+                        else {}
+                    )
+                    self._ev("PostToolUse", cb_cwd, toolCall=cb_tc, stepIdx=cb_step, **cb_kw)
+                self._logged(7, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if "green" in mode:
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_G_old_revision_id_callback_without_step_direct_exit_never_certifies_new_revision(self):
+        """G 类：旧版本 r1 的调用在源码修改进入 r2 后以带 ID、省略 stepIdx 且直给 exitCode=0（或晚落盘日志）的方式回传，必须按精确 ID 还原步号归属 r1，绝不认证 r2。"""
+        for mode in ("direct", "direct_late", "late", "nopre_direct", "nostartstep_direct", "planner_direct", "direct_repair"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"g-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                tc3 = self._tc(self.TEST, "c3")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc3]}],
+                )
+                if mode != "nopre_direct":
+                    pre_tc = self._tc(self.TEST, None)
+                    pre_kw = {} if mode == "nostartstep_direct" else {"stepIdx": 2 if mode == "planner_direct" else 3}
+                    self.assertEqual(self._ev("PreToolUse", toolCall=pre_tc, **pre_kw)["decision"], "allow")
+                if "late" not in mode:
+                    self._row(3, 0, "c3")
+                # 修改源码进入 r2
+                self._edit_at(4, "e4")
+                post_kw = {"status": "DONE", "exitCode": 0} if "direct" in mode else {}
+                self._ev("PostToolUse", toolCall=tc3, **post_kw)
+                if "late" in mode:
+                    self._row(3, 0, "c3")
+                    self._ev("PreInvocation", invocationNum=2, initialNumSteps=5, lastUserInput="修复接口")
+                if mode == "direct_repair":
+                    self._edit_at(6, "e6")
+                    self._logged(7, self.TEST, 0)
+                self._logged(8, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if mode == "direct_repair":
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertEqual(rep["revision"], 2)
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_D_prior_turn_cancel_with_result_step_past_user_boundary_never_pauses_retries(self):
+        """D 类：上一轮步 2 启动并进入 RUNNING 的命令，其 CANCELED 日志落盘在跨过新一轮用户输入边界（步 10）的步 12 时，对账或直接回调均不得暂停当前轮自动重试。"""
+        for cmd in (self.TEST, self.PLAIN):
+            for mode in ("stop", "direct", "inv"):
+                with self.subTest(cmd=cmd, mode=mode):
+                    self._fresh_case(f"d-{int(cmd == self.TEST)}-{mode}")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "第一轮", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="第一轮")
+                    tc2 = self._tc(cmd, "c2")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc2]}],
+                    )
+                    self._pre(tc2, stepIdx=2)
+                    self._post(tc2, stepIdx=2, status="RUNNING")
+                    # 切入第二轮并编辑源码
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "第二轮", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=11, lastUserInput="第二轮")
+                    self._edit_at(11, "e11")
+                    # 旧调用的取消结果步为 12（> turnStartStep=10）
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 12, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED", "tool_call_id": "c2"}],
+                    )
+                    if mode == "direct":
+                        self._post(tc2, stepIdx=2, status="CANCELLED")
+                    elif mode == "inv":
+                        self._ev("PreInvocation", invocationNum=1, initialNumSteps=14, lastUserInput="第二轮")
+                    stop_res = self._stop()
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertFalse(self.state()["pauseRetries"])
+
+    def test_E_stop_persists_late_user_row_boundary_catchup(self):
+        """E 类：新轮 USER_INPUT 晚落盘后，首次 Stop 即使没有待对账项也必须持久化补齐后的 turnStartStep，防止后续编辑收到旧轮无预登记取消时误停重试。"""
+        for cmd in (self.TEST, self.PLAIN):
+            with self.subTest(cmd=cmd):
+                self._fresh_case(f"e-{int(cmd == self.TEST)}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "第一轮", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="第一轮")
+                tc2 = self._tc(cmd, "c2")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc2]}],
+                )
+                # 第二轮唤醒时 USER_INPUT 步 10 尚未落盘，随后落盘并触发一次无待对账变更的 Stop
+                self._ev("PreInvocation", invocationNum=0, initialNumSteps=10, lastUserInput="第二轮")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "第二轮", "source": "USER_EXPLICIT"}],
+                )
+                self.assertEqual(self._stop(), {})
+                mid_state = self.state()
+                self.assertEqual(mid_state["turnStartStep"], 10)
+                self.assertFalse(mid_state["userRowPending"])
+                # 后续编辑并收到旧轮步 2 无预登记取消，不应暂停本轮自动重试
+                self._edit_at(12, "e12")
+                self._post(tc2, stepIdx=2, status="CANCELLED")
+                self.assertEqual(self._stop().get("decision"), "continue")
+
+    def test_F_soft_cap_preserves_all_pass_turn_for_late_failure_overrides(self):
+        """F 类：8 个在途旧回合占满 SOFT_PRIOR_TURNS 后，目标轮全通过（含阈值 3 下三连通过与阈值 1 下单条普通命令通过）归档后仍须保留，后续全部更正为失败时准确触发熔断，部分更正不误锁。"""
+        for cmd in (self.TEST, self.PLAIN):
+            for threshold, partial in ((3, False), (3, True), (1, False), (1, True)):
+                with self.subTest(cmd=cmd, threshold=threshold, partial=partial):
+                    self._fresh_case(f"f-{int(cmd == self.TEST)}-{threshold}-{int(partial)}", threshold=threshold)
+                    for i in range(8):
+                        s = 10 * i
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": s, "type": "USER_INPUT", "status": "DONE", "content": f"历史-{i}", "source": "USER_EXPLICIT"}],
+                        )
+                        self._ev("PreInvocation", invocationNum=0, initialNumSteps=s + 1, lastUserInput=f"历史-{i}")
+                        self._pre(self._tc(cmd, f"ch{i}"), stepIdx=s + 1)
+                    t = 80
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": t, "type": "USER_INPUT", "status": "DONE", "content": "目标轮", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=t + 1, lastUserInput="目标轮")
+                    for j in range(1, threshold + 1):
+                        self._logged(t + j, cmd, 0)
+                    # 切入新轮触发软上限清理
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": t + 10, "type": "USER_INPUT", "status": "DONE", "content": "新一轮", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=t + 11, lastUserInput="新一轮")
+                    override_count = threshold - 1 if partial else threshold
+                    for j in range(1, override_count + 1):
+                        self._post(
+                            self._tc(cmd, f"c{t + j}"),
+                            stepIdx=t + j,
+                            status="FAILED",
+                            exitCode=j + 6,
+                            error=f"exit status {j + 6}",
+                        )
+                    nxt = self._ev(
+                        "PreToolUse",
+                        toolCall={"id": "edit_next", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                        stepIdx=t + 15,
+                    )
+                    self.assertEqual(nxt["decision"], "allow" if partial else "force_ask")
+                    self.assertEqual(bool(self.state()["circuitBreakerTripped"]), not partial)
+
+
+class TwentiethRoundAuditRegressionTests(_AuditRegressionBase):
+    """第二十轮复检 5 组问题回归：同规划步中间写入规划行与三次匿名启动次序保持、规划与结果均晚到时无步号跨版本防误放行、省略 tool_call_id 的取消行按规划结果步核验、待确认用户边界下结果步跨界正确分账、第三回合更正跨界结果步原地更新原回合桶。"""
+
+    LINT, TEST, PLAIN = "npm run lint", "npm test", "python3 build_step.py"
+
+    def setUp(self):
+        super().setUp()
+        save_config(
+            {
+                "deliveryTestCmd": f"{self.LINT} && {self.TEST}",
+                "circuitBreakerMode": "force_ask",
+                "circuitBreakerThreshold": 3,
+                "maxRetries": 3,
+            },
+            self.data,
+        )
+
+    def _fresh_case(self, tag: str) -> None:
+        self.cid = f"r20-{tag}"
+        self.tp = self.root / f"r20_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            deliveryTestCmd=f"{self.LINT} && {self.TEST}",
+            requiredChecks=[self.LINT, self.TEST],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+            maxRetries=3,
+        )
+
+    def _edit_at(self, step: int, call_id: str):
+        return self._ev(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": call_id, "args": {"Path": str(self.workspace / "app.ts")}},
+            stepIdx=step,
+        )
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc, stepIdx=step)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _ev(self, name: str, cur_cwd: Path | None = None, **kw):
+        return process_hook_event(
+            dict(
+                hookEventName=name,
+                conversationId=self.cid,
+                cwd=str(cur_cwd or self.workspace),
+                workspacePaths=[str(self.workspace)],
+                transcriptPath=str(self.tp),
+                **kw,
+            ),
+            self.data,
+        )
+
+    def test_A_planner_row_between_or_after_anonymous_launches_preserves_seq_order(self):
+        """A 组：同规划步两次匿名启动之间写入规划行（正/逆序、日志/直给退出码）以及三次匿名启动（after/middle），较早成功绝不得覆盖较晚失败；重跑通过仍正常放行。"""
+        for mode in (
+            "middle_ordered",
+            "middle_ordered_direct",
+            "middle",
+            "three_after",
+            "three_middle",
+            "three_after_rerun",
+        ):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"a-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=3, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                jobs = [4, 5, 6] if "three" in mode else [4, 5]
+                planned = [self._tc(self.TEST, f"c{i}") for i in jobs]
+
+                def emit_plan():
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": planned}],
+                    )
+
+                for i in jobs:
+                    self._pre(self._tc(self.TEST, None), stepIdx=3)
+                    if i == 4 and "middle" in mode:
+                        emit_plan()
+                if "middle" not in mode:
+                    emit_plan()
+
+                codes = {i: int(i == jobs[-1]) for i in jobs}
+                for i in jobs:
+                    self._row(i, codes[i], f"c{i}")
+                order = jobs if "ordered" in mode else jobs[::-1]
+                for i in order:
+                    kw = (
+                        {"status": "FAILED" if codes[i] else "DONE", "exitCode": codes[i]}
+                        if "direct" in mode
+                        else {}
+                    )
+                    self._post(self._tc(self.TEST, f"c{i}"), stepIdx=i, **kw)
+                if "rerun" in mode:
+                    self._logged(7, self.TEST, 0)
+                self._logged(8, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if "rerun" in mode:
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_G_unverified_stepless_old_pass_and_running_rebind_never_certify_new_revision(self):
+        """G 组：规划行与结果行同时晚于跨版本回调到达时，存在旧版未认领匿名启动的无步号直给成功或先无步号 RUNNING 再终态回调，绝不认证 r2；修复重跑 r3 正常放行。"""
+        for mode in ("direct", "direct_nostopinv", "pending_direct", "pending_direct_withstep", "direct_repair"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"g-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                # r1 匿名启动（规划行与结果行均尚未落盘）
+                self._pre(self._tc(self.TEST, None), stepIdx=3)
+                # 修改源码进入 r2
+                self._edit_at(4, "e4")
+                tc3 = self._tc(self.TEST, "c3")
+                if "pending" in mode:
+                    self._ev("PostToolUse", toolCall=tc3, status="RUNNING")
+                reply_kw = {"status": "DONE", "exitCode": 0}
+                if "withstep" in mode:
+                    reply_kw["stepIdx"] = 3
+                self._ev("PostToolUse", toolCall=tc3, **reply_kw)
+                # 规划行与结果行在回调之后才落盘
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc3]}],
+                )
+                self._row(3, 0, "c3")
+                if "nostopinv" not in mode:
+                    self._ev("PreInvocation", invocationNum=2, initialNumSteps=5, lastUserInput="修复接口")
+                if mode == "direct_repair":
+                    self._edit_at(6, "e6")
+                    self._logged(7, self.TEST, 0)
+                self._logged(8, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if mode == "direct_repair":
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertEqual(rep["revision"], 2)
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_C_idless_cancelled_result_rows_block_late_pass_without_harming_sibling(self):
+        """C 组：取消日志行省略 tool_call_id 时，仍按规划结果步核验拦截 c5 的迟到直给成功（含 SKIPPED/匿名/缺步号/规划步/混合行），且不误伤仅取消 c4 时 c5 的真实成功。"""
+        for mode in (
+            "steps",
+            "steps_anonpost",
+            "steps_skip",
+            "steps_nostep",
+            "steps_planner",
+            "steps_mixed",
+            "steps_sibling",
+        ):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"c-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=3, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._logged(2, self.TEST, 1)
+                tc4 = self._tc(self.TEST, "c4")
+                tc5 = self._tc(self.TEST, "c5")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc4, tc5]}],
+                )
+                self._pre(tc4, stepIdx=3)
+                self._pre(tc5, stepIdx=3)
+                self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+                if mode != "steps_sibling":
+                    self._post(self._tc(self.TEST, None), stepIdx=3, status="CANCELLED")
+                cancel_status = "SKIPPED" if mode == "steps_skip" else "CANCELED"
+                row4 = {"step_index": 4, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": cancel_status}
+                if mode == "steps_mixed":
+                    row4["tool_call_id"] = "c4"
+                self._append_jsonl(self.tp, [row4])
+                if mode == "steps_sibling":
+                    self._row(5, 0, "c5")
+                else:
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 5, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": cancel_status}],
+                    )
+                cb_tc = self._tc(self.TEST, None if "anonpost" in mode else "c5")
+                cb_kw = {"status": "DONE", "exitCode": 0}
+                if "nostep" not in mode:
+                    cb_kw["stepIdx"] = 3 if "planner" in mode else 5
+                self._ev("PostToolUse", toolCall=cb_tc, **cb_kw)
+                self._logged(7, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if mode == "steps_sibling":
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_D_unconfirmed_turn_boundary_keeps_crossing_result_in_origin_turn(self):
+        """D 组：同文新轮 USER_INPUT 尚未落盘前，旧轮步 4 启动但结果步 15 跨界的失败先结算；随后补齐步 10 用户边界时，必须按 startStep 归回旧轮（旧轮满 3 败锁写，新轮仅 2 败放行）。"""
+        for cmd in (self.TEST, self.PLAIN):
+            for is_prior in (True, False):
+                for mode in ("direct", "wait", "stop"):
+                    with self.subTest(cmd=cmd, is_prior=is_prior, mode=mode):
+                        self._fresh_case(f"d-{int(cmd == self.TEST)}-{int(is_prior)}-{mode}")
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "继续修复", "source": "USER_EXPLICIT"}],
+                        )
+                        self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="继续修复")
+                        if is_prior:
+                            self._logged(2, cmd, 1)
+                            self._logged(3, cmd, 2)
+                        tc4 = self._tc(cmd, "c4")
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc4]}],
+                        )
+                        self._pre(tc4, stepIdx=4)
+                        if mode == "wait":
+                            self._post(tc4, stepIdx=4, status="RUNNING")
+                        # 同文歧义重启，USER_INPUT 步 10 尚未落盘
+                        self._ev("PreInvocation", invocationNum=0, initialNumSteps=10, lastUserInput="继续修复")
+                        if not is_prior:
+                            self._logged(11, cmd, 1)
+                            self._logged(12, cmd, 2)
+                        self._row(15, 3, "c4")
+                        if mode == "wait":
+                            self._ev("PreInvocation", invocationNum=1, initialNumSteps=16, lastUserInput="继续修复")
+                        else:
+                            self._post(tc4, stepIdx=4)
+                        # 补齐步 10 用户输入边界
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "继续修复", "source": "USER_EXPLICIT"}],
+                        )
+                        if mode != "stop":
+                            self._ev("PreInvocation", invocationNum=2, initialNumSteps=18, lastUserInput="继续修复")
+                        self._stop()
+                        nxt = self._ev(
+                            "PreToolUse",
+                            toolCall={"id": "next_d", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                        )
+                        self.assertEqual(nxt["decision"], "force_ask" if is_prior else "allow")
+                        self.assertEqual(bool(self.state()["circuitBreakerTripped"]), is_prior)
+
+    def test_E_third_turn_correction_with_crossing_result_step_updates_original_bucket(self):
+        """E 组：第一轮步 4 启动的调用在步 15（跨过第二轮边界步 10）首次通过并归入第一轮；进入第三轮后按结果步 15 更正为失败，必须原地更新第一轮桶而不串入第二轮。"""
+        for cmd in (self.TEST, self.PLAIN):
+            for is_prior in (True, False):
+                with self.subTest(cmd=cmd, is_prior=is_prior):
+                    self._fresh_case(f"e-{int(cmd == self.TEST)}-{int(is_prior)}")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "第一项", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="第一项")
+                    if is_prior:
+                        self._logged(2, cmd, 1)
+                        self._logged(3, cmd, 2)
+                    tc4 = self._tc(cmd, "c4")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc4]}],
+                    )
+                    self._pre(tc4, stepIdx=4)
+                    # 第二轮
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "第二项", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=11, lastUserInput="第二项")
+                    if not is_prior:
+                        self._logged(11, cmd, 1)
+                        self._logged(12, cmd, 2)
+                    self._row(15, 0, "c4")
+                    self._post(tc4, stepIdx=4)
+                    # 第三轮再按结果步 15 更正为失败
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 20, "type": "USER_INPUT", "status": "DONE", "content": "第三项", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=21, lastUserInput="第三项")
+                    self._post(tc4, stepIdx=15, status="FAILED", exitCode=3, error="exit status 3")
+                    self._stop()
+                    nxt = self._ev(
+                        "PreToolUse",
+                        toolCall={"id": "next_e", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                    )
+                    self.assertEqual(nxt["decision"], "force_ask" if is_prior else "allow")
+                    self.assertEqual(bool(self.state()["circuitBreakerTripped"]), is_prior)
+
+
+class TwentyFirstRoundAuditRegressionTests(_AuditRegressionBase):
+    """第二十一轮复检 6 组问题回归：同批匿名多槽位与跨批次全序、未启动规划项零残留、精确结果行防异位匿名取消误伤、双匿名跨版本拦截与新版通过恢复、连续异文案延迟边界链补全、升级后历史错桶冲突迁移重算。"""
+
+    LINT, TEST, PLAIN = "npm run lint", "npm test", "python3 scripts/prepare.py"
+
+    def setUp(self):
+        super().setUp()
+        save_config(
+            {
+                "deliveryTestCmd": f"{self.LINT} && {self.TEST}",
+                "circuitBreakerMode": "force_ask",
+                "circuitBreakerThreshold": 3,
+                "maxRetries": 3,
+            },
+            self.data,
+        )
+
+    def _fresh_case(self, tag: str) -> None:
+        self.cid = f"r21-{tag}"
+        self.tp = self.root / f"r21_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            deliveryTestCmd=f"{self.LINT} && {self.TEST}",
+            requiredChecks=[self.LINT, self.TEST],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+            maxRetries=3,
+        )
+
+    def _edit_at(self, step: int, call_id: str):
+        return self._ev(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": call_id, "args": {"Path": str(self.workspace / "app.ts")}},
+            stepIdx=step,
+        )
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc, stepIdx=step)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _ev(self, name: str, cur_cwd: Path | None = None, **kw):
+        return process_hook_event(
+            dict(
+                hookEventName=name,
+                conversationId=self.cid,
+                cwd=str(cur_cwd or self.workspace),
+                workspacePaths=[str(self.workspace)],
+                transcriptPath=str(self.tp),
+                **kw,
+            ),
+            self.data,
+        )
+
+    def test_A_older_batch_late_callbacks_never_override_newer_rerun_including_legacy_upgrade(self):
+        """A 组：规划步 3 多次匿名启动（含原生多槽位与旧版升级单匿名记录）后，独立步 7 重跑失败/通过；旧批次回调以任意顺序迟到均不得覆盖步 7。"""
+        for mode in ("after", "after_reverse", "three", "green", "upgrade_single_anon", "upgrade_green"):
+            with self.subTest(mode=mode):
+                self._fresh_case(f"a-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                ids = [4, 5, 6] if mode == "three" else [4, 5]
+                if "upgrade" in mode:
+                    # 模拟旧版只留下 1 条匿名启动记录（丢弃了第 2 次匿名 PreToolUse）
+                    self._pre(self._tc(self.TEST, None), stepIdx=3)
+                else:
+                    for _ in ids:
+                        self._pre(self._tc(self.TEST, None), stepIdx=3)
+                self._append_jsonl(
+                    self.tp,
+                    [{
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "tool_calls": [self._tc(self.TEST, f"c{i}") for i in ids],
+                    }],
+                )
+                is_green = "green" in mode
+                for i in ids:
+                    self._row(i, 1 if (is_green and i == ids[-1]) else 0, f"c{i}")
+                # 步 7 独立重跑（非 green 时失败，green 时成功）
+                newer_code = 0 if is_green else 1
+                self._logged(7, self.TEST, newer_code)
+                order = list(reversed(ids)) if "reverse" in mode else list(ids)
+                for i in order:
+                    self._post(self._tc(self.TEST, f"c{i}"), stepIdx=i)
+                self._logged(9, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                if is_green:
+                    self.assertEqual(stop_res, {})
+                    self.assertIs(rep["passed"], True)
+                else:
+                    self.assertEqual(stop_res.get("decision"), "continue")
+                    self.assertIsNot(rep["passed"], True)
+
+    def test_B_partial_planner_batch_leaves_zero_unlaunched_calls(self):
+        """B 组：规划步 3 规划了 3 个调用但实际仅启动并回调第 1 个调用时，绝不为未启动的 c5/c6 留下僵尸 calls/pendingChecks 条目。"""
+        self._fresh_case("b-zero-residue")
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+        )
+        self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+        self._edit_at(1, "e1")
+        self._pre(self._tc(self.TEST, None), stepIdx=3)
+        self._append_jsonl(
+            self.tp,
+            [{
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [self._tc(self.TEST, f"c{i}") for i in (4, 5, 6)],
+            }],
+        )
+        self._row(4, 0, "c4")
+        self._post(self._tc(self.TEST, "c4"), stepIdx=4)
+        st = self.state()
+        self.assertEqual(len(st["calls"]), 0)
+        self.assertEqual(len(st["pendingChecks"]), 0)
+        self._logged(9, self.LINT, 0)
+        self.assertEqual(self._stop(), {})
+        self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_C_swapped_exact_id_result_not_masked_by_idless_cancel_at_other_slot(self):
+        """C 组：规划顺序为 c4/c5 但步 4 为匿名 CANCELED、步 5 为精确 ID c4 的真实失败或成功时，绝不因规划偏移互换把 c4 误判取消。"""
+        for fail in (True, False):
+            for direct in (False, True):
+                with self.subTest(fail=fail, direct=direct):
+                    self._fresh_case(f"c-{int(fail)}-{int(direct)}")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=1, initialNumSteps=0, lastUserInput="修复接口")
+                    self._edit_at(1, "e1")
+                    self._logged(2, self.TEST, 0 if fail else 1)
+                    self._append_jsonl(
+                        self.tp,
+                        [{
+                            "step_index": 3,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [self._tc(self.TEST, "c4"), self._tc(self.TEST, "c5")],
+                        }],
+                    )
+                    self._pre(self._tc(self.TEST, "c4"), stepIdx=3)
+                    self._pre(self._tc(self.TEST, "c5"), stepIdx=3)
+                    self._append_jsonl(
+                        self.tp,
+                        [
+                            {"step_index": 4, "type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CANCELED"},
+                            {"step_index": 5, "type": "GENERIC", "status": "DONE", "tool_call_id": "c4",
+                             "content": f"Command exited with code {1 if fail else 0}.\n"},
+                        ],
+                    )
+                    kw = {"status": "FAILED" if fail else "DONE", "exitCode": 1 if fail else 0} if direct else {}
+                    self._post(self._tc(self.TEST, "c4"), stepIdx=5, **kw)
+                    self._post(self._tc(self.TEST, "c5"), stepIdx=4, status="CANCELED")
+                    self._logged(9, self.LINT, 0)
+                    stop_res = self._stop()
+                    rep = build_verification_report(self.cid, self.data)
+                    if fail:
+                        self.assertEqual(stop_res.get("decision"), "continue")
+                        self.assertIsNot(rep["passed"], True)
+                    else:
+                        self.assertEqual(stop_res, {})
+                        self.assertIs(rep["passed"], True)
+
+    def test_G_pair_partial_blocked_and_valid_new_rev_pass_restored_after_rebind(self):
+        """G 组：(1) r1 同批双匿名启动在 r2 收到 c3(带步) 与 c4(无步直给 0)（含旧版单匿名记录升级）绝不认证 r2；(2) r2 已有真实通过时，迟到旧版暂估 unknown 改绑回 r1 后必须恢复 r2 通过。"""
+        for upgrade_single in (False, True):
+            with self.subTest(case="pair_partial", upgrade_single=upgrade_single):
+                self._fresh_case(f"g-pair-{int(upgrade_single)}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._pre(self._tc(self.TEST, None), stepIdx=2)
+                if not upgrade_single:
+                    self._pre(self._tc(self.TEST, None), stepIdx=2)
+                self._edit_at(5, "e5")
+                # c3 带规划步 2 消耗 1 条 r1 匿名记录，c4 无步号直给退出码 0（规划行和结果行尚未落盘）
+                self._post(self._tc(self.TEST, "c3"), stepIdx=2, status="DONE", exitCode=0)
+                self._ev("PostToolUse", toolCall=self._tc(self.TEST, "c4"), status="DONE", exitCode=0)
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [self._tc(self.TEST, "c3"), self._tc(self.TEST, "c4")],
+                        },
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "tool_call_id": "c3", "content": "Command exited with code 0.\n"},
+                        {"step_index": 4, "type": "GENERIC", "status": "DONE", "tool_call_id": "c4", "content": "Command exited with code 0.\n"},
+                    ],
+                )
+                self._ev("PreInvocation", invocationNum=3, initialNumSteps=7, lastUserInput="修复接口")
+                self._logged(9, self.LINT, 0)
+                self.assertEqual(self._stop().get("decision"), "continue")
+                self.assertIsNot(build_verification_report(self.cid, self.data)["passed"], True)
+
+        for mode in ("valid", "valid_running", "valid_running_withstep"):
+            with self.subTest(case=mode):
+                self._fresh_case(f"g-{mode}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1, "e1")
+                self._pre(self._tc(self.TEST, None), stepIdx=3)
+                self._edit_at(5, "e5")
+                # r2 真实重跑通过（seq=2）
+                self._logged(6, self.TEST, 0)
+                if "running" in mode:
+                    self._ev("PostToolUse", toolCall=self._tc(self.TEST, "c3"), status="RUNNING")
+                cb_kw = {"status": "DONE", "exitCode": 0}
+                if "withstep" in mode:
+                    cb_kw["stepIdx"] = 3
+                self._ev("PostToolUse", toolCall=self._tc(self.TEST, "c3"), **cb_kw)
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [self._tc(self.TEST, "c3")],
+                        },
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "tool_call_id": "c3", "content": "Command exited with code 0.\n"},
+                    ],
+                )
+                self._ev("PreInvocation", invocationNum=3, initialNumSteps=7, lastUserInput="修复接口")
+                self._logged(9, self.LINT, 0)
+                self.assertEqual(self._stop(), {})
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_D_multi_delayed_distinct_user_rows_fill_chain_and_rebucket_origin_turn(self):
+        """D 组：连续两轮异文案 USER_INPUT（步 10、20）延迟同时落盘，第一轮缺启动回调但有规划步 4 的失败在步 24 到达后，补齐边界链须精准归回第一轮触发熔断（且不误伤第二轮）。"""
+        for cmd in (self.TEST, self.PLAIN):
+            for is_prior in (True, False):
+                with self.subTest(cmd=cmd, is_prior=is_prior):
+                    self._fresh_case(f"d-{int(cmd == self.TEST)}-{int(is_prior)}")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "第一项", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="第一项")
+                    if is_prior:
+                        self._logged(2, cmd, 1)
+                        self._logged(3, cmd, 2)
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [self._tc(cmd, "old-no-hook")]}],
+                    )
+                    # 第二、三轮异文案均未落盘 USER_INPUT
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=10, lastUserInput="第二项")
+                    if not is_prior:
+                        self._logged(11, cmd, 1)
+                        self._logged(12, cmd, 2)
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=20, lastUserInput="第三项")
+                    self._row(24, 3, "old-no-hook")
+                    self._ev("PostToolUse", toolCall=self._tc(cmd, "old-no-hook"))
+                    # 同时补齐步 10 与步 20 的 USER_INPUT
+                    self._append_jsonl(
+                        self.tp,
+                        [
+                            {"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "第二项", "source": "USER_EXPLICIT"},
+                            {"step_index": 20, "type": "USER_INPUT", "status": "DONE", "content": "第三项", "source": "USER_EXPLICIT"},
+                        ],
+                    )
+                    self._ev("PreInvocation", invocationNum=1, initialNumSteps=25, lastUserInput="第三项")
+                    self._stop()
+                    nxt = self._ev(
+                        "PreToolUse",
+                        toolCall={"id": "next_d21", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                    )
+                    self.assertEqual(nxt["decision"], "force_ask" if is_prior else "allow")
+                    self.assertEqual(bool(self.state()["circuitBreakerTripped"]), is_prior)
+
+    def test_E_upgraded_misbucketed_pass_migrates_to_origin_turn_on_late_failure_correction(self):
+        """E 组：升级前旧版错将步 4 启动、步 15 通过的调用归入第二轮桶；升级后在第四轮更正为失败（无论有无规划行），须按精确启动步或启动序号迁回第一轮桶并双桶重算熔断。"""
+        for with_planner in (False, True):
+            for is_prior in (True, False):
+                with self.subTest(with_planner=with_planner, is_prior=is_prior):
+                    self._fresh_case(f"e-{int(with_planner)}-{int(is_prior)}")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "继续修复接口", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="继续修复接口")
+                    if is_prior:
+                        self._logged(2, self.TEST, 1)
+                        self._logged(3, self.TEST, 2)
+                    tc_old = self._tc(self.TEST, "old-pass")
+                    if with_planner:
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [tc_old]}],
+                        )
+                    self._pre(tc_old, stepIdx=4)
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=10, lastUserInput="继续修复接口")
+                    if not is_prior:
+                        self._logged(11, self.TEST, 1)
+                        self._logged(12, self.TEST, 2)
+                    self._row(15, 0, "old-pass")
+                    self._post(tc_old, stepIdx=4)
+                    # 模拟旧版升级前将 old-pass（无 startStep）错留在第二轮桶
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": "继续修复接口", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=1, initialNumSteps=17, lastUserInput="继续修复接口")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 20, "type": "USER_INPUT", "status": "DONE", "content": "处理文档", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=21, lastUserInput="处理文档")
+                    sess_path = self.data / "sessions" / f"{self.cid}.json"
+                    raw = json.loads(sess_path.read_text(encoding="utf-8"))
+                    old_ek = fingerprint("old-pass")
+                    # 把 old-pass 从第 0 桶人工迁到第 1 桶并去掉 startStep，精确复现旧版 r20 留下的状态
+                    moved = None
+                    for rec in list(raw["priorTurns"][0]["outcomes"]):
+                        if rec.get("ekey") == old_ek:
+                            moved = dict(rec)
+                            moved.pop("startStep", None)
+                            raw["priorTurns"][0]["outcomes"].remove(rec)
+                    self.assertIsNotNone(moved)
+                    raw["priorTurns"][1]["outcomes"].insert(0, moved)
+                    if old_ek in raw["settledCalls"]:
+                        raw["settledCalls"][old_ek].pop("startStep", None)
+                    sess_path.write_text(json.dumps(raw), encoding="utf-8")
+
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 30, "type": "USER_INPUT", "status": "DONE", "content": "继续修复接口", "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=31, lastUserInput="继续修复接口")
+                    self._post(tc_old, stepIdx=15, status="FAILED", exitCode=3)
+                    self._stop()
+                    nxt = self._ev(
+                        "PreToolUse",
+                        toolCall={"id": "next_e21", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                    )
+                    self.assertEqual(nxt["decision"], "force_ask" if is_prior else "allow")
+                    self.assertEqual(bool(self.state()["circuitBreakerTripped"]), is_prior)
+
+
+class TwentySecondRoundAuditRegressionTests(_AuditRegressionBase):
+    """第二十二轮定向收口验收回归测试：覆盖 M 混合命令原偏移、U 旧版缺 fromAnon 跨版本防误认、D/E 分批用户行叠加调用号重启与三态持久化。"""
+
+    LINT, TEST, PLAIN = "npm run lint", "npm test", "python3 scripts/prepare.py"
+
+    def setUp(self):
+        super().setUp()
+        save_config(
+            {
+                "deliveryTestCmd": self.TEST,
+                "requiredChecks": [self.TEST],
+                "circuitBreakerMode": "force_ask",
+                "circuitBreakerThreshold": 3,
+                "maxRetries": 3,
+            },
+            self.data,
+        )
+
+    def _fresh_case(self, tag: str) -> None:
+        self.cid = f"r22-{tag}"
+        self.tp = self.root / f"r22_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            deliveryTestCmd=self.TEST,
+            requiredChecks=[self.TEST],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+            maxRetries=3,
+        )
+
+    def _edit_at(self, step: int, call_id: str | None = None):
+        return self._ev(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": call_id or f"e{step}", "args": {"Path": str(self.workspace / "app.ts")}},
+            stepIdx=step,
+        )
+
+    def _logged(self, step: int, cmd: str, code: int = 0, **kw) -> None:
+        tc = self._tc(cmd, f"c{step}")
+        self._pre(tc, stepIdx=step)
+        self._row(step, code, f"c{step}")
+        self._post(tc, stepIdx=step, **kw)
+
+    def _ev(self, name: str, cur_cwd: Path | None = None, **kw):
+        return process_hook_event(
+            dict(
+                hookEventName=name,
+                conversationId=self.cid,
+                cwd=str(cur_cwd or self.workspace),
+                workspacePaths=[str(self.workspace)],
+                transcriptPath=str(self.tp),
+                **kw,
+            ),
+            self.data,
+        )
+
+    def test_M_mixed_planner_commands_preserve_original_offsets_and_zero_open_leak(self):
+        """M 组：同一规划步穿插 lint 与两次匿名结果步 test（lead/between/tail），正反序与成功/失败互换均须严格保序且 calls 零残留。"""
+        for lint_pos in (4, 5, 6):
+            for reverse in (False, True):
+                for green in (False, True):
+                    with self.subTest(lint_pos=lint_pos, reverse=reverse, green=green):
+                        self._fresh_case(f"m22-{lint_pos}-{int(reverse)}-{int(green)}")
+                        self._append_jsonl(
+                            self.tp,
+                            [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                        )
+                        self._ev("PreInvocation", invocationNum=3, initialNumSteps=0, lastUserInput="修复接口")
+                        self._edit_at(1)
+                        group = {i: (self.LINT if i == lint_pos else self.TEST) for i in (4, 5, 6)}
+                        for i, cmd in group.items():
+                            call = self._tc(cmd, f"c{i}" if cmd == self.LINT else None)
+                            self._pre(call, stepIdx=i)
+                        self._append_jsonl(
+                            self.tp,
+                            [
+                                {
+                                    "step_index": 3,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "tool_calls": [self._tc(c, f"c{i}") for i, c in group.items()],
+                                }
+                            ],
+                        )
+                        test_steps = [i for i, c in group.items() if c == self.TEST]
+                        fail_step = test_steps[0] if green else test_steps[-1]
+                        for i in group:
+                            self._row(i, 1 if i == fail_step else 0, f"c{i}")
+                        order = list(reversed(list(group))) if reverse else list(group)
+                        for i in order:
+                            self._post(self._tc(group[i], f"c{i}"), stepIdx=i)
+                        stop_res = self._stop()
+                        rep = build_verification_report(self.cid, self.data)
+                        st = self.state()
+                        self.assertEqual(st.get("calls"), {})
+                        if green:
+                            self.assertIs(rep["passed"], True)
+                            self.assertEqual(stop_res, {})
+                        else:
+                            self.assertIs(rep["passed"], False)
+                            self.assertEqual(stop_res.get("decision"), "continue")
+
+    def test_U_legacy_settled_without_from_anon_blocks_stepless_cross_revision_pass(self):
+        """U 组：旧版在 r1 消耗唯一匿名启动并结算 c3（settledCalls 缺少 fromAnon）后升级，r2 无步号迟到旧成功 c4 不得认证 r2 或覆写 r2 失败。"""
+        for r2_failed in (False, True):
+            with self.subTest(r2_failed=r2_failed):
+                self._fresh_case(f"u22-{int(r2_failed)}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1)
+                self._pre(self._tc(self.TEST, None), stepIdx=2)
+                self._post(self._tc(self.TEST, "c3"), stepIdx=2, status="DONE", exitCode=0)
+                # 精确模拟旧版 r20/r21 升级后状态：calls 已空且 settledCalls[c3] 缺少 fromAnon 字段
+                sess_path = self.data / "sessions" / f"{self.cid}.json"
+                raw = json.loads(sess_path.read_text(encoding="utf-8"))
+                c3_ek = fingerprint("c3")
+                self.assertIn(c3_ek, raw["settledCalls"])
+                raw["settledCalls"][c3_ek].pop("fromAnon", None)
+                raw["calls"] = {}
+                sess_path.write_text(json.dumps(raw), encoding="utf-8")
+
+                # 修改源码进入 r2（可选先执行一次真实失败的 r2 测试）
+                self._edit_at(5)
+                if r2_failed:
+                    self._logged(6, self.TEST, 1)
+                # 旧批第二条无 PreToolUse、无 stepIdx、无日志的迟到成功到达
+                self._ev("PostToolUse", toolCall=self._tc(self.TEST, "c4"), status="DONE", exitCode=0)
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [self._tc(self.TEST, "c3"), self._tc(self.TEST, "c4")],
+                        },
+                        {"step_index": 3, "type": "GENERIC", "status": "DONE", "tool_call_id": "c3", "content": "Command exited with code 0.\n"},
+                        {"step_index": 4, "type": "GENERIC", "status": "DONE", "tool_call_id": "c4", "content": "Command exited with code 0.\n"},
+                    ],
+                )
+                self._ev("PreInvocation", invocationNum=3, initialNumSteps=7, lastUserInput="修复接口")
+                self._logged(9, self.LINT, 0)
+                stop_res = self._stop()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertEqual(stop_res.get("decision"), "continue")
+                self.assertIs(rep["passed"], False if r2_failed else None)
+
+                # 修复源码进入 r3 并完成真实测试，应正常放行
+                self._edit_at(10)
+                self._logged(11, self.TEST, 0)
+                self.assertEqual(self._stop(), {})
+                self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
+
+    def test_DE_staged_user_rows_with_invocation_restart_keep_pending_boundary_and_turn_isolation(self):
+        """D/E 组：连续多轮异文案用户行分批到达且叠加调用序号重启时，仅补齐已落盘的前序边界并保持当前轮待补，历史失败与当前轮严格隔离。"""
+        A, B, C = "先处理接口响应", "再整理缓存配置", "最后更新服务日志"
+        for hit in (False, True):
+            for first_reader in ("stop", "advance", "restart"):
+                with self.subTest(hit=hit, first_reader=first_reader):
+                    self._fresh_case(f"de22-{int(hit)}-{first_reader}")
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": A, "source": "USER_EXPLICIT"}],
+                    )
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput=A)
+                    tc_old = self._tc(self.TEST, "old-pass")
+                    self._pre(tc_old, stepIdx=4)
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=10, lastUserInput=B)
+                    if hit:
+                        self._logged(11, self.PLAIN, 1)
+                        self._logged(12, self.PLAIN, 2)
+                    tc_mid = self._tc(self.TEST, "middle-pending")
+                    self._pre(tc_mid, stepIdx=13)
+                    self._row(16, 0, "old-pass")
+                    self._post(tc_old, stepIdx=4)
+                    self._ev("PreInvocation", invocationNum=0, initialNumSteps=20, lastUserInput=C)
+                    self._ev("PreInvocation", invocationNum=1, initialNumSteps=21, lastUserInput=C)
+                    if not hit:
+                        self._logged(21, self.PLAIN, 1)
+                        self._logged(22, self.PLAIN, 2)
+                    # 第一批仅落盘 B 轮 USER_INPUT（步 10），C 轮（步 20）尚未落盘
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": B, "source": "USER_EXPLICIT"}],
+                    )
+                    if first_reader == "stop":
+                        self._stop()
+                    else:
+                        self._ev(
+                            "PreInvocation",
+                            invocationNum=(0 if first_reader == "restart" else 2),
+                            initialNumSteps=23,
+                            lastUserInput=C,
+                        )
+                    mid_state = self.state()
+                    mid_bounds = [(b.get("startStep"), b.get("endStep")) for b in mid_state["priorTurns"]]
+                    self.assertEqual(mid_bounds, [(0, 10), (10, None)])
+                    self.assertIsNone(mid_state["turnStartStep"])
+                    self.assertTrue(mid_state["userRowPending"])
+
+                    # 期间更正 old-pass 为失败，应归属 A 轮 (0, 10)
+                    self._post(tc_old, stepIdx=16, status="FAILED", exitCode=3)
+                    # 第二批落盘 C 轮 USER_INPUT（步 20）
+                    self._append_jsonl(
+                        self.tp,
+                        [{"step_index": 20, "type": "USER_INPUT", "status": "DONE", "content": C, "source": "USER_EXPLICIT"}],
+                    )
+                    if first_reader == "advance":
+                        self._ev("PreInvocation", invocationNum=3, initialNumSteps=24, lastUserInput=C)
+                    else:
+                        self._stop()
+                    # B 轮步 13 启动的 middle-pending 在步 25 失败：hit=True 时与步 11/12 合成 3 败锁写；hit=False 时与 C 轮 21/22 隔离放行
+                    self._row(25, 3, "middle-pending")
+                    self._post(tc_mid, stepIdx=13)
+                    self._stop()
+                    nxt = self._ev(
+                        "PreToolUse",
+                        toolCall={"id": "next_de22", "name": "edit_file", "args": {"Path": str(self.workspace / "app.ts")}},
+                    )
+                    final_state = self.state()
+                    final_bounds = [(b.get("startStep"), b.get("endStep")) for b in final_state["priorTurns"]]
+                    self.assertEqual(final_bounds, [(0, 10), (10, 20)])
+                    self.assertEqual(final_state["turnStartStep"], 20)
+                    self.assertFalse(final_state["userRowPending"])
+                    self.assertEqual(nxt["decision"], "force_ask" if hit else "allow")
+
+    def test_DE_staged_restart_followed_by_real_same_text_turn_splits_both_on_stop(self):
+        """D/E 进阶边界：重启局部补齐前序 B 轮后，若 Stop 前同时落盘 C（步 20）与真正新发的同文案 C2（步 23），须先封口 C 再切出 C2。"""
+        A, B, C = "先处理接口响应", "再整理缓存配置", "最后更新服务日志"
+        self._fresh_case("de22-real-split")
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": A, "source": "USER_EXPLICIT"}],
+        )
+        self._ev("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput=A)
+        self._ev("PreInvocation", invocationNum=0, initialNumSteps=10, lastUserInput=B)
+        self._ev("PreInvocation", invocationNum=0, initialNumSteps=20, lastUserInput=C)
+        self._ev("PreInvocation", invocationNum=1, initialNumSteps=21, lastUserInput=C)
+        self._logged(21, self.PLAIN, 1)
+        self._logged(22, self.PLAIN, 2)
+        # 仅补到 B，随后 C 发生真实重启（调用号归 0，且后续步 23 确实产生同文案新用户行）
+        self._append_jsonl(
+            self.tp,
+            [{"step_index": 10, "type": "USER_INPUT", "status": "DONE", "content": B, "source": "USER_EXPLICIT"}],
+        )
+        self._ev("PreInvocation", invocationNum=0, initialNumSteps=23, lastUserInput=C)
+        self._logged(24, self.PLAIN, 3)
+        self._append_jsonl(
+            self.tp,
+            [
+                {"step_index": 20, "type": "USER_INPUT", "status": "DONE", "content": C, "source": "USER_EXPLICIT"},
+                {"step_index": 23, "type": "USER_INPUT", "status": "DONE", "content": C, "source": "USER_EXPLICIT"},
+            ],
+        )
+        self._stop()
+        st = self.state()
+        bounds = [(b.get("startStep"), b.get("endStep")) for b in st["priorTurns"]]
+        self.assertEqual(bounds, [(0, 10), (10, 20), (20, 23)])
+        self.assertEqual(st["turnStartStep"], 23)
+        self.assertEqual(st["turnStartSeq"], 2)
+        self.assertFalse(st["userRowPending"])
+        self.assertFalse(st["turnPendingConfirm"])
+        # C 轮 2 败与 C2 轮 1 败独立隔离，不误触发熔断
+        self.assertFalse(st["circuitBreakerTripped"])
+
+    def test_state_settled_calls_from_anon_tristate_persistence(self):
+        """state.py 持久化 settledCalls.fromAnon 须区分 True / False / 旧版缺失 None，并在类型非法时净化修复。"""
+        self._fresh_case("from-anon-tristate")
+        st = load_session(self.cid, self.data)
+        st["settledCalls"] = {
+            "anon_rec": {"rev": 1, "seq": 1, "ok": True, "key": "k1", "label": "npm test", "members": [], "fromAnon": True},
+            "known_rec": {"rev": 1, "seq": 2, "ok": True, "key": "k1", "label": "npm test", "members": [], "fromAnon": False},
+            "legacy_rec": {"rev": 1, "seq": 3, "ok": True, "key": "k1", "label": "npm test", "members": []},
+            "bad_rec": {"rev": 1, "seq": 4, "ok": True, "key": "k1", "label": "npm test", "members": [], "fromAnon": "yes"},
+        }
+        save_session(st, self.data)
+        loaded = load_session(self.cid, self.data)
+        self.assertIs(loaded["settledCalls"]["anon_rec"].get("fromAnon"), True)
+        self.assertIs(loaded["settledCalls"]["known_rec"].get("fromAnon"), False)
+        self.assertNotIn("fromAnon", loaded["settledCalls"]["legacy_rec"])
+        self.assertNotIn("fromAnon", loaded["settledCalls"]["bad_rec"])
+        self.assertTrue(loaded.get("stateRecovered"))
+
+
+class TwentyThirdRoundAuditRegressionTests(_AuditRegressionBase):
+    """第二十三轮定向收口验收回归测试：覆盖 M 混合命令隐式目录与跨目录缺 Cwd 双端认领、U 缺日志路径跨版本防误认（含 F 正向对照）与 turnPendingMarks.init 序号保留。"""
+
+    LINT, TEST, PREP = "npm run lint", "npm test", "npm run preparecheck"
+
+    def setUp(self):
+        super().setUp()
+        self.beta = self.workspace / "beta"
+        self.beta.mkdir(exist_ok=True)
+        save_config(
+            {
+                "deliveryTestCmd": self.TEST,
+                "requiredChecks": [self.TEST],
+                "circuitBreakerMode": "force_ask",
+                "circuitBreakerThreshold": 3,
+                "maxRetries": 3,
+            },
+            self.data,
+        )
+
+    def _fresh_case(self, tag: str) -> None:
+        self.cid = f"r23-{tag}"
+        self.tp = self.root / f"r23_{tag}.jsonl"
+        self.save(
+            deliveryTestGate=True,
+            deliveryTestCmd=self.TEST,
+            requiredChecks=[self.TEST],
+            circuitBreakerThreshold=3,
+            circuitBreakerMode="force_ask",
+            maxRetries=3,
+        )
+
+    def _ev_tx(self, name: str, *, tx_mode: str = "yes", **kw):
+        payload: dict[str, Any] = dict(
+            hookEventName=name,
+            conversationId=self.cid,
+            cwd=str(self.workspace),
+            workspacePaths=[str(self.workspace)],
+            **kw,
+        )
+        if tx_mode == "yes":
+            payload["transcriptPath"] = str(self.tp)
+        elif tx_mode == "blank":
+            payload["transcriptPath"] = ""
+        elif tx_mode == "none":
+            pass
+        else:
+            raise AssertionError(tx_mode)
+        return process_hook_event(payload, self.data)
+
+    def _tc_dir(self, cmd: str, call_id: str | None = None, folder: Path | None = None) -> dict[str, Any]:
+        args: dict[str, Any] = {"CommandLine": cmd}
+        if folder is not None:
+            args["Cwd"] = str(folder)
+        tc: dict[str, Any] = {"name": "run_command", "args": args}
+        if call_id is not None:
+            tc["id"] = call_id
+        return tc
+
+    def _edit_at(self, step: int) -> None:
+        self._ev_tx(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": f"e{step}", "args": {"Path": str(self.workspace / "app.ts")}},
+            stepIdx=step,
+        )
+
+    def test_M_implicit_planner_cwd_and_cross_dir_no_plan_dirs_preserve_order_and_zero_leak(self):
+        """M 组：覆盖规划行部分省略根目录 Cwd（implicitOne/implicitSecond）及跨目录全省略规划 Cwd（noDirsShared/noDirsLatest），逆序回调严守启动序、不覆写后续重跑且零残留。"""
+        cases = (
+            ("implicitOne", (5,), (5, 8), False, False, False),
+            ("implicitSecond", (8,), (5, 8), True, False, True),
+            ("noDirsShared", (5, 6, 8), (5, 6, 8), False, False, False),
+            ("noDirsLatest", (5, 6, 8), (5, 6, 8), False, True, False),
+        )
+        cmds = {4: self.LINT, 5: self.TEST, 6: self.TEST, 7: self.PREP, 8: self.TEST}
+        for name, missing, same, green, rerun, expect_pass in cases:
+            with self.subTest(case=name):
+                self._fresh_case(f"m23-{name}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev_tx("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1)
+                for i, c in cmds.items():
+                    folder = self.beta if i == 6 else self.workspace
+                    call = self._tc_dir(c, None if c == self.TEST else f"c{i}", folder)
+                    self._ev_tx("PreToolUse", toolCall=call, stepIdx=(3 if i in same else i))
+                self._append_jsonl(
+                    self.tp,
+                    [
+                        {
+                            "step_index": 3,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [
+                                self._tc_dir(c, f"c{i}", None if i in missing else (self.beta if i == 6 else self.workspace))
+                                for i, c in cmds.items()
+                            ],
+                        }
+                    ],
+                )
+                for i in cmds:
+                    code = int(i == (5 if green else 8) and not rerun)
+                    self._row(i, code, f"c{i}")
+                if rerun:
+                    tc9 = self._tc_dir(self.TEST, "c9", self.workspace)
+                    self._ev_tx("PreToolUse", toolCall=tc9, stepIdx=9)
+                    self._row(9, 1, "c9")
+                    self._ev_tx("PostToolUse", toolCall=tc9, stepIdx=9)
+                for i in reversed(list(cmds)):
+                    folder = self.beta if i == 6 else self.workspace
+                    self._ev_tx("PostToolUse", toolCall=self._tc_dir(cmds[i], f"c{i}", folder), stepIdx=i)
+                stop_res = self._ev_tx("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+                st = self.state()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertEqual(st.get("calls"), {})
+                self.assertEqual(st.get("pendingReconciles"), [])
+                if expect_pass:
+                    self.assertIs(rep["passed"], True)
+                    self.assertEqual(stop_res, {})
+                else:
+                    self.assertIs(rep["passed"], False)
+                    self.assertEqual(stop_res.get("decision"), "continue")
+
+    def test_U_legacy_settled_missing_from_anon_with_omitted_or_blank_transcript_path_blocks_cross_rev_and_allows_fresh(self):
+        """U/F 组：旧版缺 fromAnon 升级后，单条回调省略或置空 transcriptPath（含 RUNNING 混合）仍须暂缓待对账，阻断跨版本误认证且保留新版真实通过。"""
+        cases = (
+            ("lost", False, "none", False, "none", False),
+            ("failed", True, "none", False, "none", False),
+            ("blank", True, "blank", False, "blank", False),
+            ("runningLost", True, "none", True, "none", False),
+            ("runningMixed", True, "none", True, "yes", False),
+            ("freshLegacyMissing", False, "none", False, "none", True),
+        )
+        for name, r2_failed, tx_mode, with_running, first_tx, is_fresh in cases:
+            with self.subTest(case=name):
+                self._fresh_case(f"u23-{name}")
+                self._append_jsonl(
+                    self.tp,
+                    [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "修复接口", "source": "USER_EXPLICIT"}],
+                )
+                self._ev_tx("PreInvocation", invocationNum=1, initialNumSteps=1, lastUserInput="修复接口")
+                self._edit_at(1)
+                if is_fresh:
+                    tc3 = self._tc_dir(self.TEST, "c3")
+                    self._ev_tx("PreToolUse", toolCall=tc3, stepIdx=3)
+                    self._row(3, 0, "c3")
+                    self._ev_tx("PostToolUse", toolCall=tc3, stepIdx=3, status="DONE", exitCode=0)
+                else:
+                    self._ev_tx("PreToolUse", toolCall=self._tc_dir(self.TEST, None), stepIdx=2)
+                    self._ev_tx("PostToolUse", toolCall=self._tc_dir(self.TEST, "c3"), stepIdx=2, status="DONE", exitCode=0)
+                # 精确模拟旧版 r20/r21 状态：settledCalls[c3] 缺少 fromAnon 且 calls 为空
+                sess_path = self.data / "sessions" / f"{self.cid}.json"
+                raw = json.loads(sess_path.read_text(encoding="utf-8"))
+                c3_ek = fingerprint("c3")
+                self.assertIn(c3_ek, raw["settledCalls"])
+                raw["settledCalls"][c3_ek].pop("fromAnon", None)
+                raw["calls"] = {}
+                sess_path.write_text(json.dumps(raw), encoding="utf-8")
+
+                self._edit_at(5)
+                if r2_failed:
+                    tc6 = self._tc_dir(self.TEST, "c6")
+                    self._ev_tx("PreToolUse", toolCall=tc6, stepIdx=6)
+                    self._ev_tx("PostToolUse", toolCall=tc6, stepIdx=6, status="FAILED", exitCode=1)
+
+                reply_id = "c6" if is_fresh else "c4"
+                if with_running:
+                    self._ev_tx("PostToolUse", tx_mode=first_tx, toolCall=self._tc_dir(self.TEST, reply_id), status="RUNNING")
+                self._ev_tx("PostToolUse", tx_mode=tx_mode, toolCall=self._tc_dir(self.TEST, reply_id), status="DONE", exitCode=0)
+
+                if is_fresh:
+                    self._row(6, 0, "c6")
+                else:
+                    self._append_jsonl(
+                        self.tp,
+                        [
+                            {
+                                "step_index": 2,
+                                "type": "PLANNER_RESPONSE",
+                                "status": "DONE",
+                                "tool_calls": [self._tc_dir(self.TEST, "c3"), self._tc_dir(self.TEST, "c4")],
+                            }
+                        ],
+                    )
+                    self._row(3, 0, "c3")
+                    self._row(4, 0, "c4")
+                    if r2_failed:
+                        self._row(6, 1, "c6")
+                self._ev_tx("PreInvocation", invocationNum=3, initialNumSteps=7, lastUserInput="修复接口")
+                tc8 = self._tc_dir(self.LINT, "c8")
+                self._ev_tx("PreToolUse", toolCall=tc8, stepIdx=8)
+                self._row(8, 0, "c8")
+                self._ev_tx("PostToolUse", toolCall=tc8, stepIdx=8)
+                stop_res = self._ev_tx("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+                st = self.state()
+                rep = build_verification_report(self.cid, self.data)
+                self.assertEqual(st.get("calls"), {})
+                self.assertEqual(st.get("pendingReconciles"), [])
+                if is_fresh:
+                    self.assertIs(rep["passed"], True)
+                    self.assertEqual(stop_res, {})
+                else:
+                    self.assertIs(rep["passed"], False if r2_failed else None)
+                    self.assertEqual(stop_res.get("decision"), "continue")
