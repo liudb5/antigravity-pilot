@@ -305,8 +305,8 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             check["name"] = command_label(check["name"])
             # 净化延迟对账可选元数据（类型非法时仅剔除辅助键，避免误判会话损坏）
             for int_key in ("pendingStep", "pendingMinStep", "pendingRevision",
-                            "pendingLaunchFloor", "pendingSeq", "seq"):
-                if int_key in check and type(check[int_key]) is not int:
+                            "pendingLaunchFloor", "pendingSeq", "seq", "sub"):
+                if int_key in check and (type(check[int_key]) is not int or (int_key == "sub" and check[int_key] < 0)):
                     del check[int_key]
             for str_key in ("pendingCallId", "pendingCmdHash"):
                 if str_key in check and not isinstance(check[str_key], str):
@@ -370,6 +370,11 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                         entry["step"] = v["step"]
                     else:
                         session["stateRecovered"] = True
+                if "startStep" in v:
+                    if type(v["startStep"]) is int:
+                        entry["startStep"] = v["startStep"]
+                    else:
+                        session["stateRecovered"] = True
                 if "cmdHash" in v:
                     if isinstance(v["cmdHash"], str) and len(v["cmdHash"]) <= 64:
                         if v["cmdHash"]:
@@ -386,6 +391,23 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                     if type(v["anon"]) is bool:
                         if v["anon"]:
                             entry["anon"] = True
+                    else:
+                        session["stateRecovered"] = True
+                if "unverifiedRev" in v:
+                    if type(v["unverifiedRev"]) is bool:
+                        if v["unverifiedRev"]:
+                            entry["unverifiedRev"] = True
+                    else:
+                        session["stateRecovered"] = True
+                if "fromAnon" in v:
+                    if type(v["fromAnon"]) is bool:
+                        entry["fromAnon"] = v["fromAnon"]
+                    else:
+                        session["stateRecovered"] = True
+                if "sub" in v:
+                    if type(v["sub"]) is int and v["sub"] >= 0:
+                        if v["sub"] > 0:
+                            entry["sub"] = v["sub"]
                     else:
                         session["stateRecovered"] = True
                 clean_calls[k] = entry
@@ -456,6 +478,11 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                         entry["step"] = v["step"]
                     else:
                         session["stateRecovered"] = True
+                if "startStep" in v:
+                    if type(v["startStep"]) is int:
+                        entry["startStep"] = v["startStep"]
+                    else:
+                        session["stateRecovered"] = True
                 if "anon" in v:
                     if type(v["anon"]) is bool:
                         if v["anon"]:
@@ -474,6 +501,17 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                             entry["cmdHash"] = v["cmdHash"]
                     else:
                         session["stateRecovered"] = True
+                if "fromAnon" in v:
+                    if type(v["fromAnon"]) is bool:
+                        entry["fromAnon"] = v["fromAnon"]
+                    else:
+                        session["stateRecovered"] = True
+                if "sub" in v:
+                    if type(v["sub"]) is int and v["sub"] >= 0:
+                        if v["sub"] > 0:
+                            entry["sub"] = v["sub"]
+                    else:
+                        session["stateRecovered"] = True
                 clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -487,7 +525,14 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
         for k, v in list(raw_chain_passes.items())[-MAX_CHAIN_PASSES:]:
             if (isinstance(k, str) and k and isinstance(v, dict)
                     and type(v.get("rev")) is int and type(v.get("seq")) is int):
-                clean_chain_passes[k] = {"rev": v["rev"], "seq": v["seq"]}
+                cp_item: dict[str, int] = {"rev": v["rev"], "seq": v["seq"]}
+                if "sub" in v:
+                    if type(v["sub"]) is int and v["sub"] >= 0:
+                        if v["sub"] > 0:
+                            cp_item["sub"] = v["sub"]
+                    else:
+                        session["stateRecovered"] = True
+                clean_chain_passes[k] = cp_item
             else:
                 session["stateRecovered"] = True
         session["chainPasses"] = clean_chain_passes
@@ -909,7 +954,7 @@ def cleanup_old_sessions(
     return removed
 
 
-_QUEUE_INT_FIELDS = ("step", "minStep", "launchFloor")
+_QUEUE_INT_FIELDS = ("step", "startStep", "minStep", "launchFloor")
 _QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64, "dirFp": 64}
 
 
@@ -955,6 +1000,12 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                     item["unverifiedLaunch"] = True
             else:
                 session["stateRecovered"] = True
+        if "sub" in raw:
+            if type(raw.get("sub")) is int and raw["sub"] >= 0:
+                if raw["sub"] > 0:
+                    item["sub"] = raw["sub"]
+            else:
+                session["stateRecovered"] = True
         if "step" in item or "callId" in item or "cmdHash" in item:
             queue.append(item)
         else:
@@ -981,7 +1032,7 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 item["members"] = members
             queue.append(item)
         clear_pending_meta(check)
-    queue.sort(key=lambda it: it["seq"])
+    queue.sort(key=lambda it: (it["seq"], int(it.get("sub") or 0)))
     session["pendingReconciles"] = queue[-MAX_PENDING_RECONCILES:]
     raw_claimed = session.get("claimedSteps") or []
     clean_claimed = [s for s in raw_claimed if type(s) is int]
@@ -1011,6 +1062,11 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                         item_out["step"] = rec["step"]
                     else:
                         session["stateRecovered"] = True
+                if "startStep" in rec:
+                    if type(rec["startStep"]) is int:
+                        item_out["startStep"] = rec["startStep"]
+                    else:
+                        session["stateRecovered"] = True
                 if "ekey" in rec:
                     if isinstance(rec["ekey"], str) and rec["ekey"]:
                         item_out["ekey"] = rec["ekey"][:64]
@@ -1033,10 +1089,16 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                             item_out["dirFp"] = rec["dirFp"]
                     else:
                         session["stateRecovered"] = True
+                if "sub" in rec:
+                    if type(rec["sub"]) is int and rec["sub"] >= 0:
+                        if rec["sub"] > 0:
+                            item_out["sub"] = rec["sub"]
+                    else:
+                        session["stateRecovered"] = True
                 cleaned.append(item_out)
             else:
                 session["stateRecovered"] = True
-        cleaned.sort(key=lambda it: it["seq"])
+        cleaned.sort(key=lambda it: (it["seq"], int(it.get("sub") or 0)))
         return cleaned[-cap:]
 
     session["outcomeLog"] = _clean_outcome_list(session.get("outcomeLog") if "outcomeLog" in session else [], 64)
@@ -1108,6 +1170,11 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 }
                 if has_step:
                     p_item["step"] = step_val
+                if "startStep" in rec:
+                    if type(rec["startStep"]) is int:
+                        p_item["startStep"] = rec["startStep"]
+                    else:
+                        session["stateRecovered"] = True
                 if has_cid:
                     p_item["callId"] = cid_val
                 if "eventKey" in rec:
@@ -1180,6 +1247,12 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                     ev_item["anon"] = True
             else:
                 session["stateRecovered"] = True
+        if "sub" in rec:
+            if type(rec["sub"]) is int and rec["sub"] >= 0:
+                if rec["sub"] > 0:
+                    ev_item["sub"] = rec["sub"]
+            else:
+                session["stateRecovered"] = True
         clean_evidence.append(ev_item)
         # 跨版本升级兼容：旧版 evidenceLog 中已取消且带 ekey 的调用在加载时同步补入 cancelledCalls 与 cancelledEntries，
         # 避免升级后账本淘汰该取消记录时迟到 DONE/0 重新复活
@@ -1239,13 +1312,21 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                             fl_item["members"] = [mk[:64] for mk in raw_fm[:32]]
                     else:
                         session["stateRecovered"] = True
+                if "sub" in fv:
+                    if type(fv["sub"]) is int and fv["sub"] >= 0:
+                        if fv["sub"] > 0:
+                            fl_item["sub"] = fv["sub"]
+                    else:
+                        session["stateRecovered"] = True
                 clean_floor[fk] = fl_item
             else:
                 session["stateRecovered"] = True
     else:
         session["stateRecovered"] = True
     if len(clean_floor) > MAX_EVIDENCE_FLOOR:
-        clean_floor = dict(sorted(clean_floor.items(), key=lambda kv: (kv[1]["rev"], kv[1]["seq"]))[-MAX_EVIDENCE_FLOOR:])
+        clean_floor = dict(
+            sorted(clean_floor.items(), key=lambda kv: (kv[1]["rev"], kv[1]["seq"], int(kv[1].get("sub") or 0)))[-MAX_EVIDENCE_FLOOR:]
+        )
         session["evidenceTruncated"] = True
     session["evidenceFloor"] = clean_floor
     for map_key in ("revisionSteps", "revisionEditSteps"):

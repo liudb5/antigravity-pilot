@@ -28,6 +28,10 @@ NOT_EXECUTED_STATUSES = frozenset({
     "BLOCKED",
     "ABORTED",
 })
+_NOT_EXEC_RAW_RE = re.compile(
+    r"\b(?:CANCELLED|CANCELED|REJECTED|DENIED|SKIPPED|BLOCKED|ABORTED)\b",
+    re.IGNORECASE,
+)
 # 不得作为普通命令结果行的日志记录类型（SYSTEM_MESSAGE 仅用于按任务 ID 匹配后台完成通知）
 _NON_RESULT_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL", "SYSTEM_MESSAGE"})
 _BRAIN_SUBDIRS: tuple[str, ...] = (
@@ -331,10 +335,18 @@ def lookup_evidence(
     exclude_steps 为已被其他调用认领的步号，规划偏移匹配时一律跳过。
     当宿主既未提供 stepIdx 且日志又无匹配的 tool_call_id 时，无法确认归属，一律返回空并保持 unknown。
     """
+    loaded = _read_tail_chunk(path, TAIL_READ_BYTES)
+    if loaded is None:
+        return "", None, None
+    raw_text, drop_first = loaded
+    has_any_not_exec = bool(_NOT_EXEC_RAW_RE.search(raw_text))
+
     bg_results: dict[str, tuple[int | None, str]] = {}
     scanned: list[dict[str, Any]] = []
     deferred_hit: tuple[dict[str, Any], int | None] | None = None
-    for rec in _iter_tail_records(path):
+    first_terminal: tuple[str, int | None, int | None] | None = None
+    terminal_match_step: int | None = None
+    for rec in _iter_jsonl_dicts(raw_text, drop_first_partial=drop_first, reverse=True):
         rec_type = str(rec.get("type", "")).upper()
         if rec_type == "SYSTEM_MESSAGE":
             sys_content = str(rec.get("content") or "")
@@ -347,27 +359,55 @@ def lookup_evidence(
                 )
             # SYSTEM_MESSAGE 仅用于按任务 ID 匹配后台完成通知，绝不作为普通命令结果行候选
             continue
-        if step is not None and cmd_hash and deferred_hit is None:
+        if step is not None and cmd_hash and deferred_hit is None and first_terminal is None:
             scanned.append(rec)
-        if deferred_hit is not None or rec_type in _NON_RESULT_TYPES:
+        if rec_type in _NON_RESULT_TYPES:
             continue
         actual_id = rec.get("tool_call_id") or rec.get("toolCallId")
+        rec_step = rec.get("step_index")
+        rec_step_int = rec_step if type(rec_step) is int else None
+        rec_status = str(rec.get("status") or "").upper()
+
+        # 已命中普通终态或 RUNNING 后，仍继续扫描尾部以确认同调用更早是否已落盘未执行取消终态
+        if first_terminal is not None or deferred_hit is not None:
+            if rec_status in NOT_EXECUTED_STATUSES:
+                same_call = False
+                if call_id:
+                    if actual_id:
+                        same_call = actual_id == call_id
+                    elif terminal_match_step is not None and rec_step_int == terminal_match_step:
+                        same_call = True
+                elif terminal_match_step is not None and rec_step_int == terminal_match_step:
+                    same_call = True
+                if same_call:
+                    err, code = _extract_result_from_record(rec, bg_results)
+                    return err, code, rec_step_int
+            continue
+
         if actual_id and call_id:
             if actual_id != call_id:
                 continue
-        elif step is None or rec.get("step_index") != step:
+        elif step is None or rec_step != step:
             continue
-        rec_step = rec.get("step_index")
-        matched_step = rec_step if type(rec_step) is int else None
         err, code = _extract_result_from_record(rec, bg_results)
-        # 若命中后台任务 RUNNING 行但暂未在更晚位置见到完成通知，继续扫完尾部以防完成通知先于 RUNNING 落盘
-        if not err and code is None and str(rec.get("status") or "").upper() in (
+        # 未执行/取消终态优先级最高，命中即返回
+        if rec_status in NOT_EXECUTED_STATUSES:
+            return err, code, rec_step_int
+        # 若命中后台任务 RUNNING 行但暂未在更晚位置见到完成通知，继续扫完尾部以防完成通知或取消行先于 RUNNING 落盘
+        if not err and code is None and rec_status in (
             "RUNNING", "PENDING", "QUEUED", "IN_PROGRESS"
         ):
-            deferred_hit = (rec, matched_step)
+            deferred_hit = (rec, rec_step_int)
+            terminal_match_step = rec_step_int
             continue
-        return err, code, matched_step
+        # 尾部不含任何未执行状态字样（或本身已为明确失败）时保持惰性早停，避免多余 JSON 解析
+        if not has_any_not_exec or err:
+            return err, code, rec_step_int
+        first_terminal = (err, code, rec_step_int)
+        terminal_match_step = rec_step_int
 
+    if first_terminal is not None:
+        return first_terminal
     if deferred_hit is not None:
         return (*_extract_result_from_record(deferred_hit[0], bg_results), deferred_hit[1])
 
@@ -382,9 +422,16 @@ def lookup_evidence(
         idx = rec.get("step_index")
         if type(idx) is not int:
             continue
+        rec_type = str(rec.get("type", "")).upper()
+        rec_status = str(rec.get("status") or "").upper()
         if idx not in by_step:
             by_step[idx] = rec
-        if idx == step and str(rec.get("type", "")).upper() == "PLANNER_RESPONSE":
+        elif rec_type not in _NON_RESULT_TYPES and rec_status in NOT_EXECUTED_STATUSES:
+            # 同一步号若更早落盘过未执行取消行，优先保留取消终态不被后追加的矛盾成功覆盖
+            rec_cid = rec.get("tool_call_id") or rec.get("toolCallId")
+            if not (rec_cid and call_id and rec_cid != call_id):
+                by_step[idx] = rec
+        if idx == step and rec_type == "PLANNER_RESPONSE":
             planner_rec = rec
 
     if planner_rec is None:
@@ -637,7 +684,7 @@ def lookup_planner_step_bounds(
     cmd_hash: str = "",
 ) -> tuple[int | None, int | None]:
     """双向关联 PLANNER_RESPONSE 规划步号与结果步号，返回 (规划步号, 结果步号上界/精确结果步号)。"""
-    if not path or type(step) is not int:
+    if not path or (type(step) is not int and not call_id):
         return None, None
     for rec in _iter_tail_records(path):
         if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
@@ -650,6 +697,8 @@ def lookup_planner_step_bounds(
             for idx_off, tc in enumerate(tool_calls):
                 if isinstance(tc, dict) and str(tc.get("id") or "").strip() == call_id:
                     return p_step, p_step + 1 + idx_off
+        if type(step) is not int:
+            continue
         if p_step == step:
             if cmd_hash:
                 offset = _match_planner_tool_offset(rec, cmd_hash)
@@ -670,6 +719,370 @@ def lookup_planner_step_bounds(
                         continue
                 return p_step, step
     return None, None
+
+
+def inspect_call_in_transcript(path: Path | None, call_id: str) -> dict[str, Any]:
+    """按精确 tool_call_id 单次尾读 transcript，还原规划步、结果步、规划目录、前排同批兄弟及取消终态。"""
+    info: dict[str, Any] = {
+        "plannerStep": None,
+        "plannedResultStep": None,
+        "actualResultStep": None,
+        "plannedCwd": "",
+        "earlierSiblingIds": [],
+        "notExecuted": False,
+        "notExecutedStep": None,
+    }
+    cid = str(call_id or "").strip()
+    if not path or not cid:
+        return info
+
+    def _tc_cmd_and_cwd(tc: dict[str, Any]) -> tuple[str, str]:
+        args = tc.get("args")
+        if not isinstance(args, dict):
+            return "", ""
+        raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+        decoded_cmd = _decode_planner_cmd(raw_cmd)
+        cmd_fp = fingerprint(decoded_cmd) if decoded_cmd else ""
+        cwd_out = ""
+        for cwd_k in ("Cwd", "cwd", "WorkingDirectory", "workingDirectory"):
+            raw_cwd = args.get(cwd_k)
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                cwd_out = _decode_planner_cmd(raw_cwd)
+                break
+        return cmd_fp, cwd_out
+
+    anon_not_exec_steps: set[int] = set()
+    planned_slot_steps: list[int] = []
+    planned_ids: list[str] = []
+    exact_id_result_steps: dict[int, str] = {}
+    exact_ids_with_result: set[str] = set()
+    for rec in _iter_tail_records(path):
+        rec_type = str(rec.get("type") or "").upper()
+        if rec_type == "PLANNER_RESPONSE":
+            if info["plannerStep"] is not None:
+                continue
+            p_step = rec.get("step_index")
+            tool_calls = rec.get("tool_calls")
+            if type(p_step) is not int or not isinstance(tool_calls, list):
+                continue
+            for idx_off, tc in enumerate(tool_calls):
+                if isinstance(tc, dict) and str(tc.get("id") or "").strip() == cid:
+                    info["plannerStep"] = p_step
+                    info["plannedResultStep"] = p_step + 1 + idx_off
+                    planned_slot_steps = [p_step + 1 + off for off in range(len(tool_calls))]
+                    planned_ids = [
+                        str(t.get("id") or "").strip()
+                        for t in tool_calls
+                        if isinstance(t, dict) and str(t.get("id") or "").strip()
+                    ]
+                    own_cmd_fp, own_cwd = _tc_cmd_and_cwd(tc)
+                    info["plannedCwd"] = own_cwd
+                    earlier_sibs: list[str] = []
+                    if own_cmd_fp:
+                        for prev_tc in tool_calls[:idx_off]:
+                            if not isinstance(prev_tc, dict):
+                                continue
+                            prev_id = str(prev_tc.get("id") or "").strip()
+                            if not prev_id or prev_id == cid:
+                                continue
+                            prev_cmd_fp, prev_cwd = _tc_cmd_and_cwd(prev_tc)
+                            if prev_cmd_fp == own_cmd_fp and (
+                                not prev_cwd or not own_cwd or prev_cwd == own_cwd
+                            ):
+                                earlier_sibs.append(prev_id)
+                    info["earlierSiblingIds"] = earlier_sibs
+                    break
+            continue
+        if rec_type in _NON_RESULT_TYPES:
+            continue
+        actual_id = str(rec.get("tool_call_id") or rec.get("toolCallId") or "").strip()
+        r_step = rec.get("step_index")
+        r_step_int = r_step if type(r_step) is int else None
+        r_status = str(rec.get("status") or "").upper()
+        if not actual_id:
+            # 记录无 tool_call_id 的未执行结果步，待关联到无冲突归属的规划槽位时核验（有异 ID 的行绝不计入）
+            if r_step_int is not None and r_status in NOT_EXECUTED_STATUSES:
+                anon_not_exec_steps.add(r_step_int)
+            continue
+        exact_ids_with_result.add(actual_id)
+        if r_step_int is not None and r_status not in NOT_EXECUTED_STATUSES:
+            exact_id_result_steps[r_step_int] = actual_id
+        if actual_id != cid:
+            continue
+        if info["actualResultStep"] is None and r_step_int is not None:
+            info["actualResultStep"] = r_step_int
+        if r_status in NOT_EXECUTED_STATUSES:
+            info["notExecuted"] = True
+            if info["notExecutedStep"] is None and r_step_int is not None:
+                info["notExecutedStep"] = r_step_int
+    if not info["notExecuted"] and anon_not_exec_steps:
+        actual_r = info.get("actualResultStep")
+        planned_r = info.get("plannedResultStep")
+        if type(actual_r) is int:
+            # 该精确 ID 已有明确非取消结果行时，仅当同一步号同时落盘匿名取消行（矛盾日志）才判取消；
+            # 绝不因实际结果步与规划偏移互换而将另一位置的匿名取消行误扣到本调用。
+            if actual_r in anon_not_exec_steps:
+                info["notExecuted"] = True
+                info["notExecutedStep"] = actual_r
+        elif type(planned_r) is int:
+            # 该精确 ID 无独立结果行：若规划结果步未被其他精确 ID 占用且落盘匿名取消，直接判取消；
+            # 若批次结果步互换，扣除已被其他精确 ID 明确占用的槽位后，剩余全部空槽均为匿名取消且数量与未落盘 ID 一致时同样判取消。
+            if planned_r in anon_not_exec_steps and planned_r not in exact_id_result_steps:
+                info["notExecuted"] = True
+                info["notExecutedStep"] = planned_r
+            elif planned_slot_steps and planned_ids:
+                unclaimed_slots = [s for s in planned_slot_steps if s not in exact_id_result_steps]
+                unmatched_ids = [pid for pid in planned_ids if pid not in exact_ids_with_result]
+                if (
+                    unclaimed_slots
+                    and len(unclaimed_slots) == len(unmatched_ids)
+                    and cid in unmatched_ids
+                    and all(s in anon_not_exec_steps for s in unclaimed_slots)
+                ):
+                    info["notExecuted"] = True
+                    info["notExecutedStep"] = min(unclaimed_slots)
+    return info
+
+
+def has_not_executed_in_transcript(
+    path: Path | None,
+    *,
+    call_id: str = "",
+    step: int | None = None,
+    planner_step: int | None = None,
+    cmd_hash: str = "",
+) -> tuple[bool, int | None]:
+    """核验 transcript 尾部窗口中目标调用是否已明确落盘为未执行/取消终态，返回 (是否已取消, 取消步号)。"""
+    if not path:
+        return False, None
+    cid = str(call_id or "").strip()
+    if cid:
+        info = inspect_call_in_transcript(path, cid)
+        return bool(info["notExecuted"]), info["notExecutedStep"]
+    if type(step) is not int and type(planner_step) is not int:
+        return False, None
+    planners: dict[int, list[Any]] = {}
+    not_exec_cids: dict[str, int | None] = {}
+    not_exec_steps: set[int] = set()
+    for rec in _iter_tail_records(path):
+        rec_type = str(rec.get("type") or "").upper()
+        r_step = rec.get("step_index")
+        r_step_int = r_step if type(r_step) is int else None
+        if rec_type == "PLANNER_RESPONSE":
+            tool_calls = rec.get("tool_calls")
+            if r_step_int is not None and isinstance(tool_calls, list) and r_step_int not in planners:
+                planners[r_step_int] = tool_calls
+            continue
+        if rec_type in _NON_RESULT_TYPES:
+            continue
+        r_status = str(rec.get("status") or "").upper()
+        if r_status in NOT_EXECUTED_STATUSES:
+            r_cid = str(rec.get("tool_call_id") or rec.get("toolCallId") or "").strip()
+            if r_cid and r_cid not in not_exec_cids:
+                not_exec_cids[r_cid] = r_step_int
+            if r_step_int is not None:
+                not_exec_steps.add(r_step_int)
+    # 精确结果步号（非规划步）直接存在未执行行
+    if type(step) is int and step not in planners and step in not_exec_steps:
+        return True, step
+    # 规划步号下，若匹配 cmd_hash 的所有规划调用全部已在日志中落盘为未执行，则该批次已全部取消
+    target_p = planner_step if (type(planner_step) is int and planner_step in planners) else (
+        step if (type(step) is int and step in planners) else None
+    )
+    if target_p is not None and cmd_hash:
+        matched_tcs: list[tuple[str, int]] = []
+        for idx_off, tc in enumerate(planners[target_p]):
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "").strip().lower()
+            if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+            decoded = _decode_planner_cmd(raw_cmd)
+            if not decoded or fingerprint(decoded) != cmd_hash:
+                continue
+            matched_tcs.append((str(tc.get("id") or "").strip(), target_p + 1 + idx_off))
+        if matched_tcs and all(
+            (tc_id and tc_id in not_exec_cids) or (r_step in not_exec_steps)
+            for tc_id, r_step in matched_tcs
+        ):
+            return True, target_p
+    return False, None
+
+
+def lookup_planner_step_calls(
+    path: Path | None,
+    step: int | None,
+    *,
+    cmd_hash: str,
+    dir_fp_resolver: Any = None,
+    include_offsets: bool = False,
+) -> tuple[bool, list[tuple[Any, ...]]]:
+    """查找指定步号关联的 PLANNER_RESPONSE 中匹配 cmd_hash 的规划调用列表。
+
+    返回 (是否精确结果步偏移命中, 按规划顺序排列的 [(tool_call_id, dir_fp), ...])；
+    当 include_offsets=True 时，每项附带该调用在原始 tool_calls 中的 0-based 下标 (tool_call_id, dir_fp, orig_idx)。
+    """
+    if not path or type(step) is not int or not cmd_hash:
+        return False, []
+
+    def _tc_dir_fp(args: dict[str, Any]) -> str:
+        if not callable(dir_fp_resolver):
+            return ""
+        for cwd_k in ("Cwd", "cwd", "WorkingDirectory", "workingDirectory"):
+            raw_cwd = args.get(cwd_k)
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                return str(dir_fp_resolver(_decode_planner_cmd(raw_cwd)) or "")
+        return ""
+
+    for rec in _iter_tail_records(path):
+        if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
+            continue
+        p_step = rec.get("step_index")
+        tool_calls = rec.get("tool_calls")
+        if type(p_step) is not int or not isinstance(tool_calls, list) or not tool_calls:
+            continue
+        if p_step == step:
+            out: list[tuple[Any, ...]] = []
+            for idx_off, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "").strip().lower()
+                if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                    continue
+                args = tc.get("args")
+                if not isinstance(args, dict):
+                    continue
+                raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+                decoded = _decode_planner_cmd(raw_cmd)
+                if not decoded or fingerprint(decoded) != cmd_hash:
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                if not tc_id:
+                    continue
+                dfp = _tc_dir_fp(args)
+                out.append((tc_id, dfp, idx_off) if include_offsets else (tc_id, dfp))
+            return False, out
+        offset = step - p_step - 1
+        if 0 <= offset < len(tool_calls):
+            tc = tool_calls[offset]
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "").strip().lower()
+            if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+            decoded = _decode_planner_cmd(raw_cmd)
+            if not decoded or fingerprint(decoded) != cmd_hash:
+                continue
+            tc_id = str(tc.get("id") or "").strip()
+            if not tc_id:
+                continue
+            dfp = _tc_dir_fp(args)
+            return True, [(tc_id, dfp, offset) if include_offsets else (tc_id, dfp)]
+    return False, []
+
+
+def lookup_planner_launch_call_id(
+    path: Path | None,
+    step: int | None,
+    *,
+    cmd_hash: str,
+    exec_dir_fp: str = "",
+    dir_fp_resolver: Any = None,
+    known_ekeys: frozenset[str] | set[str] = frozenset(),
+) -> tuple[str, bool]:
+    """在 PreToolUse 省略 toolCall.id 时，从已落盘 PLANNER_RESPONSE 按命令指纹、目录与规划顺序还原未登记调用 ID。
+
+    返回 (还原出的 tool_call_id, 是否全部兼容规划调用均已登记)。
+    """
+    if not path or type(step) is not int or not cmd_hash:
+        return "", False
+
+    def _tc_dir_fp(args: dict[str, Any]) -> str:
+        if not callable(dir_fp_resolver):
+            return ""
+        for cwd_k in ("Cwd", "cwd", "WorkingDirectory", "workingDirectory"):
+            raw_cwd = args.get(cwd_k)
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                return str(dir_fp_resolver(_decode_planner_cmd(raw_cwd)) or "")
+        return ""
+
+    def _dir_ok(a: str, b: str) -> bool:
+        return not (a and b and a != b)
+
+    for rec in _iter_tail_records(path):
+        if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
+            continue
+        p_step = rec.get("step_index")
+        tool_calls = rec.get("tool_calls")
+        if type(p_step) is not int or not isinstance(tool_calls, list) or not tool_calls:
+            continue
+        if p_step == step:
+            compat_all: list[tuple[str, str]] = []
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "").strip().lower()
+                if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                    continue
+                args = tc.get("args")
+                if not isinstance(args, dict):
+                    continue
+                raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+                decoded = _decode_planner_cmd(raw_cmd)
+                if not decoded or fingerprint(decoded) != cmd_hash:
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                if not tc_id:
+                    continue
+                tc_dfp = _tc_dir_fp(args)
+                if _dir_ok(exec_dir_fp, tc_dfp):
+                    compat_all.append((tc_id, tc_dfp))
+            if not compat_all:
+                return "", False
+            unreg = [(cid, dfp) for cid, dfp in compat_all if fingerprint(cid) not in known_ekeys]
+            if not unreg:
+                return "", True
+            if exec_dir_fp:
+                exact_dir = [cid for cid, dfp in unreg if dfp and dfp == exec_dir_fp]
+                if exact_dir:
+                    return exact_dir[0], False
+            no_dir = [cid for cid, dfp in unreg if not dfp]
+            if no_dir:
+                return no_dir[0], False
+            return unreg[0][0], False
+        offset = step - p_step - 1
+        if 0 <= offset < len(tool_calls):
+            tc = tool_calls[offset]
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "").strip().lower()
+            if tname not in ("run_command", "run_shell_command", "bash", "execute_command"):
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            raw_cmd = args.get("CommandLine") or args.get("commandLine") or args.get("command")
+            decoded = _decode_planner_cmd(raw_cmd)
+            if not decoded or fingerprint(decoded) != cmd_hash:
+                continue
+            tc_id = str(tc.get("id") or "").strip()
+            if not tc_id:
+                continue
+            tc_dfp = _tc_dir_fp(args)
+            if not _dir_ok(exec_dir_fp, tc_dfp):
+                continue
+            if fingerprint(tc_id) in known_ekeys:
+                return "", True
+            return tc_id, False
+    return "", False
 
 
 def inspect_step_results_window(

@@ -247,6 +247,29 @@ def next_seq(session: dict[str, Any]) -> int:
     return seq
 
 
+def seq_key(seq: int, sub: int = 0) -> tuple[int, int]:
+    """生成规范化的双级顺序键 (seq, sub)，支持同规划步派生兄弟保持严格全序。"""
+    return (int(seq), int(sub) if type(sub) is int and sub > 0 else 0)
+
+
+def rec_seq_key(rec: dict[str, Any]) -> tuple[int, int]:
+    """从状态记录中提取双级顺序键 (seq, sub)，缺省 sub 视为 0。"""
+    raw_seq = rec.get("seq")
+    raw_sub = rec.get("sub")
+    return (
+        raw_seq if type(raw_seq) is int else 0,
+        raw_sub if type(raw_sub) is int and raw_sub > 0 else 0,
+    )
+
+
+def _set_sub(target: dict[str, Any], sub: int) -> None:
+    """仅当 sub > 0 时写入子序号字段，保持常规单调用状态结构完全兼容。"""
+    if type(sub) is int and sub > 0:
+        target["sub"] = sub
+    else:
+        target.pop("sub", None)
+
+
 def drop_pending_call(session: dict[str, Any], call_id: str, event_key: str = "") -> None:
     """同一调用后续收到即时最终结果或被取消时，移除其待对账记录，避免重复计次。"""
     if not call_id and not event_key:
@@ -263,7 +286,7 @@ def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
     """按调用独立入队；超出上限时淘汰最早的记录，认领其步号并对当前版本未覆盖检查项保守置 unknown。"""
     queue = _queue(session)
     queue.append(item)
-    queue.sort(key=lambda it: it["seq"])
+    queue.sort(key=rec_seq_key)
     while len(queue) > MAX_PENDING_RECONCILES:
         evicted = queue.pop(0)
         remember_claim(session, evicted.get("step"))
@@ -273,22 +296,26 @@ def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
         # 当前版本被淘汰的调用若仍为对应检查项最新证据，宁可保守保持 unknown 要求重跑，绝不误放行
         checks = session["checks"]
         ev_rev, ev_seq = evicted["revision"], evicted["seq"]
+        ev_sub = int(evicted.get("sub") or 0)
         ev_key = evicted["key"]
         for k in item_keys(evicted):
-            if _superseded(session, k, ev_rev, ev_seq):
+            if _superseded(session, k, ev_rev, ev_seq, sub=ev_sub):
                 continue
             entry = checks.get(k)
             if isinstance(entry, dict):
                 if entry.get("status") == "passed":
                     entry.update(revision=ev_rev, exitCode=None, status="unknown", seq=ev_seq)
+                    _set_sub(entry, ev_sub)
             elif k == ev_key and _reserve_slot(session, k):
-                checks[k] = {
+                row: dict[str, Any] = {
                     "name": evicted.get("label") or "",
                     "revision": ev_rev,
                     "exitCode": None,
                     "status": "unknown",
                     "seq": ev_seq,
                 }
+                _set_sub(row, ev_sub)
+                checks[k] = row
 
 
 def remember_claim(session: dict[str, Any], step: Any) -> None:
@@ -318,14 +345,33 @@ def item_keys(item: dict[str, Any]) -> list[str]:
     return keys
 
 
-def newer_pending_covers(session: dict[str, Any], key: str, seq: int) -> bool:
-    """是否存在直接指向该检查项且执行更晚的未结算调用。
+def newer_pending_covers(
+    session: dict[str, Any],
+    key: str,
+    seq: int,
+    *,
+    revision: int | None = None,
+    sub: int = 0,
+) -> bool:
+    """是否存在直接指向该检查项且版本/顺序更晚的未结算调用。
 
     仅比较 item["key"]（不拿组合检查的 members 去阻塞较早单项写入自身键）：
-    组合检查若后续通过会按更大 seq 覆盖成员，若后续失败则只更新组合占位键，
-    不应让更早的单项结果永久卡在 unknown。
+    组合检查若后续通过会按更大 (rev, seq, sub) 覆盖成员，若后续失败则只更新组合占位键，
+    不应让更早的单项结果永久卡在 unknown；更早源码版本的待对账项绝不阻塞新版本有效通过。
     """
-    return any(item["seq"] > seq and item["key"] == key for item in _queue(session))
+    cur_seq = seq_key(seq, sub)
+    for item in _queue(session):
+        if item["key"] != key:
+            continue
+        it_seq = rec_seq_key(item)
+        if revision is None:
+            if it_seq > cur_seq:
+                return True
+        else:
+            it_rev = int(item.get("revision") or 0)
+            if it_rev > revision or (it_rev == revision and it_seq > cur_seq):
+                return True
+    return False
 
 
 def _sync_verdict(session: dict[str, Any]) -> bool | None:
@@ -366,11 +412,13 @@ def record(
     commands: list[str],
     *,
     step: int | None = None,
+    start_step: int | None = None,
     call_id: str = "",
     cmd_hash: str = "",
     min_step: int | None = None,
     reliable: bool = True,
     seq: int | None = None,
+    sub: int = 0,
     event_key: str = "",
     scope_commands: list[str] | None = None,
     check_key: str = "",
@@ -390,6 +438,8 @@ def record(
             session["checkSeq"] = seq
     else:
         seq = next_seq(session)
+        sub = 0
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
     if not commands:
         commands = [command]
     original_commands = list(commands)
@@ -411,8 +461,12 @@ def record(
     ):
         item = {"seq": seq, "revision": revision, "key": resolved_key,
                 "label": resolved_label}
+        _set_sub(item, eff_sub)
         if type(step) is int:
             item["step"] = step
+        eff_start = start_step if type(start_step) is int else (step if type(step) is int else None)
+        if eff_start is not None:
+            item["startStep"] = eff_start
         if call_id:
             item["callId"] = str(call_id)[:128]
         if event_key:
@@ -444,6 +498,7 @@ def record(
                 label=resolved_label,
                 revision=revision,
                 seq=seq,
+                sub=eff_sub,
                 status=status,
                 code=code,
                 members=members_pairs,
@@ -460,6 +515,7 @@ def record(
             label=resolved_label,
             revision=revision,
             seq=seq,
+            sub=eff_sub,
             status=status,
             code=code,
             members=members_pairs,
@@ -473,7 +529,7 @@ def record(
         ]
         for key, label in target_entries:
             # 较早调用的回调晚于更新的调用到达时，绝不覆盖更新证据
-            if _superseded(session, key, revision, seq):
+            if _superseded(session, key, revision, seq, sub=eff_sub):
                 continue
             old = checks.get(key, {})
             if old.get("status") == "failed":
@@ -481,28 +537,32 @@ def record(
                 continue
             if not _reserve_slot(session, key):
                 break
-            checks[key] = {
+            row_out: dict[str, Any] = {
                 "name": label,
                 "revision": revision,
                 "exitCode": code,
                 "status": status,
                 "seq": seq,
             }
+            _set_sub(row_out, eff_sub)
+            checks[key] = row_out
     if item is not None:
         enqueue_pending(session, item)
     session["lastTestCmd"] = session["sessionLastTestCmd"] = command_label(command)
     _sync_verdict(session)
 
 
-def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: int) -> None:
+def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: int, sub: int = 0) -> None:
     """记录同一组合检查在某源码版本下的最近一次完整通过序号。"""
     passes = session.get("chainPasses")
     if not isinstance(passes, dict):
         passes = session["chainPasses"] = {}
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
     prev = passes.get(key)
     if isinstance(prev, dict):
-        prev_rev, prev_seq = prev.get("rev", -1), prev.get("seq", -1)
-        if prev_rev > revision or (prev_rev == revision and type(prev_seq) is int and prev_seq >= seq):
+        prev_rev = prev.get("rev", -1)
+        prev_ord = rec_seq_key(prev) if type(prev.get("seq")) is int else (-1, 0)
+        if prev_rev > revision or (prev_rev == revision and prev_ord >= (seq, eff_sub)):
             return
     if key not in passes and len(passes) >= MAX_CHAIN_PASSES:
         # 优先淘汰已无在途待对账或启动登记调用的旧组合，避免仍有旧调用未结算的组合通过记录被提前挤出
@@ -514,7 +574,9 @@ def _record_chain_pass(session: dict[str, Any], key: str, revision: int, seq: in
                 active_keys.add(info["ckey"])
         victim = next((k for k in passes if k not in active_keys), None)
         passes.pop(victim if victim is not None else next(iter(passes)), None)
-    passes[key] = {"rev": revision, "seq": seq}
+    cp: dict[str, Any] = {"rev": revision, "seq": seq}
+    _set_sub(cp, eff_sub)
+    passes[key] = cp
 
 
 def _superseded(
@@ -523,12 +585,17 @@ def _superseded(
     revision: int,
     seq: int,
     *,
+    sub: int = 0,
     ignore_seq: int | None = None,
+    ignore_sub: int = 0,
 ) -> bool:
     """判断检查项是否已有比该调用更新的证据：更新版本、同版本更晚结果、同组合更晚完整通过或更晚未结算调用。"""
+    cur_ord = seq_key(seq, sub)
+    ignore_ord = seq_key(ignore_seq, ignore_sub) if ignore_seq is not None else None
     old = session["checks"].get(key)
     if isinstance(old, dict):
         old_seq = old.get("seq")
+        old_ord = rec_seq_key(old)
         # 撤销后无其他候选留下的 unknown(seq=0) 保守占位行，绝不压制后续到达的任意真实证据
         if not (old.get("status") == "unknown" and old_seq == 0):
             if old.get("revision", -1) > revision:
@@ -536,24 +603,26 @@ def _superseded(
             if (
                 old.get("revision") == revision
                 and type(old_seq) is int
-                and old_seq != ignore_seq
-                and old_seq > seq
+                and old_ord != ignore_ord
+                and old_ord > cur_ord
             ):
                 return True
     cpass = (session.get("chainPasses") or {}).get(key)
     if isinstance(cpass, dict):
         c_rev, c_seq = cpass.get("rev", -1), cpass.get("seq", -1)
+        c_ord = rec_seq_key(cpass)
         if c_rev > revision or (
-            c_rev == revision and type(c_seq) is int and c_seq != ignore_seq and c_seq > seq
+            c_rev == revision and type(c_seq) is int and c_ord != ignore_ord and c_ord > cur_ord
         ):
             return True
     # 账本外水位（含被撤销后降级的 unknown）同样是顺序下界：更早的迟到结果不得覆盖它
     ent = (session.get("evidenceFloor") or {}).get(key)
     if isinstance(ent, dict) and type(ent.get("rev")) is int and type(ent.get("seq")) is int:
-        f_rev, f_seq = ent["rev"], ent["seq"]
-        if f_rev > revision or (f_rev == revision and f_seq != ignore_seq and f_seq > seq):
+        f_rev = ent["rev"]
+        f_ord = rec_seq_key(ent)
+        if f_rev > revision or (f_rev == revision and f_ord != ignore_ord and f_ord > cur_ord):
             return True
-    return newer_pending_covers(session, key, seq)
+    return newer_pending_covers(session, key, seq, revision=revision, sub=sub)
 
 
 def _evidence_log(session: dict[str, Any]) -> list[dict[str, Any]]:
@@ -571,13 +640,14 @@ def _evidence_floor(session: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> None:
-    """把账本外证据并入指定检查键的水位：按 (rev, seq) 取较新者，同序号以后到者为准（改判/撤销后的再淘汰）。"""
+    """把账本外证据并入指定检查键的水位：按 (rev, seq, sub) 取较新者，同序号以后到者为准（改判/撤销后的再淘汰）。"""
     if not key:
         return
     floor = _evidence_floor(session)
-    rank = (cand["rev"], cand["seq"])
+    c_sub = int(cand.get("sub") or 0) if type(cand.get("sub")) is int and cand["sub"] > 0 else 0
+    rank = (cand["rev"], cand["seq"], c_sub)
     prev = floor.get(key)
-    if isinstance(prev, dict) and (prev.get("rev", -1), prev.get("seq", -1)) > rank:
+    if isinstance(prev, dict) and (prev.get("rev", -1), prev.get("seq", -1), int(prev.get("sub") or 0)) > rank:
         return
     floor.pop(key, None)
     entry: dict[str, Any] = {
@@ -587,6 +657,7 @@ def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> Non
         "code": cand.get("code") if type(cand.get("code")) is int else None,
         "label": command_label(str(cand.get("label") or ""))[:120],
     }
+    _set_sub(entry, c_sub)
     ekey = cand.get("ekey")
     if isinstance(ekey, str) and ekey:
         entry["ekey"] = ekey[:64]
@@ -603,7 +674,7 @@ def _floor_merge(session: dict[str, Any], key: str, cand: dict[str, Any]) -> Non
     floor[key] = entry
     while len(floor) > MAX_EVIDENCE_FLOOR:
         # 水位表溢出：丢弃最旧的一条并标记历史不完整，此后撤销重算一律保守（绝不恢复通过）
-        victim = min(floor, key=lambda k: (floor[k].get("rev", -1), floor[k].get("seq", -1)))
+        victim = min(floor, key=lambda k: (floor[k].get("rev", -1), floor[k].get("seq", -1), int(floor[k].get("sub") or 0)))
         floor.pop(victim, None)
         session["evidenceTruncated"] = True
 
@@ -613,9 +684,10 @@ def _record_candidates(rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     r_rev, r_seq = rec.get("rev"), rec.get("seq")
     if type(r_rev) is not int or type(r_seq) is not int or r_rev < 0 or r_seq <= 0:
         return []
+    r_sub = rec.get("sub") if type(rec.get("sub")) is int and rec["sub"] > 0 else 0
     status = rec.get("status")
     members = rec.get("members") or []
-    base = {"rev": r_rev, "seq": r_seq, "code": rec.get("code")}
+    base: dict[str, Any] = {"rev": r_rev, "seq": r_seq, "sub": r_sub, "code": rec.get("code")}
     ekey = str(rec.get("ekey") or "")[:64]
     r_step = rec.get("step") if type(rec.get("step")) is int else None
     is_anon = rec.get("anon") is True
@@ -660,7 +732,7 @@ def find_evidence_by_event_key(session: dict[str, Any], event_key: str) -> dict[
                 m[0] for m in (rec.get("members") or [])
                 if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]
             ]
-            return {
+            out: dict[str, Any] = {
                 "rev": rec["rev"],
                 "seq": rec["seq"],
                 "ok": rec.get("status") == "passed" and not rec.get("cancelled"),
@@ -668,9 +740,12 @@ def find_evidence_by_event_key(session: dict[str, Any], event_key: str) -> dict[
                 "members": members,
                 "label": str(rec.get("label") or ""),
             }
+            if type(rec.get("sub")) is int and rec["sub"] > 0:
+                out["sub"] = rec["sub"]
+            return out
     for key, ent in _evidence_floor(session).items():
         if isinstance(ent, dict) and ent.get("ekey") == event_key:
-            return {
+            out = {
                 "rev": ent["rev"],
                 "seq": ent["seq"],
                 "ok": ent.get("kind") in ("direct_pass", "chain_pass"),
@@ -678,6 +753,9 @@ def find_evidence_by_event_key(session: dict[str, Any], event_key: str) -> dict[
                 "members": [str(mk) for mk in (ent.get("members") or []) if isinstance(mk, str) and mk],
                 "label": str(ent.get("label") or ""),
             }
+            if type(ent.get("sub")) is int and ent["sub"] > 0:
+                out["sub"] = ent["sub"]
+            return out
     return None
 
 
@@ -709,7 +787,7 @@ def find_evidence_by_step(
                 m[0] for m in (rec.get("members") or [])
                 if isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and m[0]
             ]
-            out = {
+            out: dict[str, Any] = {
                 "rev": rec["rev"],
                 "seq": rec["seq"],
                 "ok": rec.get("status") == "passed" and not rec.get("cancelled"),
@@ -717,6 +795,8 @@ def find_evidence_by_step(
                 "members": members,
                 "label": str(rec.get("label") or ""),
             }
+            if type(rec.get("sub")) is int and rec["sub"] > 0:
+                out["sub"] = rec["sub"]
             if isinstance(ek, str) and ek:
                 out["ekey"] = ek
             if rec_anon:
@@ -737,6 +817,8 @@ def find_evidence_by_step(
                 "members": [str(mk) for mk in (ent.get("members") or []) if isinstance(mk, str) and mk],
                 "label": str(ent.get("label") or ""),
             }
+            if type(ent.get("sub")) is int and ent["sub"] > 0:
+                out["sub"] = ent["sub"]
             if isinstance(ek, str) and ek:
                 out["ekey"] = ek
             if ent_anon:
@@ -858,32 +940,38 @@ def find_unclaimed_legacy_pass(
     return out
 
 
-def has_other_ekey_for_seq(session: dict[str, Any], seq: int, event_key: str) -> bool:
+def has_other_ekey_for_seq(
+    session: dict[str, Any], seq: int, event_key: str, *, sub: int = 0
+) -> bool:
     """判断指定序号是否已明确绑定了另一个不同的调用键（用于旧会话无 ekey 匹配时避免误伤新版同名记录）。"""
     if type(seq) is not int or seq <= 0:
         return False
+    target_ord = seq_key(seq, sub)
     for rec in _evidence_log(session):
-        if isinstance(rec, dict) and rec.get("seq") == seq:
+        if isinstance(rec, dict) and rec_seq_key(rec) == target_ord:
             ek = rec.get("ekey")
             return bool(isinstance(ek, str) and ek and ek != event_key)
     for ent in _evidence_floor(session).values():
-        if isinstance(ent, dict) and ent.get("seq") == seq:
+        if isinstance(ent, dict) and rec_seq_key(ent) == target_ord:
             ek = ent.get("ekey")
             if isinstance(ek, str) and ek and ek != event_key:
                 return True
     return False
 
 
-def has_other_step_for_seq(session: dict[str, Any], seq: int, step: int) -> bool:
+def has_other_step_for_seq(
+    session: dict[str, Any], seq: int, step: int, *, sub: int = 0
+) -> bool:
     """判断指定序号是否已明确绑定了另一个不同的结果步号（用于省略 callId 回调时不误撤不同步号记录）。"""
     if type(seq) is not int or seq <= 0 or type(step) is not int:
         return False
+    target_ord = seq_key(seq, sub)
     for rec in _evidence_log(session):
-        if isinstance(rec, dict) and rec.get("seq") == seq:
+        if isinstance(rec, dict) and rec_seq_key(rec) == target_ord:
             rs = rec.get("step")
             return type(rs) is int and rs != step
     for ent in _evidence_floor(session).values():
-        if isinstance(ent, dict) and ent.get("seq") == seq:
+        if isinstance(ent, dict) and rec_seq_key(ent) == target_ord:
             rs = ent.get("step")
             if type(rs) is int and rs != step:
                 return True
@@ -923,13 +1011,16 @@ def _evict_to_floor(session: dict[str, Any], rec: Any) -> None:
         _floor_merge(session, key, cand)
 
 
-def _taint_floor(session: dict[str, Any], keys: list[str] | tuple[str, ...], revision: int, seq: int) -> bool:
+def _taint_floor(
+    session: dict[str, Any], keys: list[str] | tuple[str, ...], revision: int, seq: int, sub: int = 0
+) -> bool:
     """被撤销或改判的调用若正是某键的账本外水位，则该键已无法证明次新证据：水位降级为 unknown。"""
     floor = _evidence_floor(session)
+    target_ord = seq_key(seq, sub)
     hit = False
     for key in keys:
         ent = floor.get(key)
-        if isinstance(ent, dict) and ent.get("rev") == revision and ent.get("seq") == seq:
+        if isinstance(ent, dict) and ent.get("rev") == revision and rec_seq_key(ent) == target_ord:
             ent.update(kind="unknown", code=None)
             hit = True
     return hit
@@ -1001,6 +1092,7 @@ def _record_evidence(
     label: str,
     revision: int,
     seq: int,
+    sub: int = 0,
     status: str,
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
@@ -1012,6 +1104,7 @@ def _record_evidence(
     """将脱敏确定结果写入证据账本（即便当前被更新证据覆盖也记录，供后续撤销/改判重算）。"""
     if revision < 0 or type(seq) is not int or seq <= 0 or not key or status not in ("passed", "failed"):
         return
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
     clean_members = (
         [[str(m[0])[:64], command_label(str(m[1]))[:120]] for m in members[:32]]
         if status == "passed" and members
@@ -1027,6 +1120,7 @@ def _record_evidence(
         "members": clean_members,
         "cancelled": bool(cancelled),
     }
+    _set_sub(entry, eff_sub)
     if event_key:
         entry["ekey"] = str(event_key)[:64]
     if type(result_step) is int:
@@ -1034,8 +1128,9 @@ def _record_evidence(
     if anon:
         entry["anon"] = True
     log = _evidence_log(session)
+    target_ord = (seq, eff_sub)
     for idx, rec in enumerate(log):
-        if isinstance(rec, dict) and rec.get("seq") == seq:
+        if isinstance(rec, dict) and rec_seq_key(rec) == target_ord:
             if "ekey" not in entry and isinstance(rec.get("ekey"), str) and rec["ekey"]:
                 entry["ekey"] = rec["ekey"][:64]
             if "step" not in entry and type(rec.get("step")) is int:
@@ -1058,6 +1153,7 @@ def _apply_result(
     label: str,
     revision: int,
     seq: int,
+    sub: int = 0,
     status: str,
     code: int | None,
     members: list[list[str]] | tuple[list[str], ...] = (),
@@ -1065,15 +1161,17 @@ def _apply_result(
     result_step: int | None = None,
     anon: bool = False,
 ) -> None:
-    """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
+    """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq, sub) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
     if revision < 0:
         return
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
     _record_evidence(
         session,
         key=key,
         label=label,
         revision=revision,
         seq=seq,
+        sub=eff_sub,
         status=status,
         code=code,
         members=members,
@@ -1084,11 +1182,11 @@ def _apply_result(
     checks = session["checks"]
     if status == "passed" and members:
         # 组合检查完整通过：仅在没有更新证据时移除占位，并记录同组合完整通过序号供晚到旧失败比对
-        if not _superseded(session, key, revision, seq):
+        if not _superseded(session, key, revision, seq, sub=eff_sub):
             checks.pop(key, None)
-        _record_chain_pass(session, key, revision, seq)
+        _record_chain_pass(session, key, revision, seq, eff_sub)
         for m_key, m_label in members:
-            if _superseded(session, m_key, revision, seq):
+            if _superseded(session, m_key, revision, seq, sub=eff_sub):
                 continue
             old_m = checks.get(m_key)
             if revision != session["revision"] and not (
@@ -1097,13 +1195,20 @@ def _apply_result(
                      or (old_m.get("status") == "unknown" and old_m.get("seq") == 0))
             ):
                 # 旧版通过不为当前版本补建成员条目（保持 untested），仅记录通过水位抵消更早的同范围失败
-                _record_chain_pass(session, m_key, revision, seq)
+                _record_chain_pass(session, m_key, revision, seq, eff_sub)
                 continue
             if not _reserve_slot(session, m_key):
                 continue
-            checks[m_key] = {"name": command_label(m_label), "revision": revision,
-                             "exitCode": code, "status": "passed", "seq": seq}
-    elif not _superseded(session, key, revision, seq):
+            m_row: dict[str, Any] = {
+                "name": command_label(m_label),
+                "revision": revision,
+                "exitCode": code,
+                "status": "passed",
+                "seq": seq,
+            }
+            _set_sub(m_row, eff_sub)
+            checks[m_key] = m_row
+    elif not _superseded(session, key, revision, seq, sub=eff_sub):
         entry = checks.get(key)
         if isinstance(entry, dict) and (
             entry.get("revision", -1) <= revision
@@ -1112,36 +1217,45 @@ def _apply_result(
             # 有效较新版本（如 r2 覆写 r1）、同版本更新或撤销兜底占位均直接覆盖；当前版本投影层会将其隔离为 stale
             entry.update(name=label or entry.get("name") or "",
                          revision=revision, exitCode=code, status=status, seq=seq)
+            _set_sub(entry, eff_sub)
         elif entry is None:
             if revision == session["revision"] or status == "failed":
                 # 当前版本结果及有效旧版本延迟失败均按真实版本号落盘（旧版本失败显示为 stale + priorFailure）
                 if _reserve_slot(session, key):
-                    checks[key] = {"name": label, "revision": revision,
-                                   "exitCode": code, "status": status, "seq": seq}
+                    c_row: dict[str, Any] = {
+                        "name": label,
+                        "revision": revision,
+                        "exitCode": code,
+                        "status": status,
+                        "seq": seq,
+                    }
+                    _set_sub(c_row, eff_sub)
+                    checks[key] = c_row
             else:
                 # 旧版本单项通过无既有条目时不补建 checks（避免把 untested 改成 stale），仅登记通过水位抵消更早的旧失败
-                _record_chain_pass(session, key, revision, seq)
+                _record_chain_pass(session, key, revision, seq, eff_sub)
 
 
 def _best_evidence_for_key(session: dict[str, Any], key: str) -> dict[str, Any] | None:
-    """在脱敏证据账本中检索指定检查键的最新有效（未取消）候选，按 (rev, seq) 取最大者。"""
+    """在脱敏证据账本中检索指定检查键的最新有效（未取消）候选，按 (rev, seq, sub) 取最大者。"""
     best: dict[str, Any] | None = None
-    best_rank = (-1, -1)
+    best_rank = (-1, -1, -1)
     for rec in _evidence_log(session):
         if not isinstance(rec, dict) or rec.get("cancelled"):
             continue
         for c_key, cand in _record_candidates(rec):
             if c_key != key:
                 continue
-            rank = (cand["rev"], cand["seq"])
+            rank = (cand["rev"], cand["seq"], int(cand.get("sub") or 0))
             if rank > best_rank:
                 best = cand
                 best_rank = rank
     # 账本外水位（已淘汰或迁移自旧会话的证据）仅在严格更新时胜出；同序号以账本内记录为准
     ent = _evidence_floor(session).get(key)
     if (isinstance(ent, dict) and type(ent.get("rev")) is int and type(ent.get("seq")) is int
-            and ent.get("kind") in FLOOR_KINDS and (ent["rev"], ent["seq"]) > best_rank):
-        best = {"kind": ent["kind"], "rev": ent["rev"], "seq": ent["seq"],
+            and ent.get("kind") in FLOOR_KINDS
+            and (ent["rev"], ent["seq"], int(ent.get("sub") or 0)) > best_rank):
+        best = {"kind": ent["kind"], "rev": ent["rev"], "seq": ent["seq"], "sub": int(ent.get("sub") or 0),
                 "code": ent.get("code"), "label": str(ent.get("label") or "")}
     return best
 
@@ -1152,26 +1266,28 @@ def _recompute_keys(
     *,
     revoked_rev: int | None = None,
     revoked_seq: int | None = None,
+    revoked_sub: int = 0,
     ledger_complete: bool = False,
     fallback_labels: dict[str, str] | None = None,
     revoked_key: str = "",
     revoked_ekey: str = "",
 ) -> None:
-    """撤销或改判后，基于证据账本按 (rev, seq) 全序重算受影响检查键（组合键 ∪ 成员键）的最终状态与通过水位。"""
+    """撤销、改判或改绑后，基于证据账本按 (rev, seq, sub) 全序重算受影响检查键（组合键 ∪ 成员键）的最终状态与通过水位。"""
     checks = session["checks"]
     passes = session.get("chainPasses")
     if not isinstance(passes, dict):
         passes = session["chainPasses"] = {}
     cur_rev = session["revision"]
+    revoked_ord = seq_key(revoked_seq, revoked_sub) if revoked_seq is not None else None
     for key in dict.fromkeys(k for k in keys if isinstance(k, str) and k):
         winner = _best_evidence_for_key(session, key)
         old = checks.get(key)
         is_revoked_entry = (
             isinstance(old, dict)
             and revoked_rev is not None
-            and revoked_seq is not None
+            and revoked_ord is not None
             and old.get("revision") == revoked_rev
-            and old.get("seq") == revoked_seq
+            and rec_seq_key(old) == revoked_ord
         )
         old_is_placeholder = isinstance(old, dict) and old.get("status") == "unknown" and old.get("seq") == 0
         pending_for_key = [
@@ -1179,7 +1295,7 @@ def _recompute_keys(
             if isinstance(it, dict) and it.get("key") == key and type(it.get("seq")) is int
         ]
         latest_pending = (
-            max(pending_for_key, key=lambda it: (int(it.get("revision") or 0), it["seq"]))
+            max(pending_for_key, key=lambda it: (int(it.get("revision") or 0), *rec_seq_key(it)))
             if pending_for_key
             else None
         )
@@ -1189,12 +1305,13 @@ def _recompute_keys(
         if winner is not None and winner["kind"] == "unknown":
             # 账本外水位已失效（被撤销/改判）或历史截断：保持阻塞的 unknown，直至同范围重跑
             passes.pop(key, None)
+            w_rank = (winner["rev"], winner["seq"], int(winner.get("sub") or 0))
             replaceable = (
                 old is None
                 or is_revoked_entry
                 or old_is_placeholder
                 or (isinstance(old, dict)
-                    and (old.get("revision", -1), int(old.get("seq") or 0)) <= (winner["rev"], winner["seq"]))
+                    and (old.get("revision", -1), *rec_seq_key(old)) <= w_rank)
             )
             fb_label = command_label(str((fallback_labels or {}).get(key) or ""))
             req_label = command_label(str((session.get("requiredChecks") or {}).get(key) or ""))
@@ -1202,10 +1319,10 @@ def _recompute_keys(
                 is_revoked_entry
                 or old is None
                 or old_is_placeholder
-                or (replaceable and (int(latest_pending.get("revision") or cur_rev), latest_pending["seq"]) >= (winner["rev"], winner["seq"]))
+                or (replaceable and (int(latest_pending.get("revision") or cur_rev), *rec_seq_key(latest_pending)) >= w_rank)
             ):
                 if _reserve_slot(session, key):
-                    checks[key] = {
+                    p_row: dict[str, Any] = {
                         "name": command_label(str(latest_pending.get("label") or ""))
                         or (old.get("name") if isinstance(old, dict) else "")
                         or fb_label
@@ -1216,6 +1333,8 @@ def _recompute_keys(
                         "status": "unknown",
                         "seq": latest_pending["seq"],
                     }
+                    _set_sub(p_row, int(latest_pending.get("sub") or 0))
+                    checks[key] = p_row
                 continue
             if replaceable and _reserve_slot(session, key):
                 checks[key] = {
@@ -1235,7 +1354,7 @@ def _recompute_keys(
             passes.pop(key, None)
             if latest_pending is not None and (is_revoked_entry or old is None or old_is_placeholder):
                 if _reserve_slot(session, key):
-                    checks[key] = {
+                    p_row = {
                         "name": command_label(str(latest_pending.get("label") or ""))
                         or (old.get("name") if isinstance(old, dict) else "")
                         or "",
@@ -1244,6 +1363,8 @@ def _recompute_keys(
                         "status": "unknown",
                         "seq": latest_pending["seq"],
                     }
+                    _set_sub(p_row, int(latest_pending.get("sub") or 0))
+                    checks[key] = p_row
             elif is_revoked_entry and old.get("status") in ("passed", "unknown"):
                 if ledger_complete:
                     # 账本未满、无待对账项且完整包含被撤销记录：无候选等价于该调用从未生效，移除撤销行（必需项回到 untested）
@@ -1251,9 +1372,10 @@ def _recompute_keys(
                 else:
                     # 账本满载或旧会话缺历史时保守退化为 unknown(seq=0)，并记下顺序下界拦截更早的迟到成功
                     old.update(exitCode=None, status="unknown", seq=0)
+                    old.pop("sub", None)
                     if type(revoked_rev) is int and revoked_rev >= 0 and type(revoked_seq) is int and revoked_seq > 0:
                         floor_cand: dict[str, Any] = {
-                            "rev": revoked_rev, "seq": revoked_seq, "kind": "unknown",
+                            "rev": revoked_rev, "seq": revoked_seq, "sub": revoked_sub, "kind": "unknown",
                             "code": None, "label": old.get("name") or "",
                         }
                         if revoked_ekey and (not revoked_key or key == revoked_key):
@@ -1261,7 +1383,7 @@ def _recompute_keys(
                         _floor_merge(session, key, floor_cand)
             elif old is None and not ledger_complete and revoked_key and key == revoked_key:
                 # 被撤销的整组通过曾移除组合行，而历史不完整无法找回原组合证据：
-                # 保留组合键的阻塞 unknown 并记录 (revoked_rev, revoked_seq) 下界，拒绝更早成功，仅允许更新的同目录整组复验解除
+                # 保留组合键的阻塞 unknown 并记录 (revoked_rev, revoked_seq, revoked_sub) 下界，拒绝更早成功，仅允许更新的同目录整组复验解除
                 blocked_name = (
                     command_label(str((fallback_labels or {}).get(key) or ""))
                     or command_label(str((session.get("requiredChecks") or {}).get(key) or ""))
@@ -1277,7 +1399,7 @@ def _recompute_keys(
                     }
                 if type(revoked_rev) is int and revoked_rev >= 0 and type(revoked_seq) is int and revoked_seq > 0:
                     floor_cand = {
-                        "rev": revoked_rev, "seq": revoked_seq, "kind": "unknown",
+                        "rev": revoked_rev, "seq": revoked_seq, "sub": revoked_sub, "kind": "unknown",
                         "code": None, "label": blocked_name,
                     }
                     if revoked_ekey:
@@ -1288,31 +1410,34 @@ def _recompute_keys(
         w_kind = winner["kind"]
         w_rev = winner["rev"]
         w_seq = winner["seq"]
+        w_sub = int(winner.get("sub") or 0)
         w_code = winner["code"]
         w_label = command_label(winner["label"])
         can_replace_old = (
             old is None
             or is_revoked_entry
             or old_is_placeholder
-            or (isinstance(old, dict) and (old.get("revision", -1), int(old.get("seq") or 0)) <= (w_rev, w_seq))
+            or (isinstance(old, dict) and (old.get("revision", -1), *rec_seq_key(old)) <= (w_rev, w_seq, w_sub))
         )
         if w_kind == "direct_fail":
             passes.pop(key, None)
             if can_replace_old and _reserve_slot(session, key):
-                checks[key] = {
+                f_row: dict[str, Any] = {
                     "name": w_label or (old.get("name") if isinstance(old, dict) else "") or "",
                     "revision": w_rev,
                     "exitCode": w_code,
                     "status": "failed",
                     "seq": w_seq,
                 }
+                _set_sub(f_row, w_sub)
+                checks[key] = f_row
             continue
 
-        if newer_pending_covers(session, key, w_seq):
+        if newer_pending_covers(session, key, w_seq, revision=w_rev, sub=w_sub):
             passes.pop(key, None)
             if latest_pending is not None and (is_revoked_entry or old is None or old_is_placeholder):
                 if _reserve_slot(session, key):
-                    checks[key] = {
+                    p_row = {
                         "name": command_label(str(latest_pending.get("label") or ""))
                         or (old.get("name") if isinstance(old, dict) else "")
                         or "",
@@ -1321,42 +1446,49 @@ def _recompute_keys(
                         "status": "unknown",
                         "seq": latest_pending["seq"],
                     }
+                    _set_sub(p_row, int(latest_pending.get("sub") or 0))
+                    checks[key] = p_row
             elif is_revoked_entry and old.get("status") in ("passed", "unknown"):
                 old.update(exitCode=None, status="unknown", seq=0)
+                old.pop("sub", None)
             continue
 
         if w_kind == "chain_pass":
             if can_replace_old:
                 checks.pop(key, None)
             passes.pop(key, None)
-            _record_chain_pass(session, key, w_rev, w_seq)
+            _record_chain_pass(session, key, w_rev, w_seq, w_sub)
             continue
 
         # 单项通过或组合成员通过
         if w_rev == cur_rev:
             passes.pop(key, None)
             if can_replace_old and _reserve_slot(session, key):
-                checks[key] = {
+                ok_row: dict[str, Any] = {
                     "name": w_label or (old.get("name") if isinstance(old, dict) else "") or "",
                     "revision": w_rev,
                     "exitCode": w_code,
                     "status": "passed",
                     "seq": w_seq,
                 }
+                _set_sub(ok_row, w_sub)
+                checks[key] = ok_row
         else:
             # 旧版本通过：原本已有检查项被撤销时回退显示为 stale，从未建行时仅写通过水位不凭空新建
             if isinstance(old, dict) and can_replace_old:
                 passes.pop(key, None)
-                checks[key] = {
+                ok_row = {
                     "name": w_label or old.get("name") or "",
                     "revision": w_rev,
                     "exitCode": w_code,
                     "status": "passed",
                     "seq": w_seq,
                 }
+                _set_sub(ok_row, w_sub)
+                checks[key] = ok_row
             elif old is None:
                 passes.pop(key, None)
-                _record_chain_pass(session, key, w_rev, w_seq)
+                _record_chain_pass(session, key, w_rev, w_seq, w_sub)
 
 
 def settle(
@@ -1379,6 +1511,7 @@ def settle(
         label=item.get("label") or "",
         revision=item["revision"],
         seq=item["seq"],
+        sub=int(item.get("sub") or 0),
         status=status,
         code=code,
         members=item.get("members") or (),
@@ -1396,6 +1529,7 @@ def apply_settled_failure(
     label: str,
     revision: int,
     seq: int,
+    sub: int = 0,
     code: int | None,
     member_keys: list[str] | tuple[str, ...] = (),
     replace_pass: bool = False,
@@ -1409,16 +1543,19 @@ def apply_settled_failure(
         sync_requirements(session, config)
     if not key:
         return
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
+    target_ord = (seq, eff_sub)
     if replace_pass:
         log = _evidence_log(session)
-        had_seq = any(isinstance(rec, dict) and rec.get("seq") == seq for rec in log)
-        tainted = _taint_floor(session, [key, *member_keys], revision, seq)
+        had_seq = any(isinstance(rec, dict) and rec_seq_key(rec) == target_ord for rec in log)
+        tainted = _taint_floor(session, [key, *member_keys], revision, seq, eff_sub)
         _record_evidence(
             session,
             key=key,
             label=command_label(label),
             revision=revision,
             seq=seq,
+            sub=eff_sub,
             status="failed",
             code=code,
             members=(),
@@ -1432,6 +1569,7 @@ def apply_settled_failure(
             [key, *member_keys],
             revoked_rev=revision,
             revoked_seq=seq,
+            revoked_sub=eff_sub,
             ledger_complete=(had_seq or tainted) and _history_intact(session),
             fallback_labels={key: label} if label else None,
             revoked_ekey=event_key,
@@ -1443,6 +1581,7 @@ def apply_settled_failure(
             label=command_label(label),
             revision=revision,
             seq=seq,
+            sub=eff_sub,
             status="failed",
             code=code,
             members=(),
@@ -1460,32 +1599,36 @@ def revoke_pass(
     member_keys: list[str] | tuple[str, ...] = (),
     revision: int,
     seq: int,
+    sub: int = 0,
     label: str = "",
     event_key: str = "",
     config: dict[str, Any] | None = None,
     ambiguous: bool = False,
 ) -> None:
-    """撤销指定 (revision, seq) 曾认证的通过结果：在账本中标记取消并按 (rev, seq) 重算组合键与所有成员键。"""
+    """撤销指定 (revision, seq, sub) 曾认证的通过结果：在账本中标记取消并按全序重算组合键与所有成员键。"""
     if config is not None:
         sync_requirements(session, config)
     if not check_key:
         return
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
+    target_ord = (seq, eff_sub)
     log = _evidence_log(session)
     found = False
     for rec in log:
-        if isinstance(rec, dict) and rec.get("seq") == seq:
+        if isinstance(rec, dict) and rec_seq_key(rec) == target_ord:
             rec["cancelled"] = True
             if event_key and not rec.get("ekey"):
                 rec["ekey"] = str(event_key)[:64]
             found = True
             break
     # 该调用若已被淘汰为账本外水位（或为迁移种子），同步降级为 unknown，避免撤销后仍按水位恢复通过
-    tainted = _taint_floor(session, [check_key, *member_keys], revision, seq)
+    tainted = _taint_floor(session, [check_key, *member_keys], revision, seq, eff_sub)
     _recompute_keys(
         session,
         [check_key, *member_keys],
         revoked_rev=revision,
         revoked_seq=seq,
+        revoked_sub=eff_sub,
         ledger_complete=(not ambiguous) and (found or tainted) and _history_intact(session),
         fallback_labels={check_key: label} if label else None,
         revoked_key=check_key if member_keys else "",
@@ -1495,8 +1638,9 @@ def revoke_pass(
         # 旧会话存在多条不可区分的同名通过候选：仅将受影响目标保守置为待复验，绝不凭先后猜选导致误绿
         checks = session["checks"]
         cur = checks.get(check_key)
-        if isinstance(cur, dict) and cur.get("status") == "passed" and int(cur.get("seq") or 0) <= seq:
+        if isinstance(cur, dict) and cur.get("status") == "passed" and rec_seq_key(cur) <= target_ord:
             cur.update(exitCode=None, status="unknown", seq=0)
+            cur.pop("sub", None)
     _sync_verdict(session)
 
 
@@ -1507,6 +1651,7 @@ def cancel_pending_call(
     member_keys: list[str] | tuple[str, ...] = (),
     revision: int,
     seq: int,
+    sub: int = 0,
     config: dict[str, Any] | None = None,
 ) -> None:
     """在途 RUNNING/unknown 调用被取消或未执行时，清理其遗留的 unknown 占位并基于证据账本重算受影响检查项。"""
@@ -1519,8 +1664,52 @@ def cancel_pending_call(
         [check_key, *member_keys],
         revoked_rev=revision,
         revoked_seq=seq,
+        revoked_sub=sub if (type(sub) is int and sub > 0) else 0,
         ledger_complete=_history_intact(session),
     )
+    _sync_verdict(session)
+
+
+def rebind_pending_revision(
+    session: dict[str, Any],
+    *,
+    check_key: str,
+    member_keys: list[str] | tuple[str, ...] = (),
+    old_rev: int,
+    old_seq: int,
+    old_sub: int = 0,
+    new_rev: int,
+    new_seq: int | None = None,
+    new_sub: int | None = None,
+    event_key: str = "",
+    call_id: str = "",
+    config: dict[str, Any] | None = None,
+) -> None:
+    """将无步号暂估版本的在途/待对账调用向下改绑至真实旧版本，并基于证据账本恢复原版本有效检查状态。"""
+    if config is not None:
+        sync_requirements(session, config)
+    eff_seq = new_seq if (type(new_seq) is int and new_seq > 0) else old_seq
+    eff_sub = new_sub if (type(new_sub) is int and new_sub >= 0) else old_sub
+    queue = _queue(session)
+    for it in queue:
+        if not isinstance(it, dict):
+            continue
+        if (event_key and str(it.get("eventKey") or "") == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            it["revision"] = new_rev
+            it["seq"] = eff_seq
+            _set_sub(it, eff_sub)
+    queue.sort(key=rec_seq_key)
+    if check_key and type(old_seq) is int and old_seq > 0:
+        _recompute_keys(
+            session,
+            [check_key, *member_keys],
+            revoked_rev=old_rev,
+            revoked_seq=old_seq,
+            revoked_sub=old_sub if (type(old_sub) is int and old_sub > 0) else 0,
+            ledger_complete=_history_intact(session),
+        )
     _sync_verdict(session)
 
 
