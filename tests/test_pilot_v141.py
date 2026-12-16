@@ -170,6 +170,87 @@ class ApprovalTests(PilotCase):
         self.assertTrue(self.state()["circuitBreakerTripped"])
         self.assertTrue(self.state()["planApproved"])
 
+    def test_english_plan_and_readonly_prompts_lock_writes_without_false_positives(self):
+        for i, text in enumerate((
+            "make a plan in steps. wait for my ok before you edit any file.",
+            "Please create a detailed plan first.",
+            "Wait for my confirmation before you change any code.",
+            "Wait for my ok before making any changes.",
+            "Outline a step-by-step plan.",
+        )):
+            with self.subTest(plan=text):
+                self.cid = f"en-plan-{i}"
+                self.turn(text)
+                self.assertEqual(self.state()["lastRoute"], "L2")
+                self.assertTrue(self.state()["planLockActive"])
+                self.assertEqual(self.write_decision(), "deny")
+
+        for i, text in enumerate((
+            "list every file you'll change and why. no changes yet.",
+            "Inspect the hook flow. No edits for now.",
+            "Do not touch any files yet.",
+            "List impacted modules. No code changes.",
+        )):
+            with self.subTest(readonly=text):
+                self.cid = f"en-ro-{i}"
+                self.turn(text)
+                self.assertEqual(self.state()["lastRoute"], "L0")
+                self.assertTrue(self.state()["turnOverrides"]["readOnlyOnly"])
+                self.assertEqual(self.write_decision(), "deny")
+
+        for i, text in enumerate((
+            "don't make a plan, just fix the bug",
+            "why did it make a plan?",
+            "explain how to make a plan",
+            "git status shows no changes yet, please implement foo",
+            "there are no changes yet on main, fix the typo",
+            "Refactor auth so external outputs don't change.",
+            "Ensure the API outputs don't change, refactor auth.py",
+            "Fix the bug when values do not change.",
+            "Fix layout where borders do not touch.",
+            "Checked config. No changes. Now implement foo.",
+            "no changesyet",
+        )):
+            with self.subTest(negative=text):
+                self.cid = f"en-neg-{i}"
+                self.turn(text)
+                self.assertFalse(self.state()["planLockActive"])
+                self.assertFalse(self.state()["turnOverrides"].get("readOnlyOnly"))
+                self.assertEqual(self.write_decision(), "allow")
+
+    def test_markdown_blockquote_does_not_trigger_directives(self):
+        quoted_report = (
+            "# 评估报告\n\n"
+            "> 先制定详细计划，列出预计改动的文件、原因和验证方式，等我确认后再修改。\n"
+            "> 本轮只读。解除熔断。\n\n"
+            "Codex 的分析结果是否准确？"
+        )
+        signals = parse_turn_directives(quoted_report)
+        for field in ("planRequested", "readOnlyOnly", "unlockBreaker", "skipApproval", "isApproval"):
+            self.assertFalse(signals[field], field)
+        self.cid = "md-quote-report"
+        self.turn(quoted_report)
+        self.assertFalse(self.state()["planLockActive"])
+        self.assertFalse(self.state()["turnOverrides"].get("readOnlyOnly"))
+        self.assertEqual(self.write_decision(), "allow")
+
+        # 整条输入全部为引用行且无正文时，剥离行首 > 后保留中英文指令对称性
+        self.assertTrue(parse_turn_directives("> 先制定详细计划，等我确认后再修改。")["planRequested"])
+        self.assertTrue(parse_turn_directives("> make a plan in steps.")["planRequested"])
+        self.assertTrue(parse_turn_directives("> no changes yet.")["readOnlyOnly"])
+
+        # 引号内的三反引号不得跨引号吞噬中间正文指令
+        inline_ticks = '把 "```" 改成 "~~~"，然后先制定详细计划，等我确认后再把 "```" 删掉'
+        self.assertTrue(parse_turn_directives(inline_ticks)["planRequested"])
+        inline_ro = '解释 "```" 的转义，本轮只读，再看看 "```" 结束符'
+        self.assertTrue(parse_turn_directives(inline_ro)["readOnlyOnly"])
+
+        # Windows CRLF 围栏块内含引用行与三反引号时，须与 LF 一致剥离而不吞噬后续指令
+        crlf_compound = "```md\r\n> ```\r\n```\r\n先制定详细计划\r\n```md\r\nx\r\n```"
+        self.assertTrue(parse_turn_directives(crlf_compound)["planRequested"])
+        crlf_fence_only = "```txt\r\n先制定详细计划\r\n```\r\n直接修复"
+        self.assertFalse(parse_turn_directives(crlf_fence_only)["planRequested"])
+
 
 class CommandTests(PilotCase):
     def configure(self, **config):

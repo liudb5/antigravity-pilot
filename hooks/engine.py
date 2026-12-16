@@ -249,7 +249,7 @@ def _policy_messages(
          "[AGY Pilot 写前计划冷审] 已开启：提交实施计划等待用户审批前，最多先派 1 轮内置只读 research 核查跨文件引用方与遗漏点（用户说“跳过计划审查”可豁免）。",
          "[AGY Pilot 写前计划冷审] 已关闭。"),
         (post_plan_rev and not no_agents, "postrev=1",
-         "[AGY Pilot 完工独立盲审] 已开启：按已批准计划完成源码改动并跑通测试后，请派 1 轮内置只读 research 对照批准计划条款与实际 Git Diff 逐条核销防跑偏。",
+         "[AGY Pilot 完工独立盲审] 已开启：按已批准计划完成源码改动并跑通测试后，请派 1 轮内置只读 research 对照批准计划条款与实际 Git Diff 逐条核销防跑偏（优先核查测试断言变更、计划遗漏、行为回退与边界风险，无问题时说明剩余验证风险）。",
          "[AGY Pilot 完工独立盲审] 已关闭。"),
     )
     for active, prev_token, on_msg, off_msg in toggles:
@@ -2648,7 +2648,7 @@ def _handle_stop(
             session["postPlanReviewPrompted"] = True
             return pull_back(
                 "[AGY Pilot 完工独立盲审] 已开启批准计划完工独立盲审：请先派发 1 轮内置只读 1× `research` 子 Agent，"
-                "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（含跨文件引用方核查），再向用户汇报最终结果。"
+                "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（优先核查测试断言变更、跨文件引用方、计划遗漏、行为回退与边界风险；无问题时说明剩余验证风险），再向用户汇报最终结果。"
             )
 
         return allow_stop()

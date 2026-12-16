@@ -49,7 +49,8 @@ _READONLY_RE = re.compile(
     r"|(?:暂不|暂缓|先不|先别|暂时(?:不要|别)|不要|不能|禁止|拒绝)"
     r"(?:(?:修改|改动?|动)(?:(?:任何)?(?:代码|文件|源码|项目|东西)|手)?|(?:批准|同意|执行|实施|开始|动手)(?:(?:该|此|这个|该份)?(?:计划|方案))?)$"
     r"|\b(?:read[\s-]?only|review only)\b"
-    r"|\b(?:do not|don't|do not yet)\s+(?:(?:edit|modify|write)(?:\s+(?:any\s+)?(?:files?|code|anything))?|(?:proceed|approve)(?:\s+(?:the\s+)?plan)?)\s*$"
+    r"|\b(?:do not|don't|do not yet)\s+(?:(?:edit|modify|write)(?:\s+(?:any\s+)?(?:files?|code|anything))?(?:\s+(?:yet|for\s+now))?|(?:change|touch)\s+(?:any\s+)?(?:files?|code|anything)(?:\s+(?:yet|for\s+now))?|(?:proceed|approve)(?:\s+(?:the\s+)?plan)?)\s*$"
+    r"|^(?:no\s+(?:(?:code|file)\s+(?:changes?|edits?|modifications?)(?:\s+(?:yet|for\s+now|please))?|(?:changes?|edits?|modifications?)\s+(?:yet|for\s+now|please)))$"
 )
 _SKIP_APPROVAL_RE = re.compile(r"跳过审批|直接改|^直接执行$|\bskip\s+approval\b")
 _UNLOCK_BREAKER_RE = re.compile(r"解除熔断|解锁熔断|\bunlock\s+(?:the\s+)?(?:circuit\s+)?breaker\b")
@@ -157,17 +158,39 @@ def _match_plan_approval(lower: str) -> str | None:
     return "explicit" if _match_safe_clause(lower, _APPROVAL_EXPLICIT_RE, reject_questions=True) else None
 
 
-# Strip quoted examples before splitting on punctuation within a quotation.
+# 切分标点前先剥离行首围栏代码块、正文夹带的 Markdown 引用行与引号/行内三反引号示例，保持引号最左优先语义。
+_FENCED_CODE_RE = re.compile(r"(?m)^[ \t]*\x60{3}[^\n]*\n[\s\S]*?^[ \t]*\x60{3}[ \t]*\r?$")
+_MD_BLOCKQUOTE_LINE_RE = re.compile(r"^\s*>.*$")
+_MD_BLOCKQUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)+")
 _QUOTED_EXAMPLE_RE = re.compile(
     r'“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<!\w)\x27[^\x27\n]*\x27(?!\w)'
     r'|\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60'
 )
+
+
+def _strip_quoted_examples(text: str) -> str:
+    """规范化为小写并剥离代码块、正文夹带的 Markdown 引用行与引号/反引号示例。"""
+    lower = _FENCED_CODE_RE.sub(" ", text.lower())
+    if ">" in lower:
+        lines = lower.splitlines()
+        non_quote = [line for line in lines if not _MD_BLOCKQUOTE_LINE_RE.match(line)]
+        if any(line.strip() for line in non_quote):
+            lower = "\n".join(non_quote)
+        else:
+            # 全篇仅含引用行时去除行首 `>` 前缀，确保中英文带 `^` 锚点的指令解析对称
+            lower = "\n".join(_MD_BLOCKQUOTE_PREFIX_RE.sub("", line) for line in lines)
+    return _QUOTED_EXAMPLE_RE.sub(" ", lower)
+
+
 _PLAN_REQUEST_RE = re.compile(
     r"(?:先|只)(?:给我|给出)?(?:输出|出|做|制定|定制|写|列|进行)?(?:一[份个套])?"
     r"(?:(?:详细|详尽|完整|具体)的?)?(?:实施|修改|修复|执行|开发|优化)?(?:计划|规划|方案)"
     r"|(?:等|待)(?:我|用户)?(?:同意|确认|批准|审查|审核)(?:通过|完毕)?后?再(?:执行|实施|修改|开始|动手)"
     r"|(?:批准|审查|审核|确认)(?:通过|完毕)?后再(?:执行|实施|修改|开始)|^/plan\b|\bplan first\b"
-    r"|\bwait for (?:my |user )?(?:approval|confirmation) before (?:editing|making changes|starting|implementing)\b"
+    r"|\bwait for (?:my |the |user )?(?:ok|okay|approval|confirmation|go-ahead) before "
+    r"(?:you )?(?:edit|editing|modify|modifying|change|changing|mak(?:e|ing)(?:\s+(?:any\s+)?changes)?|touch|touching|start|starting|implement|implementing)\b"
+    r"|^(?:please\s+)?(?:first\s+)?(?:make|create|write|draft|outline)\s+(?:a|an)\s+"
+    r"(?:(?:detailed|step-by-step)\s+)?plan(?:\s+(?:in\s+steps|first))?\b"
 )
 _NO_AGENTS_RE = re.compile(
     r"(?:不要|不用|禁用|禁止|别)(?:使用|调用|启动|派发|开启)?\s*(?:(?:多|子)\s*(?:agent|智能体|代理)|并行)"
@@ -178,7 +201,7 @@ _NO_AGENTS_RE = re.compile(
 def parse_turn_directives(user_text: str) -> dict[str, Any]:
     """解析用户当轮文本中的口头覆写指令与审批/只读信号。"""
     text = str(user_text or "").strip()
-    lower = _QUOTED_EXAMPLE_RE.sub(" ", text.lower())
+    lower = _strip_quoted_examples(text)
     approval = _match_plan_approval(lower)
     directives: dict[str, Any] = {
         "planRequested": _match_safe_clause(lower, _PLAN_REQUEST_RE),
@@ -248,7 +271,7 @@ def estimate_turn_mode(
 ) -> str:
     """纯本地启发式预判当前输入所属的路由轨道 (L0–L4)，供零 Token Hook 状态条使用。"""
     text = str(user_text or "").strip()
-    lower = _QUOTED_EXAMPLE_RE.sub(" ", text.lower())
+    lower = _strip_quoted_examples(text)
 
     breaker_tripped = bool(
         session.get("circuitBreakerTripped")

@@ -42,5 +42,5 @@ description: Antigravity 全模式决策矩阵与选型指南。当用户不确�
 
 ## 5. 本地 Hook 自然语言覆写口令速查
 
-- **单轮有效**：`跳过测试` / `skip tests`、`最多重试 N 次` / `这次不用重试`、`只看别改` / `read only`、`跳过审批` / `直接改`、`同意，按计划执行`、`解除熔断`、`跳过计划审查`、`允许删改断言`
+- **单轮有效**：`跳过测试` / `skip tests`、`最多重试 N 次` / `这次不用重试`、`只看别改` / `read only` / `no changes yet`、`先制定计划` / `make a plan` / `wait for my ok before editing`、`跳过审批` / `直接改`、`同意，按计划执行`、`解除熔断`、`跳过计划审查`、`允许删改断言`
 - **本会话生效**：`开启下一条预测` / `关闭下一条预测`（`enable/disable predictions`）、`开启省额模式` / `关闭省额模式`（`enable/disable quota saver`）
