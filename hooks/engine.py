@@ -1382,7 +1382,7 @@ def _handle_pre_tool_use(
         outside = any(is_outside_workspace(p, workspace_paths, artifact_str, cwd=cwd_str) for p in paths)
 
         if breaker_active and breaker_mode == "force_ask":
-            extras = (["目标含护栏或 MCP 配置文件"] if protected else []) + (
+            extras = (["目标含护栏、MCP 或 Git 关键配置/钩子文件"] if protected else []) + (
                 ["目标文件位于当前工作区之外"] if outside else [])
             return breaker_ask("写文件操作已触发熔断保护。", extras)
         if breaker_active:
@@ -1391,7 +1391,7 @@ def _handle_pre_tool_use(
                 "请先只读排查根因并向用户汇报方案。"
             ))
         if protected:
-            return decide("ask", "[AGY Pilot 自保护守卫] 目标文件属于护栏或 MCP 配置文件，请确认是否允许修改。")
+            return decide("ask", "[AGY Pilot 自保护守卫] 目标文件属于护栏、MCP 或 Git 关键配置/钩子文件，请确认是否允许修改。")
         if outside:
             return decide("ask", (
                 "[AGY Pilot 边界守卫] 目标文件位于当前工作区之外，请确认是否允许写入"

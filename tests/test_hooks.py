@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hooks.config import load_config, resolve_data_dir, save_config
 from hooks.engine import process_hook_event
-from hooks.guards import is_sensitive_path
+from hooks.guards import is_protected_guard_config_path, is_sensitive_path, is_source_file
 from hooks.routing import parse_turn_directives
 from hooks.state import (
     append_audit,
@@ -1386,6 +1386,218 @@ class TestHooksEngine(unittest.TestCase):
                 data_dir=self.data_dir,
             )
             self.assertEqual(res.get("decision"), "ask", f"自保护守卫未触发确认: {target}")
+
+    def test_git_exclude_is_non_source_while_git_config_and_hooks_are_protected(self) -> None:
+        """验证 .git/info/exclude|attributes 不触发源码门禁，而 .git/config 与 .git/hooks/* 受自保护与 Plan 锁双重约束。"""
+        for path in (
+            ".git/info/exclude",
+            "/repo/project/.git/info/exclude",
+            ".git/info/attributes",
+            r"C:\repo\.git\info\exclude",
+            r"C:.git\info\exclude",
+            "/Users/alice/docs/myproj/.git/info/exclude",
+            "/repo/project/.git/worktrees/wt1/info/exclude",
+            "/repo/project/.git/modules/sub/info/attributes",
+            "/repo/project/.git/modules/vendor/lib/info/exclude",
+            "/repo/project/.git/modules/sub/worktrees/wt1/info/exclude",
+            "/repo/project/.git/modules/sub/worktrees/wt1/info/attributes",
+        ):
+            self.assertFalse(is_source_file(path), f"本地忽略/属性文件不应计为源码: {path}")
+
+        for path in (
+            "/repo/project/src/exclude",
+            "/repo/project/config/attributes",
+            "/repo/project/.git/config",
+            "/repo/project/.git/hooks/pre-commit",
+            "/repo/project/.git/HEAD",
+            "/Users/alice/docs/myproj/.git/config",
+            "/Users/alice/docs/myproj/.git/hooks/pre-commit",
+            "/Users/alice/docs/myproj/.git/HEAD",
+            "docs/subrepo/.git/config",
+            "/repo/project/.git/hooks/README",
+            "/repo/project/.git/hooks/pre-commit.md",
+            "/repo/project/.git/hooks/.gitignore",
+            "/repo/project/.git/hooks/.git/info/exclude",
+            "/repo/project/.git/refs/.git/info/exclude",
+            "/repo/project/.git/modules/sub/.git/info/exclude",
+            "/repo/project/.git/worktrees/.git/info/exclude",
+            "/repo/project/sub/.git",
+            "/Users/alice/docs/myproj/sub/.git",
+            "docs/subrepo/.git",
+        ):
+            self.assertTrue(is_source_file(path), f"源码或高危 Git 控制文件必须保持 is_source_file=True: {path}")
+
+        # 端到端验证：写入 .git/info/exclude 不推进 revision、不标脏、不清空盲审状态且不触发交付门禁
+        save_config(
+            {"deliveryTestGate": True, "deliveryTestCmd": "pytest", "postPlanBlindReview": True},
+            data_dir=self.data_dir,
+        )
+        cid = "c-git-exclude-gate"
+        sess = load_session(cid, data_dir=self.data_dir)
+        sess.update(planApproved=True, postPlanReviewDone=True, revision=2, dirtySinceLastTest=False)
+        save_session(sess, data_dir=self.data_dir)
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": cid,
+                "workspacePaths": ["/repo/project"],
+                "toolCall": {"name": "write_file", "args": {"Path": "/repo/project/.git/info/exclude"}},
+            },
+            data_dir=self.data_dir,
+        )
+        after = load_session(cid, data_dir=self.data_dir)
+        self.assertEqual(after["revision"], 2)
+        self.assertFalse(after["dirtySinceLastTest"])
+        self.assertTrue(after["postPlanReviewDone"])
+        stop_res = process_hook_event(
+            {"hookEventName": "Stop", "conversationId": cid, "workspacePaths": ["/repo/project"]},
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(stop_res, {})
+
+        # 写文件工具修改 .git/config 与 .git/hooks/*（含多级 submodule、worktree 组合、嵌套 .git 与编码/穿越）必须触发 ask 确认
+        protected_git_targets = (
+            "/repo/project/.git/config",
+            "/repo/project/.git/config.worktree",
+            "/repo/project/.git/hooks/pre-commit",
+            "/repo/project/.git/hooks/nested/run.sh",
+            "/repo/project/.git/hooks/.git/pre-commit",
+            "/repo/project/.git/hooks/.git/evil.sh",
+            "/repo/project/.git/hooks/sub/.git/run.sh",
+            "/repo/project/.git/hooks/.git/info/exclude",
+            "/repo/project/.git/modules/sub/config",
+            "/repo/project/.git/modules/sub/hooks/post-merge",
+            "/repo/project/.git/modules/vendor/lib/config",
+            "/repo/project/.git/modules/vendor/lib/config.worktree",
+            "/repo/project/.git/modules/vendor/lib/hooks/pre-commit",
+            "/repo/project/.git/modules/vendor/lib/modules/inner/pkg/config",
+            "/repo/project/.git/modules/sub/worktrees/wt1/config",
+            "/repo/project/.git/modules/sub/worktrees/wt1/config.worktree",
+            "/repo/project/.git/modules/sub/worktrees/wt1/hooks/pre-commit",
+            "/repo/project/.git/worktrees/wt1/config",
+            "/repo/project/.git/worktrees/wt1/config.worktree",
+            "/repo/project/.git/worktrees/wt1/hooks/pre-commit",
+            "/repo/project/.git/worktrees/wt1/modules/sub/config",
+            "file:///repo/project/%2e%67%69%74/config",
+            "file:///repo/project/%2e%67%69%74/%68%6f%6f%6b%73/pre-commit",
+            "/repo/project/.git/info/../config",
+            "/repo/project/.GIT/HOOKS/PRE-COMMIT",
+            r"C:.git\config",
+            r"C:.git",
+            ".git",
+            "/repo/project/sub/.git",
+            "/Users/alice/docs/myproj/sub/.git",
+            ".git/config",
+            ".git/hooks/post-checkout",
+        )
+        for target in protected_git_targets:
+            self.assertTrue(is_protected_guard_config_path(target), f"应受自保护守卫保护: {target}")
+            res = process_hook_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "c-git-prot",
+                    "workspacePaths": ["/repo/project"],
+                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                },
+                data_dir=self.data_dir,
+            )
+            self.assertEqual(res.get("decision"), "ask", f"写入受保护 Git 路径未触发确认: {target}")
+            self.assertIn("Git 关键配置/钩子文件", res.get("reason", ""), f"自保护文案应说明 Git 配置/钩子: {target}")
+
+        # 熔断 force_ask 与只读锁下，写入受保护 Git 路径须按既有锁优先级处理并携带正确提示
+        brk_cid = "c-git-breaker"
+        brk_sess = load_session(brk_cid, data_dir=self.data_dir)
+        brk_sess.update(circuitBreakerTripped=True, consecutiveCmdFailures=3)
+        save_session(brk_sess, data_dir=self.data_dir)
+        brk_res = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": brk_cid,
+                "workspacePaths": ["/repo/project"],
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/project/.git/hooks/pre-commit"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(brk_res.get("decision"), "force_ask")
+        self.assertIn("Git 关键配置/钩子文件", brk_res.get("reason", ""))
+
+        ro_cid = "c-git-readonly"
+        ro_sess = load_session(ro_cid, data_dir=self.data_dir)
+        ro_sess["turnOverrides"] = {"readOnlyOnly": True}
+        save_session(ro_sess, data_dir=self.data_dir)
+        ro_res = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": ro_cid,
+                "workspacePaths": ["/repo/project"],
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/project/.git/config"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(ro_res.get("decision"), "deny")
+
+        # Plan 锁未获批时，写 .git/config、.git/hooks/*（含 /docs/ 祖先目录与嵌套 .git）仍必须硬拒绝
+        plan_cid = "c-git-plan-lock"
+        plan_sess = load_session(plan_cid, data_dir=self.data_dir)
+        plan_sess.update(planLockActive=True, planApproved=False)
+        save_session(plan_sess, data_dir=self.data_dir)
+        for target in (
+            "/repo/project/.git/config",
+            "/repo/project/.git/hooks/pre-commit",
+            "/repo/project/.git/hooks/.git/info/exclude",
+            "/repo/project/.git/modules/sub/.git/info/exclude",
+            "/repo/project/.git/worktrees/.git/info/exclude",
+            "/Users/alice/docs/myproj/.git/config",
+            "/Users/alice/docs/myproj/.git/hooks/pre-commit",
+            "/Users/alice/docs/myproj/.git/HEAD",
+            "/Users/alice/docs/myproj/sub/.git",
+        ):
+            res = process_hook_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": plan_cid,
+                    "workspacePaths": ["/repo/project", "/Users/alice/docs/myproj"],
+                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                },
+                data_dir=self.data_dir,
+            )
+            self.assertEqual(res.get("decision"), "deny", f"Plan 锁下写入 Git 控制文件不应降级为 ask 或放行: {target}")
+
+        # 负例：本地忽略文件、Git 普通引用目录与常规业务代码不误触发自保护；只读读取 .git/config 放行
+        for target in (
+            "/repo/project/.git/info/exclude",
+            "/repo/project/.git/info/attributes",
+            "/repo/project/.git/worktrees/config",
+            "/repo/project/.git/modules/config",
+            "/repo/project/.git/modules/sub/refs/heads/config",
+            "/repo/project/.git/modules/sub/info/sparse-checkout",
+            "/repo/project/.git/modules/hooks/info/exclude",
+            "/repo/project/src/hooks/useAuth.ts",
+            "/repo/project/src/config.py",
+            "/repo/project/config/app.json",
+        ):
+            self.assertFalse(is_protected_guard_config_path(target), f"常规路径不应误触发自保护: {target}")
+            res = process_hook_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "c-git-allow",
+                    "workspacePaths": ["/repo/project"],
+                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                },
+                data_dir=self.data_dir,
+            )
+            self.assertEqual(res.get("decision"), "allow", f"常规路径被自保护守卫误拦: {target}")
+
+        read_res = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "c-git-read",
+                "workspacePaths": ["/repo/project"],
+                "toolCall": {"name": "read_file", "args": {"Path": "/repo/project/.git/config"}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(read_res.get("decision"), "allow")
 
     def test_build_session_handoff_markdown_filters_sensitive_and_tracks_state(self) -> None:
         """离线交接卡应汇总触达文件、真实校验状态与脱敏审计，并兜底过滤敏感文件名。"""

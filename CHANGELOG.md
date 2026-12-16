@@ -10,6 +10,7 @@
 - 计划审批与熔断解锁独立生效。“确认”“OK”“LGTM”以及纯短确认组合（如“OK，可以执行”）仅批准待审计划。解除熔断需要明确授权。
 - 补充“先制定详细计划”“本轮只读”等中英文表达，按子句识别否定、暂缓、问句和引用示例，避免“不要修改原有接口，新增 v2”被误锁只读或批准后附带提问导致授权失效；进一步支持英文祈使/等待确认计划与独立子句只读表达（如 `make a plan in steps`、`wait for my ok before you edit`、`no changes yet`），并剥离正文夹带的 Markdown 引用行（`> ...`）以防粘贴外部报告误触发指令锁。
 - 默认敏感路径规则补齐 `*.env`、`*.env.*`、`.envrc`、`~/.gnupg/`、`id_*` 私钥、`*.pfx`、`.netrc`、`.npmrc`、`.pypirc` 与 `.git-credentials`，并在 `PreToolUse` 路径与终端读取检测中剥离 `.bak`/`.backup`/`.old`/`~` 等凭据备份后缀（保留 `.env.example` 模板与常规代码文件豁免）；`public_config` 展示脱敏保留 `--maxfail=1`、`-count=1`、`CI=true` 等非敏感命令行选项与开关，同时继续隐藏密钥类赋值参数。
+- 精确将 `.git/info/exclude` 与 `.git/info/attributes`（含 worktree/submodule 对应路径）归为与 `.gitignore` 等价的非源码路径以避免误触发源码交付门禁；同时将 `.git/config`、`.git/config.worktree`、`.git/hooks/*` 及裸 `.git` 指针文件纳入自保护写入确认守卫（Plan 锁未获批时继续优先硬拒绝）。
 
 ### 验收与恢复
 

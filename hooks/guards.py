@@ -186,8 +186,75 @@ def _expand_norm(path_str: str) -> str:
     return normed
 
 
+# 标准 gitdir 内非容器子目录（多级 submodule 扫描遇此边界即停，避免把分支/对象名误判为配置文件）
+_GIT_NON_CONTAINER_DIRS: frozenset[str] = frozenset({
+    "refs", "objects", "logs", "branches", "rr-cache", "sequencer", "rebase-merge", "rebase-apply",
+})
+
+
+def _classify_git_tail(tail: list[str]) -> str:
+    """将单个 `.git` 目录后的相对路径分段归类为 protected / local_ignore / other。"""
+    cur = tail
+    while cur:
+        if cur in (["config"], ["config.worktree"]) or cur[0] == "hooks":
+            return "protected"
+        if cur in (["info", "exclude"], ["info", "attributes"]):
+            return "local_ignore"
+        if cur[0] == "worktrees":
+            if len(cur) < 3:
+                return "other"
+            cur = cur[2:]
+            continue
+        if cur[0] == "modules":
+            if len(cur) < 3:
+                return "other"
+            # 支持多级路径 submodule（如 modules/vendor/lib/...）及与 worktrees 嵌套组合，至少消费 1 段模块名
+            rest = cur[2:]
+            advanced = False
+            for idx in range(len(rest)):
+                sub = rest[idx:]
+                head = sub[0]
+                if head in _GIT_NON_CONTAINER_DIRS:
+                    return "other"
+                if sub in (["config"], ["config.worktree"]) or head == "hooks":
+                    return "protected"
+                if sub in (["info", "exclude"], ["info", "attributes"]):
+                    return "local_ignore"
+                if head in ("modules", "worktrees"):
+                    cur = sub
+                    advanced = True
+                    break
+            if advanced:
+                continue
+            return "other"
+        return "other"
+    return "other"
+
+
+def _classify_git_path(norm_lower: str) -> str | None:
+    """判定规范化路径是否指向裸 `.git` 指针文件或位于 `.git/` 目录内部，返回 protected / local_ignore / other；否则返回 None。"""
+    cleaned = re.sub(r"^[a-z]:(?!/)", "", norm_lower.rstrip("/"))
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts:
+        return None
+    git_indices = [i for i, seg in enumerate(parts) if seg == ".git"]
+    if not git_indices:
+        return None
+    # 末尾为 `.git`（如 submodule / linked worktree 根 `.git` 指针文件，可重定向 gitdir/config/hooks）直接受保护
+    if parts[-1] == ".git":
+        return "protected"
+    kinds = [_classify_git_tail(parts[idx + 1 :]) for idx in git_indices]
+    # Fail-closed：任一 `.git` 层级命中受保护配置/钩子即判定受保护，防止嵌套 `.git` 绕过
+    if "protected" in kinds:
+        return "protected"
+    # 仅单一 `.git` 层级且直接指向本地忽略/属性文件时才豁免，防止经由 modules/worktrees 嵌套 `.git` 透穿
+    if len(git_indices) == 1 and kinds[0] == "local_ignore":
+        return "local_ignore"
+    return "other"
+
+
 def is_protected_guard_config_path(path_str: str) -> bool:
-    """判断目标路径是否属于护栏、插件或 MCP 关键配置文件（防止静默自篡改）。"""
+    """判断目标路径是否属于护栏、插件、MCP 或 Git 关键配置/钩子文件（防止静默自篡改）。"""
     if not path_str or not path_str.strip():
         return False
     norm = _expand_norm(path_str).rstrip("/").lower()
@@ -198,7 +265,7 @@ def is_protected_guard_config_path(path_str: str) -> bool:
         return True
     if norm.endswith("/agy-pilot/config.json"):
         return True
-    return False
+    return _classify_git_path(norm) == "protected"
 
 
 def _is_broad_keyword_pattern(pat: str) -> bool:
@@ -558,9 +625,14 @@ def check_dangerous_command(cmd: str) -> str | None:
 
 
 def is_source_file(path_str: str) -> bool:
-    """判断修改路径是否为源码/配置（排除纯文档、图片、说明文件）。"""
+    """判断修改路径是否为源码/配置（排除纯文档、图片、说明及本地 Git 忽略/属性文件）。"""
     norm = _expand_norm(path_str)
     lower = norm.lower()
+    git_kind = _classify_git_path(lower)
+    if git_kind == "local_ignore":
+        return False
+    if git_kind is not None:
+        return True
     basename = os.path.basename(lower)
     if basename in NON_SOURCE_BASENAMES:
         return False
