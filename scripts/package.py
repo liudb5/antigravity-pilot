@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 from hooks.privacy_scanner import check_panel_freshness, run_privacy_audit
 
 FILES = (
-    "plugin.json", "hooks.json", "mcp_config.json", "README.md", "README.en.md", "CHANGELOG.md",
+    "plugin.json", "hooks.json", "mcp_config.json", "README.md", "README.en.md", "CHANGELOG.md", "LICENSE",
     "scripts/pilot_cli.py", "scripts/install.sh", "scripts/install.ps1", "assets/logo.svg",
     "mcp/panel/panel.html", "mcp/server.py", "rules/AGENTS.md",
 )

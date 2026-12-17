@@ -31,7 +31,7 @@ if (Test-Path $TargetDir) {
 }
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
-foreach ($file in @("plugin.json", "hooks.json", "mcp_config.json", "README.md", "README.en.md", "CHANGELOG.md")) {
+foreach ($file in @("plugin.json", "hooks.json", "mcp_config.json", "README.md", "README.en.md", "CHANGELOG.md", "LICENSE")) {
   Copy-Item (Join-Path $RepoRoot $file) -Destination $TargetDir -Force
 }
 
