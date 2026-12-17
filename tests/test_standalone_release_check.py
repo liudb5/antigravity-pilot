@@ -101,6 +101,22 @@ class Evidence(unittest.TestCase):
         self.assertTrue(rows(report)["e2e"]["prior_failure"])
         self.assertTrue(rows(report)["e2e"]["blocking"])
 
+    def test_prior_optional_unknown_not_blocking_while_failed_then_incomplete_still_blocks(self):
+        ok_report = checks.evaluate({"required": ["lint"], "revision": "r2", "runs": [
+            {"check": "e2e", "revision": "r1", "exit": None, "complete": True},
+            {"check": "lint", "revision": "r2", "exit": 0, "complete": True}]})
+        self.assertEqual(ok_report["outcome"], "READY")
+        self.assertEqual(rows(ok_report)["e2e"]["status"], "stale")
+        self.assertFalse(rows(ok_report)["e2e"]["blocking"])
+
+        blocked_report = checks.evaluate({"required": ["lint"], "revision": "r2", "runs": [
+            {"check": "e2e", "revision": "r1", "exit": 1, "complete": True},
+            {"check": "e2e", "revision": "r1", "exit": 0, "complete": False},
+            {"check": "lint", "revision": "r2", "exit": 0, "complete": True}]})
+        self.assertEqual(blocked_report["outcome"], "INCOMPLETE")
+        self.assertTrue(rows(blocked_report)["e2e"]["prior_failure"])
+        self.assertTrue(rows(blocked_report)["e2e"]["blocking"])
+
     def test_inconclusive_retry_keeps_old_failure_exit(self):
         report = checks.evaluate({"required": ["unit"], "revision": "r2", "runs": [
             {"check": "unit", "revision": "r1", "exit": 9, "complete": True},

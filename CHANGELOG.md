@@ -9,7 +9,7 @@
 - 区分 Git 分支查询（含 `--format`/`--sort`/`--points-at` 独立值参数）和修改、搜索选项和字面量；拦截 Ruff/ESLint 自动修复、Jest/Vitest 快照更新（`-u`/`--updateSnapshot`/`--update`）及未带 `--noEmit` 的 `tsc` 锁内运行。多项限制同时命中时优先执行硬拒绝。
 - 计划审批与熔断解锁独立生效。“确认”“OK”“LGTM”以及纯短确认组合（如“OK，可以执行”）仅批准待审计划。解除熔断需要明确授权。
 - 补充“先制定详细计划”“本轮只读”等中英文表达，按子句识别否定、暂缓、问句和引用示例，避免“不要修改原有接口，新增 v2”被误锁只读或批准后附带提问导致授权失效；进一步支持英文祈使/等待确认计划与独立子句只读表达（如 `make a plan in steps`、`wait for my ok before you edit`、`no changes yet`），并剥离正文夹带的 Markdown 引用行（`> ...`）以防粘贴外部报告误触发指令锁。
-- 默认敏感路径规则补齐 `*.env`、`*.env.*`、`.envrc`、`~/.gnupg/`、`id_*` 私钥、`*.pfx`、`.netrc`、`.npmrc`、`.pypirc` 与 `.git-credentials`，并在 `PreToolUse` 路径与终端读取检测中剥离 `.bak`/`.backup`/`.old`/`~` 等凭据备份后缀（保留 `.env.example` 模板与常规代码文件豁免）；`public_config` 展示脱敏保留 `--maxfail=1`、`-count=1`、`CI=true` 等非敏感命令行选项与开关，同时继续隐藏密钥类赋值参数。
+- 默认敏感路径规则补齐 `*.env`、`*.env.*`、`.envrc`、`~/.gnupg/`、`id_*` 私钥、`*.pfx`、`.netrc`、`.npmrc`、`.pypirc` 与 `.git-credentials`，并在 `PreToolUse` 路径与终端读取检测中剥离 `.bak`/`.backup`/`.old`/`~` 等凭据备份后缀（保留 `.env.example` 模板与常规代码文件豁免）；`public_config` 展示脱敏保留 `--maxfail=1`、`-count=1`、`CI=true` 等非敏感命令行选项与开关，同时加固 `redact()` 对带前后缀或空格分隔的敏感 CLI 开关（如 `--secret-key=`、`--password-val=`、`--token-value=`、`--api-key-v2=`、`--client-secret-key <val>`、`--auth=`、`--dsn=`）的脱敏拦截。
 - 精确将 `.git/info/exclude` 与 `.git/info/attributes`（含 worktree/submodule 对应路径）归为与 `.gitignore` 等价的非源码路径以避免误触发源码交付门禁；同时将 `.git/config`、`.git/config.worktree`、`.git/hooks/*` 及裸 `.git` 指针文件纳入自保护写入确认守卫（Plan 锁未获批时继续优先硬拒绝）。
 
 ### 验收与恢复
@@ -31,6 +31,11 @@
 - 验收识别检查项前先剥离 `2>&1`、`>/dev/null` 等不影响退出码的重定向（引号内保持原样），`pytest 2>&1` 与 `pytest` 视为同一检查项；带管道的运行不再被切成 `pytest 2>` 这类无法重跑的残缺记录，补跑原命令即可消除未知状态。`requiredChecks` 与 `deliveryTestCmd` 使用同一规范化，配置 `npm test >/dev/null` 原样执行即可通过，等价项自动去重。
 - 面板增删敏感路径规则改为服务端持锁单条执行（`pilot_update_config` 新增 `listOp`），前端按序排队，连续添加时不再丢失先前规则。
 - 在常驻规则、`release-check`、`outer-loop-learn`、专职子 Agent、完工独立盲审提示与独立分发包 `pilot-release-check` 中补齐并对齐「根因优先（≤3 行）」「先失败再修复（同命令复跑转绿）」「重构守契约」「以拒绝合并标准审 Diff 并明示剩余风险」及「具体 Bug 优先沉淀为回归测试」的协作纪律，兼顾省额单会话与多 Agent 流程。
+- 收敛交付测试门禁误拦与提示可读性：
+  - 非必需检查以管道、分号、多行或掩盖退出码等不可靠形式运行且未报错时，拒绝认证通过但不写入永久阻塞项，也不覆写既有可靠通过的 `lastTestCmd`；旧源码版本（`stale`）的非必需普通 `unknown` 在最终版本跑通有效检查后不再永久阻塞门禁（同步演进 `standalone/pilot-release-check` 的旧版可选 `unknown` 语义并保持双端同构）。
+  - 为队列溢出淘汰（含当前版与旧版延迟入队）、历史截断、撤销兜底（含 `seq=0` 占位）与损坏恢复降级产生的 `unknown` 统一标记 `hardBlock=True` 并落盘 `evidenceFloor` 未知下界，加载净化对非法类型 `hardBlock` 执行 fail-closed 强制保留，确保安全红线绝不被取消重跑、旧版延迟通过或配置损坏洗绿。
+  - `reconcile_pending()` 为 `lookup_evidence`、`inspect_call_in_transcript` 与 `lookup_planner_step_bounds` 统一补齐 `1MB` 兜底尾读窗口并共享单次对账尾块缓存 `tail_cache`，防止长会话在途测试滚出 `256KB` 窗口而无法结算或漏拦匿名取消。
+  - `SessionStart`（及配置翻转时）与 `Stop`（自动重试/交付门禁）向模型展示经 `redact()` 脱敏的可读必需检查与 `.agents/agy-pilot.json` 指引（超长截断带省略号、重试时明确失败项优先排序、提醒无需重复输出完整交付总结），同时通过 `audit_text` 严格隔离，保证 `sessions/*.json` 与 `audit.jsonl` 继续只落盘短哈希。
 
 ### 性能与维护
 

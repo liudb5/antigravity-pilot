@@ -12,7 +12,9 @@ from core import failure_tracker, verification
 from core.redaction import command_label, fingerprint, safe_project_label, safe_project_name
 from hooks.guards import _strip_env_prefix, is_test_or_verify_command, has_masked_exit_code
 from hooks.transcript_tail import (
+    FALLBACK_TAIL_READ_BYTES,
     NOT_EXECUTED_STATUSES,
+    TAIL_READ_BYTES,
     has_failure_after_step,
     inspect_call_in_transcript,
     inspect_step_results_window,
@@ -4116,6 +4118,12 @@ def reconcile_pending(
     has_plain = bool(update_failures and session.get("pendingPlainOutcomes"))
     if not path or (not has_checks and not has_plain):
         return False
+    try:
+        allow_fallback_tail = path.is_file() and path.stat().st_size > TAIL_READ_BYTES
+    except OSError:
+        allow_fallback_tail = False
+    # 单次对账周期内按窗口字节数缓存尾块，兼顾大日志 1MB 兜底一致性与 I/O 性能
+    tail_cache: dict[int, tuple[str, bool] | None] = {}
     changed = False
     if has_checks:
         queue = session["pendingReconciles"]
@@ -4131,10 +4139,7 @@ def reconcile_pending(
                 else (own_step if type(own_step) is int else None)
             )
             item_cid = str(item.get("callId") or "").strip()
-            err, code, matched = lookup_evidence(
-                path,
-                own_step,
-                item_cid,
+            lookup_kw = dict(
                 cmd_hash=str(item.get("cmdHash") or ""),
                 min_step=item.get("minStep"),
                 launch_floor=item.get("launchFloor"),
@@ -4142,7 +4147,18 @@ def reconcile_pending(
                     session, item["revision"], item.get("launchFloor")
                 ),
                 exclude_steps=claimed - {own_step},
+                tail_cache=tail_cache,
             )
+            err, code, matched = lookup_evidence(path, own_step, item_cid, **lookup_kw)
+            used_fallback = False
+            # 长会话中在途调用结果行滚出 256KB 默认尾读窗时，按需以 1MB 兜底尾读一次
+            if not err and code is None and allow_fallback_tail:
+                fb_err, fb_code, fb_matched = lookup_evidence(
+                    path, own_step, item_cid, max_bytes=FALLBACK_TAIL_READ_BYTES, **lookup_kw
+                )
+                if fb_err or fb_code is not None or (matched is None and type(fb_matched) is int):
+                    err, code, matched = fb_err, fb_code, fb_matched
+                    used_fallback = True
             if type(matched) is int:
                 # 命中结果行（哪怕仍在 RUNNING）即绑定并认领，同时保留原始启动步号防跨轮越界误判
                 if orig_start_step is not None and type(item.get("startStep")) is not int:
@@ -4154,7 +4170,14 @@ def reconcile_pending(
                 claimed.add(matched)
             item_pstep: int | None = None
             if item_cid:
-                c_info = inspect_call_in_transcript(path, item_cid)
+                inspect_bytes = FALLBACK_TAIL_READ_BYTES if used_fallback else TAIL_READ_BYTES
+                c_info = inspect_call_in_transcript(
+                    path, item_cid, max_bytes=inspect_bytes, tail_cache=tail_cache
+                )
+                if c_info.get("plannerStep") is None and allow_fallback_tail and inspect_bytes < FALLBACK_TAIL_READ_BYTES:
+                    c_info = inspect_call_in_transcript(
+                        path, item_cid, max_bytes=FALLBACK_TAIL_READ_BYTES, tail_cache=tail_cache
+                    )
                 if type(c_info.get("plannerStep")) is int:
                     item_pstep = c_info["plannerStep"]
             start_cands = [s for s in (orig_start_step, item_pstep) if type(s) is int]
@@ -4265,12 +4288,24 @@ def reconcile_pending(
                 orig_start_step if (type(orig_start_step) is int and orig_start_step != item_step) else None
             )
             if eff_pstep is None and (type(item_step) is int or item_cid):
+                bounds_bytes = FALLBACK_TAIL_READ_BYTES if used_fallback else TAIL_READ_BYTES
                 eff_pstep, _ = lookup_planner_step_bounds(
                     path,
                     item_step,
                     call_id=item_cid,
                     cmd_hash=item_cmd_hash,
+                    max_bytes=bounds_bytes,
+                    tail_cache=tail_cache,
                 )
+                if eff_pstep is None and allow_fallback_tail and bounds_bytes < FALLBACK_TAIL_READ_BYTES:
+                    eff_pstep, _ = lookup_planner_step_bounds(
+                        path,
+                        item_step,
+                        call_id=item_cid,
+                        cmd_hash=item_cmd_hash,
+                        max_bytes=FALLBACK_TAIL_READ_BYTES,
+                        tail_cache=tail_cache,
+                    )
             # 提交端取消与溢出双保险：若结果行落盘前该调用已被匿名取消，或入队缺乏 PreToolUse 启动证据且命中检查取消溢出区，
             # 绝不将延迟日志结算为通过，直接按取消收尾。
             if is_cancelled_invocation(
@@ -4425,7 +4460,20 @@ def reconcile_pending(
                 path,
                 own_step,
                 p_cid,
+                tail_cache=tail_cache,
             )
+            p_used_fallback = False
+            if not err and code is None and allow_fallback_tail:
+                fb_err, fb_code, fb_matched = lookup_evidence(
+                    path,
+                    own_step,
+                    p_cid,
+                    max_bytes=FALLBACK_TAIL_READ_BYTES,
+                    tail_cache=tail_cache,
+                )
+                if fb_err or fb_code is not None or (matched is None and type(fb_matched) is int):
+                    err, code, matched = fb_err, fb_code, fb_matched
+                    p_used_fallback = True
             if type(matched) is int:
                 if orig_start_step is not None and type(item.get("startStep")) is not int:
                     item["startStep"] = orig_start_step
@@ -4436,7 +4484,14 @@ def reconcile_pending(
                     changed = True
             p_pstep: int | None = None
             if p_cid:
-                p_info = inspect_call_in_transcript(path, p_cid)
+                p_inspect_bytes = FALLBACK_TAIL_READ_BYTES if p_used_fallback else TAIL_READ_BYTES
+                p_info = inspect_call_in_transcript(
+                    path, p_cid, max_bytes=p_inspect_bytes, tail_cache=tail_cache
+                )
+                if p_info.get("plannerStep") is None and allow_fallback_tail and p_inspect_bytes < FALLBACK_TAIL_READ_BYTES:
+                    p_info = inspect_call_in_transcript(
+                        path, p_cid, max_bytes=FALLBACK_TAIL_READ_BYTES, tail_cache=tail_cache
+                    )
                 if type(p_info.get("plannerStep")) is int:
                     p_pstep = p_info["plannerStep"]
             p_start_cands = [s for s in (orig_start_step, p_pstep) if type(s) is int]

@@ -16,7 +16,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 from core import failure_tracker, verification  # noqa: E402
-from core.redaction import command_label, fingerprint, safe_path  # noqa: E402
+from core.redaction import command_label, fingerprint, redact, safe_path  # noqa: E402
 from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
 from hooks.guards import (  # noqa: E402
@@ -196,6 +196,52 @@ def _effective_quota_saver(
     return bool(config.get("quotaSaverMode", False))
 
 
+def _clip_cmd_text(text: str, limit: int = 120) -> str:
+    """安全裁剪可读命令展示长度，超长时附带省略号以免被误当作完整命令。"""
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _quote_inline_cmd(text: str) -> str:
+    """将可读命令安全包裹为行内代码，兼容含反引号的命令。"""
+    if "`" not in text:
+        return f"`{text}`"
+    fence = "``"
+    while fence in text:
+        fence += "`"
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _readable_required_map(config: dict[str, Any]) -> dict[str, str]:
+    """为当前配置的必需检查构造 {脱敏短标签: redact 可读命令} 映射（仅用于运行期模型提示，绝不落盘）。"""
+    mapping: dict[str, str] = {}
+    collisions: set[str] = set()
+    for cmd in verification.required_commands(config):
+        label = command_label(cmd)
+        readable = _clip_cmd_text(redact(cmd), 120)
+        if not label or not readable:
+            continue
+        if label in mapping and mapping[label] != readable:
+            collisions.add(label)
+        else:
+            mapping[label] = readable
+    for dup in collisions:
+        mapping.pop(dup, None)
+    return mapping
+
+
+def _format_required_list(cmds: list[str], *, limit: int = 5) -> str:
+    """格式化发给模型的脱敏可读必需检查列表（截断并保留总数提示）。"""
+    shown = [_clip_cmd_text(redact(c), 120) for c in cmds[:limit] if redact(c).strip()]
+    if not shown:
+        return ""
+    suffix = f" 等共 {len(cmds)} 项" if len(cmds) > limit else ""
+    return "、".join(_quote_inline_cmd(c) for c in shown) + suffix
+
+
 def _policy_messages(
     config: dict[str, Any], session: dict[str, Any] | None = None
 ) -> tuple[str, list[str]]:
@@ -208,11 +254,15 @@ def _policy_messages(
     prefer_builtin = bool(config.get("preferBuiltinSubagents", True))
     pre_plan_rev = bool(config.get("prePlanReview", False))
     post_plan_rev = bool(config.get("postPlanBlindReview", False))
+    gate_req_cmds = verification.required_commands(config) if config.get("deliveryTestGate") else []
     policy_key = (
         f"{routing_mode}|{badge_mode}|{account_tier}|quiet={int(config.get('hookNoticeMode') == 'off')}|pred={int(pred_on)}|quota={int(quota_on)}"
         f"|builtin={int(prefer_builtin)}|preplan={int(pre_plan_rev)}|postrev={int(post_plan_rev)}"
     )
     policy_key += f"|solo={int(bool((session or {}).get('turnOverrides', {}).get('noAgents')))}"
+    if gate_req_cmds:
+        # 仅将必需检查列表的 8 位哈希编入策略指纹，绝不落盘原始命令文本
+        policy_key += f"|gate={fingerprint(chr(10).join(gate_req_cmds))[:8]}"
     last_tokens = set(str((session or {}).get("lastInjectedPolicyKey") or "").split("|"))
 
     msgs: list[str] = []
@@ -257,6 +307,19 @@ def _policy_messages(
             msgs.append(on_msg)
         elif prev_token in last_tokens:
             msgs.append(off_msg)
+
+    if gate_req_cmds:
+        formatted_reqs = _format_required_list(gate_req_cmds)
+        if formatted_reqs:
+            msgs.append(
+                f"[AGY Pilot 交付测试门禁] 已开启：修改源码后须在工作区根目录原样跑通必需检查："
+                f"{formatted_reqs}（可在 `.agents/agy-pilot.json` 或 AGY Pilot 面板核对）。"
+            )
+    elif any(tok.startswith("gate=") for tok in last_tokens):
+        if not config.get("deliveryTestGate"):
+            msgs.append("[AGY Pilot 交付测试门禁] 已关闭：不再强制要求交付前补跑必需检查。")
+        else:
+            msgs.append("[AGY Pilot 交付测试门禁] 必需检查清单已清空：修改源码后按常规跑通有效测试即可。")
 
     return policy_key, msgs
 
@@ -2544,12 +2607,12 @@ def _handle_stop(
             return allow_stop()
         total_actions = int(session.get("totalActionCount") or 0)
 
-        def pull_back(reason: str, *, audit: bool = True) -> bool:
-            """拉回模型继续处理，并记录本次拉回时的动作数供无进展刹车使用。"""
+        def pull_back(reason: str, *, audit: bool = True, audit_text: str | None = None) -> bool:
+            """拉回模型继续处理，并记录本次拉回时的动作数供无进展刹车使用（audit_text 仅落盘脱敏短标签）。"""
             nonlocal decision_payload, audit_reason
             session["lastStopActionCount"] = total_actions
             decision_payload = {"decision": "continue", "reason": reason}
-            audit_reason = reason if audit else None
+            audit_reason = (audit_text if audit_text is not None else reason) if audit else None
             return True
 
         # 1. 若触发熔断：弹窗确认模式下若已弹过框（用户拒绝）则直接放行汇报；否则首次拉回提示确认/诊断
@@ -2611,16 +2674,32 @@ def _handle_stop(
 
         rows = verification.snapshot(session)
         blocking = [row["name"] for row in rows if row["blocking"]]
+        readable_req = _readable_required_map(config)
         # 3. 最近一次测试失败 -> 拉回自动修复
         if session.get("lastTestPassed") is False or any(
             row["status"] == "failed" or row.get("priorFailure") for row in rows
         ):
             session["retryCount"] = current_retries + 1
-            return pull_back(
+            # 优先展示明确失败/此前失败项，避免被多条未执行必需检查截断遮挡
+            blocking_rows = sorted(
+                (row for row in rows if row["blocking"]),
+                key=lambda r: (0 if (r["status"] == "failed" or r.get("priorFailure")) else 1),
+            )
+            blocking_readable = [
+                readable_req.get(row["name"], row["name"]) if row["required"] else row["name"]
+                for row in blocking_rows
+            ]
+            has_req_hint = any(row["blocking"] and row["required"] for row in rows)
+            cfg_tip = "（必需检查可在 `.agents/agy-pilot.json` 或面板核对）" if has_req_hint else ""
+            prefix = (
                 f"[AGY Pilot 自动重试 {session['retryCount']}/{effective_max}] "
                 "仍有测试/校验尚未通过，请定位失败项并复验。"
                 + failure_tracker.guidance(session)
-                + " ".join(blocking)[:180]
+            )
+            detail_readable = _clip_cmd_text("；".join(blocking_readable[:5]), 360)
+            return pull_back(
+                prefix + detail_readable + cfg_tip,
+                audit_text=prefix + " ".join(blocking)[:180],
             )
 
         # 4. 开启交付测试门禁且改完源码（含跨 /compact 延续）后尚未跑通验证 -> 拉回补跑验证
@@ -2628,11 +2707,40 @@ def _handle_stop(
             session.get("dirtySinceLastTest") or carryover_dirty or verification.verdict(session) is not True
         ):
             session["retryCount"] = current_retries + 1
-            custom_cmd = "、".join(blocking[:5]) or command_label(config.get("deliveryTestCmd") or "")
-            cmd_hint = f"（待核对 {custom_cmd}）" if custom_cmd else ""
+            req_blocking = [row["name"] for row in rows if row["blocking"] and row["required"]]
+            other_blocking = [row["name"] for row in rows if row["blocking"] and not row["required"]]
+            # 模型运行期提示使用经 redact 脱敏后的可读命令；落盘审计严格保持短哈希标签
+            req_readable = [readable_req.get(name, name) for name in req_blocking[:5]]
+            model_parts: list[str] = []
+            audit_parts: list[str] = []
+            has_cfg_req = False
+            if req_blocking:
+                model_parts.append(f"必需检查：{'、'.join(req_readable)}")
+                audit_parts.append(f"必需检查：{'、'.join(req_blocking[:5])}")
+                has_cfg_req = True
+            if other_blocking:
+                model_parts.append(f"待确认项：{'、'.join(other_blocking[:5])}")
+                audit_parts.append(f"待确认项：{'、'.join(other_blocking[:5])}")
+            if not audit_parts:
+                raw_fallback = str(config.get("deliveryTestCmd") or "").strip()
+                fallback_label = command_label(raw_fallback)
+                fallback_readable = _clip_cmd_text(redact(raw_fallback), 120)
+                if fallback_label:
+                    model_parts.append(f"必需检查：{fallback_readable or fallback_label}")
+                    audit_parts.append(f"必需检查：{fallback_label}")
+                    has_cfg_req = True
+            model_hint = f"（{'；'.join(model_parts)}）" if model_parts else ""
+            audit_hint = f"（{'；'.join(audit_parts)}）" if audit_parts else ""
+            cfg_note = "可在 `.agents/agy-pilot.json` 或面板核对必需检查；" if has_cfg_req else ""
             return pull_back(
                 f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
-                f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{cmd_hint}，请补跑验证后再交付。"
+                f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{model_hint}，"
+                f"{cfg_note}请补跑验证或仅简要说明无法执行的客观原因，无需重复输出此前已完整的交付总结。",
+                audit_text=(
+                    f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
+                    f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{audit_hint}，"
+                    "请补跑验证或仅简要说明无法执行的客观原因，无需重复输出此前已完整的交付总结。"
+                ),
             )
 
         # 5. 开启完工独立盲审且本轮在已批准计划下修改了源码、但尚未调起内置 research -> 最多补拉 1 次

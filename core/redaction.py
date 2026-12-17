@@ -6,14 +6,14 @@ import re
 
 # 多数 Hook 只需要 fingerprint。由 re 在首次实际脱敏或生成标签时编译并缓存规则。
 _SECRET_KEY_RE = re.compile(
-    r"(?i)(?:password|passphrase|secret|token|cookie|api[_-]?key|authorization|bearer)"
+    r"(?i)(?:password|passphrase|passwd|secret|token|cookie|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|bearer|(?<![a-z])(?:auth|dsn)(?![a-z]))"
 )
 _SCALAR_ASSIGN_RHS_RE = re.compile(r"(?i)^(?:-?\d+|true|false|on|off|yes|no)$")
 _ASSIGN = (
     r"""(?ix)(?:"""
-    r"""\b(?:[a-z][\w.-]*?(?:password|passphrase|secret|token|cookie|api[_-]?key|authorization)"""
-    r"""|password|passphrase|secret|token|cookie|api[_-]?key|authorization|bearer)\b"""
-    r"""[\s"']*(?:[:=]\s*|\s+)(?:bearer\s+|basic\s+)?"""
+    r"""(?:^|(?<=\s))--?[a-z0-9_.-]*?(?:password|passphrase|passwd|secret|token|cookie|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|bearer|(?<![a-z])(?:auth|dsn)(?![a-z]))[\w.-]*(?:[:=]\s*|\s+(?:bearer\s+|basic\s+)?)"""
+    r"""|\b[a-z][\w.-]*?(?:password|passphrase|passwd|secret|token|cookie|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|(?<![a-z])(?:auth|dsn)(?![a-z]))[\w.-]*[\s"']*[:=]\s*(?:bearer\s+|basic\s+)?"""
+    r"""|\b(?:password|passphrase|passwd|secret|token|cookie|api[_-]?key|authorization|bearer)\b[\s"']*(?:[:=]\s*|\s+)(?:bearer\s+|basic\s+)?"""
     r"""|(?<![-\w.])[a-z_]\w*(?==)\s*=\s*"""
     r""")(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
 )

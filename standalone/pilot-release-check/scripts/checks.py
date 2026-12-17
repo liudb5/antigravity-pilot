@@ -113,7 +113,7 @@ def summarize(name, required, revision, history):
     else:
         previous, old_revision, old_code = past
         row.update(status="stale", reason="older_revision", revision=old_revision,
-                   exit=old_code, blocking=required or previous != "passed")
+                   exit=old_code, blocking=required or previous == "failed")
     if row["blocking"] and row["status"] in ("stale", "unknown") and past and past[0] == "failed":
         row["prior_failure"] = True
     return row

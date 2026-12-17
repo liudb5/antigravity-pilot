@@ -13,6 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core import verification
 from core.redaction import command_label, fingerprint, public_config, redact, safe_path
 from core.verification import verdict
 from hooks.config import load_config, save_config
@@ -8646,3 +8647,586 @@ class TwentyThirdRoundAuditRegressionTests(_AuditRegressionBase):
                 else:
                     self.assertIs(rep["passed"], False if r2_failed else None)
                     self.assertEqual(stop_res.get("decision"), "continue")
+
+
+class OptionalUnknownGateConvergenceTests(ReconcileCase):
+    """回归验证：非必需不可靠/陈旧 unknown 不再永久死锁交付测试门禁，同时严守全部安全红线。"""
+
+    def _edit(self, call_id: str, path: str = "app.go", *, tp: Path | None = None, step: int | None = None) -> None:
+        kw = {"transcriptPath": str(tp)} if tp else {}
+        if step is not None:
+            kw["stepIdx"] = step
+        self.event(
+            "PostToolUse",
+            toolCall={"name": "edit_file", "id": call_id, "args": {"Path": str(self.workspace / path)}},
+            **kw,
+        )
+
+    def test_unreliable_optional_checks_do_not_leave_permanent_blockers(self):
+        """非必需管道/分号/掩盖命令未报错时不欠永久阻塞债，但仅跑它们绝不放行、明确失败仍阻断，必需项仍严格拦截。"""
+        # 1a. 未配置 requiredChecks：仅跑不可靠非必需命令不放行，随后跑通可靠测试即可一次放行
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复逻辑")
+        self._edit("e1")
+        for idx, cmd in enumerate((
+            "go test -v ./pvp/... | tail -n 30",
+            "go test -run TestMail ./mail/... | head -n 20",
+            "go test ./utils/... ; echo ok",
+            "go test ./db/... || true",
+        ), 1):
+            self.command(cmd, "PostToolUse", f"u{idx}", exitCode=0)
+        st = self.state()
+        self.assertEqual(st["checks"], {})
+        self.assertTrue(st["dirtySinceLastTest"])
+        self.assertIsNone(verdict(st))
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"), "continue")
+
+        # 补跑可靠验证命令后立即放行，不残留幽灵指纹
+        self.command("go test -mod=vendor -race -count=2 ./utils/...", "PostToolUse", "ok1", exitCode=0)
+        st_ok = self.state()
+        self.assertIs(verdict(st_ok), True)
+        self.assertFalse(st_ok["dirtySinceLastTest"])
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), {})
+        # [L2] 已通过后再运行不可靠非必需管道命令，不得覆写先前可靠通过的 lastTestCmd
+        prev_cmd_label = st_ok["lastTestCmd"]
+        self.command("go test -v ./pvp/... | tail -n 10", "PostToolUse", "u_after", exitCode=0)
+        st_after = self.state()
+        self.assertIs(verdict(st_after), True)
+        self.assertEqual(st_after["lastTestCmd"], prev_cmd_label)
+
+        # 1b. 带管道的非必需命令若明确失败（exitCode != 0），必须记为 failed 并阻断交付
+        self.cid = "opt-piped-fail"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复逻辑")
+        self._edit("e2")
+        self.command("go test -v ./pvp/... | tail -n 30", "PostToolUse", "pf1", exitCode=1)
+        self.command("go test ./utils/...", "PostToolUse", "ok2", exitCode=0)
+        self.assertIs(verdict(self.state()), False)
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"), "continue")
+
+        # 1c. 命中 requiredChecks 的管道命令依然保持 unknown 阻塞，必须原样重跑通过
+        self.cid = "req-piped-still-blocks"
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        self.event("PreInvocation", lastUserInput="修复逻辑")
+        self._edit("e3")
+        self.command("pytest -q | tail -5", "PostToolUse", "rp1", exitCode=0)
+        self.assertEqual(self.rows()["pytest -q"], "unknown")
+        self.assertIsNone(verdict(self.state()))
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"), "continue")
+
+    def test_stale_optional_unknown_from_temp_worktree_unblocks_after_final_pass(self):
+        """旧源码版本在临时 worktree 中遗留的非必需普通 unknown，在最终版本跑通正式测试后不再死锁 Stop。"""
+        self.cid = "stale-worktree-unknown"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        tp = self.root / "wt.jsonl"
+        self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复并验收"}])
+        self.event("PreInvocation", lastUserInput="修复并验收", transcriptPath=str(tp))
+        self._edit("e1", tp=tp, step=1)
+        # 在 3 个不同临时 worktree 目录下发起非必需测试且宿主未落盘退出码 -> 滞留为 r1 的 unknown
+        for idx in range(1, 4):
+            wt_dir = self.root / f"tmp-wt-{idx}"
+            wt_dir.mkdir(exist_ok=True)
+            process_hook_event(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": self.cid,
+                    "cwd": str(wt_dir),
+                    "workspacePaths": [str(self.workspace)],
+                    "transcriptPath": str(tp),
+                    "toolCall": {
+                        "name": "run_command",
+                        "id": f"wt{idx}",
+                        "args": {"CommandLine": f"go test ./pkg{idx}/..."},
+                    },
+                },
+                self.data,
+            )
+        # 源码继续修改至 r2（清理临时 worktree 后，若尚未跑任何 r2 测试仍必须拦截）
+        self._edit("e2", tp=tp, step=5)
+        self.assertIsNone(verdict(self.state()))
+        self.assertEqual(
+            self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"),
+            "continue",
+        )
+        # 在 r2 跑通最终测试 -> 旧版非必需普通 unknown 显示为 stale 且 blocking=False，Stop 一次放行
+        self.command("go test -mod=vendor -race -count=2 ./utils/...", "PostToolUse", "final1", exitCode=0)
+        rep = build_verification_report(self.cid, self.data)
+        self.assertIs(rep["passed"], True)
+        stale_rows = [r for r in rep["checks"] if r["status"] == "stale"]
+        self.assertEqual(len(stale_rows), 3)
+        self.assertTrue(all(r["blocking"] is False for r in stale_rows))
+        self.assertEqual(
+            self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            {},
+        )
+
+    def test_hard_block_unknown_safety_redlines_remain_blocking_across_revisions(self):
+        """安全红线校验：priorFailure、当前版本在途 unknown、历史截断/溢出/损坏降级 hardBlock 跨版本仍强阻塞，重跑通过后清零。"""
+        # (a) 明确失败跨版本（priorFailure）仍强阻塞
+        self.cid = "redline-prior-fail"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复")
+        self._edit("e1")
+        self.command("go test ./a/...", "PostToolUse", "f1", exitCode=1)
+        self._edit("e2")
+        self.command("go test ./b/...", "PostToolUse", "p1", exitCode=0)
+        self.assertIsNone(verdict(self.state()))
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"), "continue")
+
+        # (b) 当前版本 rev 仍在途的非必需 unknown 依然阻塞
+        self.cid = "redline-current-rev-unknown"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        tp = self.root / "cur_rev.jsonl"
+        self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
+        self.event("PreInvocation", lastUserInput="修复", transcriptPath=str(tp))
+        self._edit("e1", tp=tp, step=1)
+        self.command("go test ./slow/...", "PostToolUse", "bg1", transcriptPath=str(tp), stepIdx=2, status="RUNNING")
+        self.command("go test ./fast/...", "PostToolUse", "ok1", exitCode=0)
+        self.assertIsNone(verdict(self.state()))
+        self.assertEqual(
+            self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"),
+            "continue",
+        )
+
+        # (c) 损坏会话降级（_downgrade_damaged）带 hardBlock 且跨版本仍强阻塞；同键重跑通过后清除 hardBlock
+        self.cid = "redline-damaged-hardblock"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复")
+        self._edit("e1")
+        self.command("go test ./core/...", "PostToolUse", "ok1", exitCode=0)
+        sess_path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(sess_path.read_text(encoding="utf-8"))
+        # 人为置入合法损坏降级标记（hardBlock=True）以验证跨版本保持阻塞且不靠 evidenceTruncated 单点支撑
+        for chk in raw["checks"].values():
+            chk["status"] = "unknown"
+            chk["exitCode"] = None
+            chk["hardBlock"] = True
+        sess_path.write_text(json.dumps(raw), encoding="utf-8")
+        self._edit("e2")
+        self.command("go test ./other/...", "PostToolUse", "ok2", exitCode=0)
+        rep_blocked = build_verification_report(self.cid, self.data)
+        self.assertIsNone(rep_blocked["passed"])
+        self.assertTrue(any(r["status"] == "stale" and r["blocking"] for r in rep_blocked["checks"]))
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"), "continue")
+        # 原键重跑通过后应清零 hardBlock：随后再次修改到 r3 并跑通其他测试时不再残留假阻塞
+        self.command("go test ./core/...", "PostToolUse", "ok3", exitCode=0)
+        self.assertIs(verdict(self.state()), True)
+        for chk in self.state()["checks"].values():
+            self.assertNotIn("hardBlock", chk)
+        self._edit("e3")
+        self.command("go test ./other/...", "PostToolUse", "ok4", exitCode=0)
+        self.assertIs(verdict(self.state()), True)
+
+        # (d) [H2] checks[*].hardBlock 类型非法时：unknown 项必须 fail-closed 保持 hardBlock=True 并阻断 Stop；passed 项剔除并标恢复
+        self.cid = "redline-h2-tamper-hardblock"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复")
+        self._edit("e1")
+        tp_h2 = self.root / "h2.jsonl"
+        self._append_jsonl(tp_h2, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
+        self.command("go test ./core/...", "PostToolUse", "h2_1", transcriptPath=str(tp_h2), stepIdx=2)
+        self._edit("e2")
+        self.command("go test ./other/...", "PostToolUse", "h2_2", exitCode=0)
+        h2_path = self.data / "sessions" / f"{self.cid}.json"
+        raw_h2 = json.loads(h2_path.read_text(encoding="utf-8"))
+        unk_key = next(k for k, v in raw_h2["checks"].items() if v["status"] == "unknown")
+        pass_key = next(k for k, v in raw_h2["checks"].items() if v["status"] == "passed")
+        raw_h2["checks"][unk_key]["hardBlock"] = "bad-type"
+        raw_h2["checks"][pass_key]["hardBlock"] = True
+        h2_path.write_text(json.dumps(raw_h2), encoding="utf-8")
+        # 即使走 update_session / Stop（不调用 _downgrade_damaged），仍须 fail-closed 保留阻塞
+        stop_h2 = self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop_h2.get("decision"), "continue")
+        st_h2 = self.state()
+        self.assertTrue(st_h2["stateRecovered"])
+        self.assertIs(st_h2["checks"][unk_key].get("hardBlock"), True)
+        self.assertNotIn("hardBlock", st_h2["checks"][pass_key])
+        self.assertIsNone(verdict(st_h2))
+
+    def test_queue_overflow_and_cancel_preserve_hardblock_end_to_end(self):
+        """[H1][H3][M1] 端到端验证：待对账队列溢出（含当前版与旧版）、溢出/歧义撤销后再发起 pending 并取消、损坏恢复对原 unknown 项均保持 hardBlock。"""
+        # 1. [H1] 当前版本与旧版本待对账队列溢出：主路径原为 unknown 的检查项必须被打上 hardBlock=True 并跨版本保持阻塞
+        for old_rev_evict in (False, True):
+            with self.subTest(old_rev_evict=old_rev_evict):
+                self.cid = f"h1-overflow-{old_rev_evict}"
+                self.save(deliveryTestGate=True, requiredChecks=[])
+                tp = self.root / f"h1_{old_rev_evict}.jsonl"
+                self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
+                self.event("PreInvocation", lastUserInput="修复", transcriptPath=str(tp))
+                self._edit("e1", tp=tp, step=1)
+                self.command("go test ./target/...", "PostToolUse", "t0", transcriptPath=str(tp), stepIdx=2)
+                if old_rev_evict:
+                    self._edit("e2", tp=tp, step=3)
+                # 再入队 64 次同一填充检查触发 MAX_PENDING_RECONCILES=64 淘汰 t0（便于后续一键复验排查）
+                for idx in range(1, 65):
+                    self.command("go test ./fill/...", "PostToolUse", f"f{idx}", transcriptPath=str(tp), stepIdx=10 + idx)
+                if not old_rev_evict:
+                    self._edit("e2", tp=tp, step=90)
+                # 在最终版本跑通 fill 与 final -> 被淘汰的 t0 仍应以 hardBlock 跨版本阻塞
+                self.command("go test ./fill/...", "PostToolUse", "ok_fill", exitCode=0)
+                self.command("go test ./final/...", "PostToolUse", "ok_final", exitCode=0)
+                st = self.state()
+                self.assertGreaterEqual(st["pendingQueueOverflows"], 1)
+                t0_key = verification.identity("go test ./target/...")
+                self.assertIs(st["checks"][t0_key].get("hardBlock"), True)
+                self.assertIsNone(verdict(st))
+                self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True).get("decision"), "continue")
+
+                # [H3] 对带 hardBlock 的检查发起一次新重跑随后被取消，绝不得删除或抹除 hardBlock
+                tc_retry = {"name": "run_command", "id": "retry_cancel", "args": {"CommandLine": "go test ./target/..."}}
+                self.event("PreToolUse", transcriptPath=str(tp), toolCall=tc_retry)
+                self.event("PostToolUse", transcriptPath=str(tp), toolCall=tc_retry, stepIdx=95, status="RUNNING")
+                self.event("PostToolUse", transcriptPath=str(tp), toolCall=tc_retry, stepIdx=95, status="CANCELLED")
+                st_after_cancel = self.state()
+                self.assertIn(t0_key, st_after_cancel["checks"])
+                self.assertEqual(st_after_cancel["checks"][t0_key]["status"], "unknown")
+                self.assertIs(st_after_cancel["checks"][t0_key].get("hardBlock"), True)
+                self.assertIsNone(verdict(st_after_cancel))
+
+                # 仅当同键可靠重跑通过后，hardBlock 才清零并放行（同时重跑一次 fill 清掉队列二次淘汰占位）
+                self.command("go test ./fill/...", "PostToolUse", "ok_fill2", exitCode=0)
+                self.command("go test ./target/...", "PostToolUse", "t0_ok", exitCode=0)
+                st_resolved = self.state()
+                self.assertNotIn("hardBlock", st_resolved["checks"][t0_key])
+                self.assertIs(verdict(st_resolved), True)
+
+        # 2. [H3] 歧义撤销（revoke_pass(ambiguous=True)）后再发起 pending 并取消，不得倒退恢复旧通过
+        self.cid = "h3-ambiguous-cancel"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复")
+        self._edit("e1")
+        self.command("go test ./amb/...", "PostToolUse", "a1", exitCode=0)
+        self.command("go test ./amb/...", "PostToolUse", "a2", exitCode=0)
+        amb_key = verification.identity("go test ./amb/...")
+        st_amb = self.state()
+        seq_a2 = st_amb["checks"][amb_key]["seq"]
+        rev_a2 = st_amb["checks"][amb_key]["revision"]
+        verification.revoke_pass(
+            st_amb,
+            check_key=amb_key,
+            revision=rev_a2,
+            seq=seq_a2,
+            label="go test ./amb/...",
+            ambiguous=True,
+        )
+        self.assertIs(st_amb["checks"][amb_key].get("hardBlock"), True)
+        # 模拟发起重跑后取消：绝不得恢复 a1 的通过状态
+        seq_p = verification.next_seq(st_amb)
+        verification.record(
+            st_amb, "go test ./amb/...", "unknown", None, rev_a2,
+            load_config(data_dir=self.data), ["go test ./amb/..."],
+            step=30, call_id="a3", seq=seq_p, event_key=fingerprint("a3"),
+        )
+        verification.drop_pending_call(st_amb, "a3", fingerprint("a3"))
+        verification.cancel_pending_call(
+            st_amb, check_key=amb_key, revision=rev_a2, seq=seq_p, config=load_config(data_dir=self.data),
+        )
+        self.assertEqual(st_amb["checks"][amb_key]["status"], "unknown")
+        self.assertIs(st_amb["checks"][amb_key].get("hardBlock"), True)
+        self.assertIsNone(verdict(st_amb))
+
+        # 3. [M1] _downgrade_damaged 必须同时把原本已是 unknown 的检查项打上 hardBlock=True
+        self.cid = "m1-damaged-unknown"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        tp_m1 = self.root / "m1.jsonl"
+        self._append_jsonl(tp_m1, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
+        self.event("PreInvocation", lastUserInput="修复", transcriptPath=str(tp_m1))
+        self._edit("e1", tp=tp_m1, step=1)
+        self.command("go test ./m1/...", "PostToolUse", "m1_1", transcriptPath=str(tp_m1), stepIdx=2)
+        m1_path = self.data / "sessions" / f"{self.cid}.json"
+        raw_m1 = json.loads(m1_path.read_text(encoding="utf-8"))
+        # 构造一个触发 damaged 降级的非法标量字段
+        raw_m1["revision"] = "corrupt"
+        raw_m1["checks"][verification.identity("go test ./m1/...")]["revision"] = 0
+        m1_path.write_text(json.dumps(raw_m1), encoding="utf-8")
+        listed = list_recent_sessions(self.data, limit=5, include_damaged=True)
+        hit = next(s for s in listed if s["conversationId"] == self.cid)
+        m1_chk = hit["checks"][verification.identity("go test ./m1/...")]
+        self.assertEqual(m1_chk["status"], "unknown")
+        self.assertIs(m1_chk.get("hardBlock"), True)
+
+    def test_reconcile_fallback_tail_window_enforces_cancel_and_unverified_rebind_beyond_256kb(self):
+        """[H4] 超过 256KB 的兜底尾读必须同时覆盖规划步回查：既拦截匿名取消，又准确向下改绑 unverifiedLaunch 版本。"""
+        filler = "x" * 4096
+
+        # 1. 256KB~1MB 区间内的已匿名取消调用，在 pending 结算时必须靠 1MB 兜底找回规划步并拦截，绝不误结算为 passed
+        self.cid = "h4-cancel-beyond-256kb"
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        tp1 = self.root / "h4_cancel.jsonl"
+        self._append_jsonl(tp1, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "验收"},
+        ])
+        self.event("PreInvocation", lastUserInput="验收", transcriptPath=str(tp1))
+        self._edit("e1", tp=tp1, step=1)
+        tc = {"name": "run_command", "id": "c_cancel", "args": {"CommandLine": "pytest -q"}}
+        self.event("PreToolUse", transcriptPath=str(tp1), toolCall=tc)
+        # 此时 PLANNER_RESPONSE 尚未落盘，c_cancel 入队待对账
+        self.event("PostToolUse", transcriptPath=str(tp1), toolCall=tc, stepIdx=10)
+        # 匿名取消登记在规划步 9（无 tool_call_id，且因 step=9 未落盘不会提前关掉 step=10 的 c_cancel）
+        self.event(
+            "PostToolUse",
+            transcriptPath=str(tp1),
+            stepIdx=9,
+            status="CANCELLED",
+            toolCall={"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+        )
+        st_pre_reconcile = self.state()
+        self.assertEqual(len(st_pre_reconcile["pendingReconciles"]), 1)
+        # 稍后写入 step=9 规划行、step=10 矛盾退出码 0，并追加 >340KB 无关日志将二者全部挤出 256KB 默认窗
+        self._append_jsonl(tp1, [
+            {"step_index": 9, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"id": "c_cancel", "name": "run_command", "args": {"CommandLine": '"pytest -q"'}}]},
+            {"step_index": 10, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "tool_call_id": "c_cancel", "content": "Command exited with code 0.\n"},
+            *[{"step_index": 20 + i, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": filler}
+              for i in range(85)],
+        ])
+        self.assertGreater(tp1.stat().st_size, 300 * 1024)
+        # 触发 reconcile_pending（PreInvocation 推进），验证 1MB 兜底拦截已匿名取消调用而非误判 passed
+        self.event("PreInvocation", lastUserInput="验收", invocationNum=2, transcriptPath=str(tp1))
+        st_h4 = self.state()
+        self.assertEqual(st_h4["pendingReconciles"], [])
+        self.assertIsNot(verdict(st_h4), True)
+        self.assertFalse(any(r["status"] == "passed" for r in build_verification_report(self.cid, self.data)["checks"]))
+
+        # 2. 规划步在 r1（>256KB 外）、结果步在 r2（末尾 256KB 内）的 unverifiedLaunch：必须找回规划步并改绑回 r1，绝不认证 r2
+        self.cid = "h4-rebind-cross-256kb"
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        tp2 = self.root / "h4_rebind.jsonl"
+        self._append_jsonl(tp2, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "验收"},
+        ])
+        self.event("PreInvocation", lastUserInput="验收", transcriptPath=str(tp2))
+        self._edit("e1", tp=tp2, step=1)
+        # r1 发起规划（无 PreToolUse），随后大量日志将规划步挤出 256KB
+        self._append_jsonl(tp2, [
+            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"id": "c_old_plan", "name": "run_command", "args": {"CommandLine": '"pytest -q"'}}]},
+            *[{"step_index": 10 + i, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": filler}
+              for i in range(85)],
+        ])
+        # r2 修改源码（位于 >256KB 后的步号 120）
+        self._edit("e2", tp=tp2, step=120)
+        # r2 收到缺少 PreToolUse 启动登记且无 stepIdx 的 RUNNING，紧接着结果行落盘在步号 125（末尾 256KB 内）
+        tc_old = {"name": "run_command", "id": "c_old_plan", "args": {"CommandLine": "pytest -q"}}
+        self.event("PostToolUse", transcriptPath=str(tp2), toolCall=tc_old, status="RUNNING")
+        self._append_jsonl(tp2, [
+            {"step_index": 125, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "tool_call_id": "c_old_plan", "content": "Command exited with code 0.\n"},
+        ])
+        stop2 = self.event("Stop", transcriptPath=str(tp2), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop2.get("decision"), "continue")
+        self.assertIsNot(verdict(self.state()), True)
+
+    def test_reconcile_fallback_tail_window_resolves_pending_beyond_256kb(self):
+        """超过 256KB 尾读窗但在 1MB 兜底窗内的待对账结果，Stop 应通过兜底尾读成功结算放行。"""
+        self.cid = "large-tail-reconcile"
+        self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
+        tp = self.root / "large_tail.jsonl"
+        self._append_jsonl(tp, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "长会话验收"},
+        ])
+        self.event("PreInvocation", lastUserInput="长会话验收", transcriptPath=str(tp))
+        self._edit("e1", tp=tp, step=1)
+        # 发起可靠测试，PostToolUse 时尚未落盘退出码
+        self.command("pytest -q", "PostToolUse", "c_big", transcriptPath=str(tp), stepIdx=10)
+        self.assertEqual(self.rows()["pytest -q"], "unknown")
+        # 写入 step=10 的完成结果，再在其后追加约 320KB 无关只读日志把它挤出 256KB 默认尾读窗
+        self._append_jsonl(tp, [
+            {"step_index": 10, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "tool_call_id": "c_big", "content": "Command exited with code 0.\n"},
+        ])
+        filler = "x" * 4096
+        self._append_jsonl(
+            tp,
+            [{"step_index": 20 + i, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": filler}
+             for i in range(85)],
+        )
+        self.assertGreater(tp.stat().st_size, 300 * 1024)
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop, {})
+        self.assertEqual(self.rows()["pytest -q"], "passed")
+
+    def test_stop_delivery_gate_prompt_distinguishes_checks_and_avoids_duplicate_summary(self):
+        """交付测试门禁拉回文案应区分必需检查与待确认项，并提示无需重复输出完整交付总结。"""
+        self.cid = "gate-prompt-clarity"
+        self.save(deliveryTestGate=True, requiredChecks=["npm test"])
+        tp = self.root / "prompt.jsonl"
+        self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修改接口"}])
+        self.event("PreInvocation", lastUserInput="修改接口", transcriptPath=str(tp))
+        self._edit("e1", tp=tp, step=1)
+        # 额外发起一条当前版本在途非必需检查，同时覆盖「必需检查」与「待确认项」双段拼接
+        self.command("go test ./extra/...", "PostToolUse", "ext1", transcriptPath=str(tp), stepIdx=2, status="RUNNING")
+        stop = self.event("Stop", transcriptPath=str(tp), terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop.get("decision"), "continue")
+        reason = stop.get("reason", "")
+        self.assertIn("交付测试门禁", reason)
+        self.assertIn("必需检查：npm test", reason)
+        self.assertIn("待确认项：", reason)
+        self.assertIn("无需重复输出", reason)
+
+    def test_required_checks_readable_prompt_in_session_start_and_stop_with_strict_disk_redaction(self):
+        """SessionStart 与 Stop 应向模型展示 redact 脱敏后的可读必需检查与配置指引，同时 sessions/audit 落盘仍严格只存短哈希。"""
+        self.cid = "req-readable-prompt"
+        secret_val = "sk-secret-value-98765432109876"
+        req_custom = "./scripts/verify-commit.sh --full"
+        req_unit = 'python3 -m unittest discover -s tests -p "test_*.py" -v'
+        req_secret = f"pytest --api-key={secret_val}"
+        self.save(deliveryTestGate=True, requiredChecks=[req_custom, req_unit, req_secret])
+
+        # 1. SessionStart 注入脱敏可读的必需检查提示，且不泄露敏感凭据
+        start_res = self.event("SessionStart")
+        sys_msgs = [
+            s["systemMessage"]["systemMessage"]
+            for s in start_res.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        ]
+        joined_start = "\n".join(sys_msgs)
+        self.assertIn("交付测试门禁", joined_start)
+        self.assertIn(req_custom, joined_start)
+        self.assertIn(req_unit, joined_start)
+        self.assertIn(".agents/agy-pilot.json", joined_start)
+        self.assertIn("[已隐藏]", joined_start)
+        self.assertNotIn(secret_val, joined_start)
+
+        # 同配置下 PreInvocation 不重复注入必需检查清单（保 Prompt Cache）
+        pre_res = self.event("PreInvocation", lastUserInput="修复接口")
+        pre_sys = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in pre_res.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertNotIn(req_custom, pre_sys)
+
+        # 2. 改源码后 Stop（交付测试门禁分支 4）展示可读必需检查与配置指引，不含密钥
+        self._edit("e1")
+        stop_gate = self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop_gate.get("decision"), "continue")
+        gate_reason = stop_gate.get("reason", "")
+        self.assertIn(req_custom, gate_reason)
+        self.assertIn(req_unit, gate_reason)
+        self.assertIn(".agents/agy-pilot.json", gate_reason)
+        self.assertNotIn(secret_val, gate_reason)
+
+        # 3. 必需检查失败后 Stop（自动重试分支 3）同样展示可读命令且不泄露密钥
+        self.command(req_custom, "PostToolUse", "f_custom", exitCode=1)
+        stop_retry = self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(stop_retry.get("decision"), "continue")
+        retry_reason = stop_retry.get("reason", "")
+        self.assertIn("自动重试", retry_reason)
+        self.assertIn(req_custom, retry_reason)
+        self.assertNotIn(secret_val, retry_reason)
+
+        # 4. 严格持久化红线：sessions/*.json 与 audit.jsonl 中绝不出现原始自定义命令参数或密钥
+        for fname in (self.data / "sessions" / f"{self.cid}.json", self.data / "audit.jsonl"):
+            text = fname.read_text(encoding="utf-8")
+            self.assertNotIn(secret_val, text)
+            self.assertNotIn("verify-commit.sh", text)
+            self.assertNotIn("discover -s tests", text)
+
+        # 5. 关闭门禁或清空必需检查时，PreInvocation 必须注入状态解除提示，不再残留旧约束
+        self.save(deliveryTestGate=False, requiredChecks=[req_custom])
+        pre_off = self.event("PreInvocation", lastUserInput="继续排查", invocationNum=2, initialNumSteps=5)
+        pre_off_sys = "\n".join(
+            s["systemMessage"]["systemMessage"]
+            for s in pre_off.get("injectSteps", [])
+            if s.get("systemMessage", {}).get("systemMessage")
+        )
+        self.assertIn("已关闭", pre_off_sys)
+
+    def test_blind_review_round2_redaction_hardblock_and_eviction_closures(self):
+        """二轮盲审闭环回归：带后缀敏感 CLI 开关脱敏、seq=0 硬阻塞防洗绿、旧版延迟入队溢出淘汰与分支 3 失败优先排序。"""
+        # 1. [高危 1] 常见带后缀敏感 CLI 开关与空格分隔凭据参数均须被 redact 脱敏，普通开关与代码词仍保留
+        leaks = (
+            ("pytest --secret-key=my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --secret_key=my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --password-val=my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --token-value=my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --api-key-v2=my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --client-secret-key my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --auth=my-plain-secret-val", "my-plain-secret-val"),
+            ("pytest --dsn=root:superpass@tcp(127.0.0.1:3306)/prod", "superpass"),
+        )
+        for cmd, secret in leaks:
+            with self.subTest(cmd=cmd):
+                cleaned = redact(cmd)
+                self.assertNotIn(secret, cleaned)
+                self.assertIn("[已隐藏]", cleaned)
+        # 常规 CLI 选项与代码词不得误杀
+        self.assertEqual(redact("pytest -q --maxfail=1 --color=no"), "pytest -q --maxfail=1 --color=no")
+        self.assertEqual(redact("使用 token.strip() 与 auth.secret.lower()"), "使用 token.strip() 与 auth.secret.lower()")
+
+        # 2. [高危 2] seq=0 硬阻塞占位防洗绿：绕过 A（同版组合取消重算）与绕过 B（旧版延迟通过覆写）均须拦截
+        self.cid = "r2-h2-seq0-hardblock"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        self.event("PreInvocation", lastUserInput="修复")
+        self._edit("e1")
+        self.command("go test ./k/...", "PostToolUse", "k1", exitCode=0)
+        tp = self.root / "r2_h2.jsonl"
+        self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
+        self.command("go test ./k/...", "PostToolUse", "k2", transcriptPath=str(tp), stepIdx=5)
+        # 模拟篡改 hardBlock 后经 fail-closed 恢复为 hardBlock=True，随后取消 k2 降级为 seq=0
+        sess_path = self.data / "sessions" / f"{self.cid}.json"
+        raw = json.loads(sess_path.read_text(encoding="utf-8"))
+        k_key = verification.identity("go test ./k/...")
+        raw["checks"][k_key]["hardBlock"] = "corrupted"
+        sess_path.write_text(json.dumps(raw), encoding="utf-8")
+        st = load_session(self.cid, self.data)
+        self.assertIs(st["checks"][k_key].get("hardBlock"), True)
+        seq_k2 = st["checks"][k_key]["seq"]
+        verification.drop_pending_call(st, "k2", fingerprint("k2"))
+        verification.cancel_pending_call(st, check_key=k_key, revision=1, seq=seq_k2, config=load_config(data_dir=self.data))
+        self.assertEqual(st["checks"][k_key]["status"], "unknown")
+        self.assertIs(st["checks"][k_key].get("hardBlock"), True)
+        # 绕过 A：再次触发 _recompute_keys 不得洗绿回 k1 passed
+        verification._recompute_keys(st, [k_key], ledger_complete=True)
+        self.assertEqual(st["checks"][k_key]["status"], "unknown")
+        self.assertIs(st["checks"][k_key].get("hardBlock"), True)
+        # 绕过 B：推进到 r2，若 r2 上存在 seq=0 hardBlock 且无水位，旧版 r1 延迟通过绝不得覆盖清除 hardBlock
+        verification.edited(st, load_config(data_dir=self.data))
+        st["checks"][k_key] = {"name": "go test … #k", "revision": 2, "exitCode": None, "status": "unknown", "seq": 0, "hardBlock": True}
+        st["evidenceFloor"].pop(k_key, None)
+        verification._apply_result(
+            st, key=k_key, label="go test ./k/...", revision=1, seq=99, status="passed", code=0
+        )
+        self.assertEqual(st["checks"][k_key]["status"], "unknown")
+        self.assertIs(st["checks"][k_key].get("hardBlock"), True)
+
+        # 3. [中危 2] 旧版调用在进入 r2 后延迟入队（checks[k] 为 None）再遭队列溢出淘汰，仍须落盘 hardBlock 与水位
+        self.cid = "r2-m2-old-rev-delayed-evict"
+        self.save(deliveryTestGate=True, requiredChecks=[])
+        st_m2 = load_session(self.cid, self.data)
+        cfg_m2 = load_config(data_dir=self.data)
+        verification.edited(st_m2, cfg_m2)  # r1
+        verification.edited(st_m2, cfg_m2)  # r2
+        old_key = verification.identity("go test ./delayed_old/...")
+        verification.record(
+            st_m2, "go test ./delayed_old/...", "unknown", None, 1, cfg_m2,
+            ["go test ./delayed_old/..."], step=10, call_id="d_old",
+        )
+        self.assertNotIn(old_key, st_m2["checks"])
+        for idx in range(1, 65):
+            verification.record(
+                st_m2, "go test ./fill_m2/...", "unknown", None, 2, cfg_m2,
+                ["go test ./fill_m2/..."], step=20 + idx, call_id=f"fm{idx}",
+            )
+        self.assertIn(old_key, st_m2["checks"])
+        self.assertEqual(st_m2["checks"][old_key]["status"], "unknown")
+        self.assertIs(st_m2["checks"][old_key].get("hardBlock"), True)
+        self.assertIn(old_key, st_m2["evidenceFloor"])
+
+        # 4. [低危 1] Stop 分支 3（自动重试）中明确失败项应排在未执行必需检查之前，且超长命令截断带省略号
+        self.cid = "r2-l1-retry-order"
+        long_reqs = [f"./scripts/check_{i}.sh --suite={'a' * 130}" for i in range(6)]
+        self.save(deliveryTestGate=True, requiredChecks=long_reqs)
+        self.event("PreInvocation", lastUserInput="修复")
+        self._edit("e1")
+        self.command("go test ./broken_pkg/...", "PostToolUse", "fail1", exitCode=1)
+        stop_r = self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        reason_r = stop_r.get("reason", "")
+        self.assertIn("go test … #", reason_r)
+        self.assertIn("…", reason_r)
+        self.assertIn(".agents/agy-pilot.json", reason_r)
+
+
+

@@ -11,9 +11,10 @@ from typing import Any, Iterator
 
 from core.redaction import fingerprint
 
-# 限制单次读取体积，确保毫秒级返回、绝不加载超大完整日志
+# 限制单次读取体积，确保毫秒级返回、绝不加载超大完整日志；待对账兜底时按需扩大至 1MB
 HEAD_READ_BYTES = 64 * 1024
 TAIL_READ_BYTES = 256 * 1024
+FALLBACK_TAIL_READ_BYTES = 1024 * 1024
 
 _CMD_EXIT_RE = re.compile(r"Command exited with code (-?\d+)")
 _BG_TASK_ID_RE = re.compile(r"background\s+task\s+with\s+task\s+id:\s*([^\s\"'<>]+)", re.IGNORECASE)
@@ -106,9 +107,28 @@ def _read_tail_chunk(path: Path | None, max_bytes: int) -> tuple[str, bool] | No
         return None
 
 
-def _iter_tail_records(path: Path | None, max_bytes: int = TAIL_READ_BYTES) -> Iterator[dict[str, Any]]:
-    """从 transcript.jsonl 尾部倒序惰性产出合法记录，匹配后可立刻停止解析。"""
+def _read_tail_chunk_cached(
+    path: Path | None,
+    max_bytes: int,
+    tail_cache: dict[int, tuple[str, bool] | None] | None = None,
+) -> tuple[str, bool] | None:
+    """按窗口字节数读取尾部块并在单次对账周期内按需缓存，避免队列逐项重复 I/O。"""
+    if tail_cache is not None and max_bytes in tail_cache:
+        return tail_cache[max_bytes]
     loaded = _read_tail_chunk(path, max_bytes)
+    if tail_cache is not None:
+        tail_cache[max_bytes] = loaded
+    return loaded
+
+
+def _iter_tail_records(
+    path: Path | None,
+    max_bytes: int = TAIL_READ_BYTES,
+    *,
+    tail_cache: dict[int, tuple[str, bool] | None] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """从 transcript.jsonl 尾部倒序惰性产出合法记录，匹配后可立刻停止解析。"""
+    loaded = _read_tail_chunk_cached(path, max_bytes, tail_cache)
     if loaded is None:
         return
     raw_text, drop_first = loaded
@@ -327,6 +347,8 @@ def lookup_evidence(
     launch_floor: int | None = None,
     max_planner_step: int | None = None,
     exclude_steps: frozenset[int] | set[int] = frozenset(),
+    max_bytes: int = TAIL_READ_BYTES,
+    tail_cache: dict[int, tuple[str, bool] | None] | None = None,
 ) -> tuple[str, int | None, int | None]:
     """按 call ID、精确步号或显式规划步加唯一命令指纹偏移定位结果，绝不借用相邻或归属不明的结果。
 
@@ -335,7 +357,7 @@ def lookup_evidence(
     exclude_steps 为已被其他调用认领的步号，规划偏移匹配时一律跳过。
     当宿主既未提供 stepIdx 且日志又无匹配的 tool_call_id 时，无法确认归属，一律返回空并保持 unknown。
     """
-    loaded = _read_tail_chunk(path, TAIL_READ_BYTES)
+    loaded = _read_tail_chunk_cached(path, max_bytes, tail_cache)
     if loaded is None:
         return "", None, None
     raw_text, drop_first = loaded
@@ -682,11 +704,13 @@ def lookup_planner_step_bounds(
     *,
     call_id: str = "",
     cmd_hash: str = "",
+    max_bytes: int = TAIL_READ_BYTES,
+    tail_cache: dict[int, tuple[str, bool] | None] | None = None,
 ) -> tuple[int | None, int | None]:
     """双向关联 PLANNER_RESPONSE 规划步号与结果步号，返回 (规划步号, 结果步号上界/精确结果步号)。"""
     if not path or (type(step) is not int and not call_id):
         return None, None
-    for rec in _iter_tail_records(path):
+    for rec in _iter_tail_records(path, max_bytes=max_bytes, tail_cache=tail_cache):
         if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
             continue
         p_step = rec.get("step_index")
@@ -721,7 +745,13 @@ def lookup_planner_step_bounds(
     return None, None
 
 
-def inspect_call_in_transcript(path: Path | None, call_id: str) -> dict[str, Any]:
+def inspect_call_in_transcript(
+    path: Path | None,
+    call_id: str,
+    *,
+    max_bytes: int = TAIL_READ_BYTES,
+    tail_cache: dict[int, tuple[str, bool] | None] | None = None,
+) -> dict[str, Any]:
     """按精确 tool_call_id 单次尾读 transcript，还原规划步、结果步、规划目录、前排同批兄弟及取消终态。"""
     info: dict[str, Any] = {
         "plannerStep": None,
@@ -756,7 +786,7 @@ def inspect_call_in_transcript(path: Path | None, call_id: str) -> dict[str, Any
     planned_ids: list[str] = []
     exact_id_result_steps: dict[int, str] = {}
     exact_ids_with_result: set[str] = set()
-    for rec in _iter_tail_records(path):
+    for rec in _iter_tail_records(path, max_bytes=max_bytes, tail_cache=tail_cache):
         rec_type = str(rec.get("type") or "").upper()
         if rec_type == "PLANNER_RESPONSE":
             if info["plannerStep"] is not None:

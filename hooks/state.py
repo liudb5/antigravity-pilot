@@ -314,6 +314,18 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             for str_key in ("pendingCallId", "pendingCmdHash"):
                 if str_key in check and not isinstance(check[str_key], str):
                     del check[str_key]
+            if "hardBlock" in check:
+                if check["status"] == "unknown":
+                    if type(check["hardBlock"]) is not bool:
+                        # Fail-closed：unknown 条目的 hardBlock 遭损坏或篡改时强制置 True，绝不降级放行
+                        check["hardBlock"] = True
+                        session["stateRecovered"] = True
+                    elif not check["hardBlock"]:
+                        del check["hardBlock"]
+                else:
+                    if check["hardBlock"] is not False:
+                        session["stateRecovered"] = True
+                    del check["hardBlock"]
             if "pendingMembers" in check:
                 raw_members = check["pendingMembers"]
                 if isinstance(raw_members, list) and all(
@@ -1366,8 +1378,9 @@ def _downgrade_damaged(session: dict[str, Any]) -> None:
     session["evidenceTruncated"] = True
     for check in session["checks"].values():
         clear_pending_meta(check)
-        if check["status"] == "passed":
+        if check["status"] in ("passed", "unknown"):
             check["status"] = "unknown"
+            check["hardBlock"] = True
     session["lastTestPassed"] = session["sessionLastTestPassed"] = None
 
 

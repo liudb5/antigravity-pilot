@@ -95,6 +95,7 @@ def snapshot(session: dict) -> list[dict[str, Any]]:
     """Use the same projection for the gate, reports and user interfaces."""
     rev = session["revision"]
     required = session["requiredChecks"]
+    truncated = bool(session.get("evidenceTruncated"))
     rows = []
     for key in dict.fromkeys([*required, *session["checks"]]):
         entry = session["checks"].get(key)
@@ -103,7 +104,12 @@ def snapshot(session: dict) -> list[dict[str, Any]]:
                          "revision": None, "exitCode": None, "blocking": True})
             continue
         status = entry["status"] if entry["revision"] == rev else "stale"
-        needs_rerun = entry["status"] in ("failed", "unknown")
+        # 仅安全降级/截断产生的硬阻塞 unknown 跨版本延续阻塞；旧版本普通非必需 unknown 仅保留可见 stale 记录
+        hard_block = entry["status"] == "unknown" and (bool(entry.get("hardBlock")) or truncated)
+        if status == "stale":
+            needs_rerun = entry["status"] == "failed" or hard_block
+        else:
+            needs_rerun = entry["status"] in ("failed", "unknown")
         rows.append({"name": entry["name"], "status": status, "revision": entry["revision"],
                      "exitCode": entry.get("exitCode"), "required": key in required,
                      "priorFailure": status == "stale" and entry["status"] == "failed",
@@ -283,7 +289,7 @@ def drop_pending_call(session: dict[str, Any], call_id: str, event_key: str = ""
 
 
 def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
-    """按调用独立入队；超出上限时淘汰最早的记录，认领其步号并对当前版本未覆盖检查项保守置 unknown。"""
+    """按调用独立入队；超出上限时淘汰最早的记录，认领其步号并对未覆盖检查项保守置 hardBlock unknown。"""
     queue = _queue(session)
     queue.append(item)
     queue.sort(key=rec_seq_key)
@@ -291,31 +297,45 @@ def enqueue_pending(session: dict[str, Any], item: dict[str, Any]) -> None:
         evicted = queue.pop(0)
         remember_claim(session, evicted.get("step"))
         session["pendingQueueOverflows"] = int(session.get("pendingQueueOverflows") or 0) + 1
-        if evicted.get("revision") != session["revision"]:
-            continue
-        # 当前版本被淘汰的调用若仍为对应检查项最新证据，宁可保守保持 unknown 要求重跑，绝不误放行
-        checks = session["checks"]
         ev_rev, ev_seq = evicted["revision"], evicted["seq"]
         ev_sub = int(evicted.get("sub") or 0)
         ev_key = evicted["key"]
+        ev_label = evicted.get("label") or ""
+        if type(ev_rev) is not int or ev_rev < 0:
+            continue
+        checks = session["checks"]
+        # 无论当前版本还是旧版本延迟入队调用被队列提前淘汰并失去对账机会，只要未被更新证据覆盖均须保守保留 hardBlock 与水位
         for k in item_keys(evicted):
             if _superseded(session, k, ev_rev, ev_seq, sub=ev_sub):
                 continue
             entry = checks.get(k)
             if isinstance(entry, dict):
-                if entry.get("status") == "passed":
-                    entry.update(revision=ev_rev, exitCode=None, status="unknown", seq=ev_seq)
+                if (
+                    entry.get("status") in ("passed", "unknown")
+                    and (entry.get("revision", -1) < ev_rev
+                         or (entry.get("revision") == ev_rev and rec_seq_key(entry) <= (ev_seq, ev_sub)))
+                ):
+                    entry.update(revision=ev_rev, exitCode=None, status="unknown", seq=ev_seq, hardBlock=True)
                     _set_sub(entry, ev_sub)
+                    _floor_merge(session, k, {
+                        "rev": ev_rev, "seq": ev_seq, "sub": ev_sub,
+                        "kind": "unknown", "code": None, "label": entry.get("name") or ev_label,
+                    })
             elif k == ev_key and _reserve_slot(session, k):
                 row: dict[str, Any] = {
-                    "name": evicted.get("label") or "",
+                    "name": ev_label,
                     "revision": ev_rev,
                     "exitCode": None,
                     "status": "unknown",
                     "seq": ev_seq,
+                    "hardBlock": True,
                 }
                 _set_sub(row, ev_sub)
                 checks[k] = row
+                _floor_merge(session, k, {
+                    "rev": ev_rev, "seq": ev_seq, "sub": ev_sub,
+                    "kind": "unknown", "code": None, "label": ev_label,
+                })
 
 
 def remember_claim(session: dict[str, Any], step: Any) -> None:
@@ -508,6 +528,7 @@ def record(
             )
             _sync_verdict(session)
         return
+    updated_cmd_label = True
     if status in ("passed", "failed"):
         _apply_result(
             session,
@@ -527,7 +548,13 @@ def record(
         target_entries = [(resolved_key, resolved_label)] if (group or check_key) else [
             (identity(part), command_label(part)) for part in commands
         ]
+        # 全部条目均为被跳过的不可靠非必需 unknown 时，不覆写先前可靠通过记录的 lastTestCmd
+        handled_any = False
         for key, label in target_entries:
+            # 非必需检查以管道/分号/掩盖退出码等不可靠形式运行且未报错时，拒绝认证通过但不写入永久阻塞债
+            if not reliable and status == "unknown" and key not in session["requiredChecks"]:
+                continue
+            handled_any = True
             # 较早调用的回调晚于更新的调用到达时，绝不覆盖更新证据
             if _superseded(session, key, revision, seq, sub=eff_sub):
                 continue
@@ -544,11 +571,17 @@ def record(
                 "status": status,
                 "seq": seq,
             }
+            if old.get("status") == "unknown" and old.get("hardBlock") is True:
+                # 既有安全降级硬阻塞标记不得被普通 unknown 覆写抹除，仅可靠重跑拿到确定结果才清零
+                row_out["hardBlock"] = True
             _set_sub(row_out, eff_sub)
             checks[key] = row_out
+        if not handled_any:
+            updated_cmd_label = False
     if item is not None:
         enqueue_pending(session, item)
-    session["lastTestCmd"] = session["sessionLastTestCmd"] = command_label(command)
+    if updated_cmd_label:
+        session["lastTestCmd"] = session["sessionLastTestCmd"] = command_label(command)
     _sync_verdict(session)
 
 
@@ -1181,8 +1214,15 @@ def _apply_result(
     )
     checks = session["checks"]
     if status == "passed" and members:
-        # 组合检查完整通过：仅在没有更新证据时移除占位，并记录同组合完整通过序号供晚到旧失败比对
-        if not _superseded(session, key, revision, seq, sub=eff_sub):
+        # 组合检查完整通过：仅在没有更新证据且不覆盖更新版本硬阻塞占位时移除占位，并记录同组合完整通过序号供晚到旧失败比对
+        old_grp = checks.get(key)
+        grp_newer_hard = (
+            isinstance(old_grp, dict)
+            and old_grp.get("status") == "unknown"
+            and old_grp.get("hardBlock") is True
+            and old_grp.get("revision", -1) > revision
+        )
+        if not grp_newer_hard and not _superseded(session, key, revision, seq, sub=eff_sub):
             checks.pop(key, None)
         _record_chain_pass(session, key, revision, seq, eff_sub)
         for m_key, m_label in members:
@@ -1192,9 +1232,9 @@ def _apply_result(
             if revision != session["revision"] and not (
                 isinstance(old_m, dict)
                 and (old_m.get("revision", -1) <= revision
-                     or (old_m.get("status") == "unknown" and old_m.get("seq") == 0))
+                     or (old_m.get("status") == "unknown" and old_m.get("seq") == 0 and not old_m.get("hardBlock")))
             ):
-                # 旧版通过不为当前版本补建成员条目（保持 untested），仅记录通过水位抵消更早的同范围失败
+                # 旧版通过不为当前版本补建成员条目（保持 untested），也不覆盖更新版本的硬阻塞占位
                 _record_chain_pass(session, m_key, revision, seq, eff_sub)
                 continue
             if not _reserve_slot(session, m_key):
@@ -1212,11 +1252,13 @@ def _apply_result(
         entry = checks.get(key)
         if isinstance(entry, dict) and (
             entry.get("revision", -1) <= revision
-            or (entry.get("status") == "unknown" and entry.get("seq") == 0)
+            or (entry.get("status") == "unknown" and entry.get("seq") == 0
+                and (status == "failed" or not entry.get("hardBlock")))
         ):
             # 有效较新版本（如 r2 覆写 r1）、同版本更新或撤销兜底占位均直接覆盖；当前版本投影层会将其隔离为 stale
             entry.update(name=label or entry.get("name") or "",
                          revision=revision, exitCode=code, status=status, seq=seq)
+            entry.pop("hardBlock", None)
             _set_sub(entry, eff_sub)
         elif entry is None:
             if revision == session["revision"] or status == "failed":
@@ -1290,6 +1332,7 @@ def _recompute_keys(
             and rec_seq_key(old) == revoked_ord
         )
         old_is_placeholder = isinstance(old, dict) and old.get("status") == "unknown" and old.get("seq") == 0
+        old_hard_block = isinstance(old, dict) and old.get("status") == "unknown" and old.get("hardBlock") is True
         pending_for_key = [
             it for it in _queue(session)
             if isinstance(it, dict) and it.get("key") == key and type(it.get("seq")) is int
@@ -1332,6 +1375,7 @@ def _recompute_keys(
                         "exitCode": None,
                         "status": "unknown",
                         "seq": latest_pending["seq"],
+                        "hardBlock": True,
                     }
                     _set_sub(p_row, int(latest_pending.get("sub") or 0))
                     checks[key] = p_row
@@ -1348,6 +1392,7 @@ def _recompute_keys(
                     "exitCode": None,
                     "status": "unknown",
                     "seq": 0,
+                    "hardBlock": True,
                 }
             continue
         if winner is None:
@@ -1363,15 +1408,17 @@ def _recompute_keys(
                         "status": "unknown",
                         "seq": latest_pending["seq"],
                     }
+                    if old_hard_block or not ledger_complete:
+                        p_row["hardBlock"] = True
                     _set_sub(p_row, int(latest_pending.get("sub") or 0))
                     checks[key] = p_row
             elif is_revoked_entry and old.get("status") in ("passed", "unknown"):
-                if ledger_complete:
+                if ledger_complete and not old_hard_block:
                     # 账本未满、无待对账项且完整包含被撤销记录：无候选等价于该调用从未生效，移除撤销行（必需项回到 untested）
                     checks.pop(key, None)
                 else:
-                    # 账本满载或旧会话缺历史时保守退化为 unknown(seq=0)，并记下顺序下界拦截更早的迟到成功
-                    old.update(exitCode=None, status="unknown", seq=0)
+                    # 账本满载、旧会话缺历史或原本已处硬阻塞降级态：保守退化为 unknown(seq=0, hardBlock=True)
+                    old.update(exitCode=None, status="unknown", seq=0, hardBlock=True)
                     old.pop("sub", None)
                     if type(revoked_rev) is int and revoked_rev >= 0 and type(revoked_seq) is int and revoked_seq > 0:
                         floor_cand: dict[str, Any] = {
@@ -1396,6 +1443,7 @@ def _recompute_keys(
                         "exitCode": None,
                         "status": "unknown",
                         "seq": 0,
+                        "hardBlock": True,
                     }
                 if type(revoked_rev) is int and revoked_rev >= 0 and type(revoked_seq) is int and revoked_seq > 0:
                     floor_cand = {
@@ -1446,11 +1494,43 @@ def _recompute_keys(
                         "status": "unknown",
                         "seq": latest_pending["seq"],
                     }
+                    if old_hard_block or not ledger_complete:
+                        p_row["hardBlock"] = True
                     _set_sub(p_row, int(latest_pending.get("sub") or 0))
                     checks[key] = p_row
             elif is_revoked_entry and old.get("status") in ("passed", "unknown"):
+                old_rev = old.get("revision", -1)
+                old_seq, old_sub = rec_seq_key(old)
                 old.update(exitCode=None, status="unknown", seq=0)
+                if old_hard_block or not ledger_complete:
+                    old["hardBlock"] = True
+                    f_rev = revoked_rev if (type(revoked_rev) is int and revoked_rev >= 0) else old_rev
+                    f_seq = revoked_seq if (type(revoked_seq) is int and revoked_seq > 0) else old_seq
+                    f_sub = revoked_sub if (type(revoked_seq) is int and revoked_seq > 0) else old_sub
+                    if type(f_rev) is int and f_rev >= 0 and type(f_seq) is int and f_seq > 0:
+                        _floor_merge(session, key, {
+                            "rev": f_rev, "seq": f_seq, "sub": f_sub, "kind": "unknown",
+                            "code": None, "label": old.get("name") or "",
+                        })
                 old.pop("sub", None)
+            continue
+
+        # 既有硬阻塞占位（含 seq=0 降级占位）不得被不晚于它的历史通过记录覆盖恢复
+        if old_hard_block and isinstance(old, dict) and (
+            (old_is_placeholder and w_rev <= old.get("revision", -1))
+            or (w_rev, w_seq, w_sub) <= (old.get("revision", -1), *rec_seq_key(old))
+        ):
+            passes.pop(key, None)
+            if is_revoked_entry:
+                old_rev = old.get("revision", -1)
+                old_seq, old_sub = rec_seq_key(old)
+                old.update(exitCode=None, status="unknown", seq=0, hardBlock=True)
+                old.pop("sub", None)
+                if type(old_rev) is int and old_rev >= 0 and old_seq > 0:
+                    _floor_merge(session, key, {
+                        "rev": old_rev, "seq": old_seq, "sub": old_sub, "kind": "unknown",
+                        "code": None, "label": old.get("name") or "",
+                    })
             continue
 
         if w_kind == "chain_pass":
@@ -1639,8 +1719,14 @@ def revoke_pass(
         checks = session["checks"]
         cur = checks.get(check_key)
         if isinstance(cur, dict) and cur.get("status") == "passed" and rec_seq_key(cur) <= target_ord:
-            cur.update(exitCode=None, status="unknown", seq=0)
+            cur.update(exitCode=None, status="unknown", seq=0, hardBlock=True)
             cur.pop("sub", None)
+        if type(revision) is int and revision >= 0 and type(seq) is int and seq > 0:
+            # 同步写入未知水位下界，确保后续重跑取消或重算绝不倒退恢复更早的歧义通过
+            _floor_merge(session, check_key, {
+                "rev": revision, "seq": seq, "sub": eff_sub, "kind": "unknown",
+                "code": None, "label": (cur.get("name") if isinstance(cur, dict) else "") or label,
+            })
     _sync_verdict(session)
 
 
