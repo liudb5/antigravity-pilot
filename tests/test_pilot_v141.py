@@ -9228,5 +9228,143 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         self.assertIn("…", reason_r)
         self.assertIn(".agents/agy-pilot.json", reason_r)
 
+    def test_context_chain_delivery_test_cmd_resolves_without_self_lock(self):
+        """回归验证：含 export/cd 上下文切换的链式 deliveryTestCmd 不被拆成伪检查，原样执行一次放行且保持全部安全边界。"""
+        # 1. 复现 luobo4_server 同款 export + 多级 cd + go test 链：仅生成 1 条必需检查，原样跑通即一次放行
+        luobo_cmd = (
+            "export GOCACHE=/tmp/luobo-go-cache"
+            " && cd src/luobo.cn/luobo && CGO_ENABLED=1 go test -mod=vendor -run='^$' ."
+            " && cd ../realname && go test -mod=vendor -run='^$' ."
+            " && cd ../api && go test -mod=vendor -run='^$' ."
+            " && cd ../push && go test -mod=vendor -run='^$' ."
+        )
+        self.cid = "ctx-chain-luobo"
+        self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd=luobo_cmd)
+        self.assertEqual(verification.required_commands(load_config(data_dir=self.data)), [luobo_cmd])
+        self.event("PreInvocation", lastUserInput="修改逻辑")
+        self._edit("e1")
+        # 在子目录运行同名命令不得冒充根目录必需检查
+        sub_dir = self.workspace / "sub"
+        sub_dir.mkdir(exist_ok=True)
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": self.cid,
+                "cwd": str(sub_dir),
+                "workspacePaths": [str(self.workspace)],
+                "toolCall": {"name": "run_command", "id": "sub_run", "args": {"CommandLine": luobo_cmd}},
+                "exitCode": 0,
+            },
+            self.data,
+        )
+        self.assertIsNone(verdict(self.state()))
+        # 在工作区根目录原样执行通过 -> 一次放行，零自锁
+        self.command(luobo_cmd, "PostToolUse", "root_ok", exitCode=0)
+        self.assertIs(verdict(self.state()), True)
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), {})
+
+        # 2. 全自定义脚本的目录切换链（不含任何内置测试命令）：原样执行通过即放行，但子目录与管道/掩盖码均不放行
+        self.cid = "ctx-chain-custom-script"
+        custom_chain = "cd scripts && ./verify-all.sh --quick"
+        self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd=custom_chain)
+        self.event("PreInvocation", lastUserInput="修改脚本")
+        self._edit("e1")
+        # 子目录与不可靠形式（管道/掩盖码）绝不得放行
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": self.cid,
+                "cwd": str(sub_dir),
+                "workspacePaths": [str(self.workspace)],
+                "toolCall": {"name": "run_command", "id": "cs_sub", "args": {"CommandLine": custom_chain}},
+                "exitCode": 0,
+            },
+            self.data,
+        )
+        self.command(f"{custom_chain} | tail -n 10", "PostToolUse", "cs_pipe", exitCode=0)
+        self.command(f"{custom_chain} || true", "PostToolUse", "cs_mask", exitCode=0)
+        self.assertIsNone(verdict(self.state()))
+        self.command(custom_chain, "PostToolUse", "cs1", exitCode=1)
+        self.assertIs(verdict(self.state()), False)
+        self.command(custom_chain, "PostToolUse", "cs2", exitCode=0)
+        self.assertIs(verdict(self.state()), True)
+        self.assertEqual(self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), {})
+
+        # 3. 含上下文切换的整链必需检查：2 次失败 -> 通过清零 repeatedFailures/editFailCycles -> 取消恢复失败计数
+        self.cid = "ctx-chain-revoke-fail"
+        self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd=luobo_cmd, circuitBreakerThreshold=3)
+        tp = self.root / "ctx_revoke.jsonl"
+        self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修 bug"}])
+        self.event("PreInvocation", lastUserInput="修 bug", transcriptPath=str(tp))
+        self._edit("e1", tp=tp, step=1)
+        tc1 = {"name": "run_command", "id": "rf1", "args": {"CommandLine": luobo_cmd}}
+        self.event("PreToolUse", transcriptPath=str(tp), toolCall=tc1)
+        self.event("PostToolUse", transcriptPath=str(tp), toolCall=tc1, stepIdx=2, status="FAILED", exitCode=1)
+        self._edit("e2", tp=tp, step=3)
+        tc1b = {"name": "run_command", "id": "rf1b", "args": {"CommandLine": luobo_cmd}}
+        self.event("PreToolUse", transcriptPath=str(tp), toolCall=tc1b)
+        self.event("PostToolUse", transcriptPath=str(tp), toolCall=tc1b, stepIdx=4, status="FAILED", exitCode=1)
+        st_fail2 = self.state()
+        self.assertEqual(st_fail2["repeatedFailures"], 2)
+        self.assertEqual(st_fail2["editFailCycles"], 2)
+        tc2 = {"name": "run_command", "id": "rf2", "args": {"CommandLine": luobo_cmd}}
+        self.event("PreToolUse", transcriptPath=str(tp), toolCall=tc2)
+        self._append_jsonl(tp, [{"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                                 "tool_call_id": "rf2", "content": "Command exited with code 0.\n"}])
+        self.event("PostToolUse", transcriptPath=str(tp), toolCall=tc2, stepIdx=5)
+        st_pass = self.state()
+        self.assertIs(verdict(st_pass), True)
+        self.assertEqual(st_pass["consecutiveCmdFailures"], 0)
+        self.assertEqual(st_pass["repeatedFailures"], 0)
+        self.assertEqual(st_pass["editFailCycles"], 0)
+        # 取消 rf2 后必须恢复 rf1b 的失败状态与失败计数，绝不得假绿
+        self.event("PostToolUse", transcriptPath=str(tp), toolCall=tc2, stepIdx=5, status="CANCELLED")
+        st_revoked = self.state()
+        self.assertIs(verdict(st_revoked), False)
+        self.assertEqual(st_revoked["repeatedFailures"], 2)
+        self.assertEqual(st_revoked["editFailCycles"], 2)
+
+        # 4. 覆盖 _recompute_keys 的必需 chain_pass 回退分支：r1 通过 -> r2 两次通过 -> 依次取消
+        self.cid = "ctx-chain-recompute-pass"
+        self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd=luobo_cmd)
+        tp2 = self.root / "ctx_pass.jsonl"
+        self._append_jsonl(tp2, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "迭代"}])
+        self.event("PreInvocation", lastUserInput="迭代", transcriptPath=str(tp2))
+        self._edit("e1", tp=tp2, step=1)
+        p1 = {"name": "run_command", "id": "p1", "args": {"CommandLine": luobo_cmd}}
+        self.event("PreToolUse", transcriptPath=str(tp2), toolCall=p1)
+        self._append_jsonl(tp2, [{"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                                  "tool_call_id": "p1", "content": "Command exited with code 0.\n"}])
+        self.event("PostToolUse", transcriptPath=str(tp2), toolCall=p1, stepIdx=2)
+        self._edit("e2", tp=tp2, step=3)
+        for pid, step_i in (("p2a", 4), ("p2b", 5)):
+            pc = {"name": "run_command", "id": pid, "args": {"CommandLine": luobo_cmd}}
+            self.event("PreToolUse", transcriptPath=str(tp2), toolCall=pc)
+            self._append_jsonl(tp2, [{"step_index": step_i, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                                      "tool_call_id": pid, "content": "Command exited with code 0.\n"}])
+            self.event("PostToolUse", transcriptPath=str(tp2), toolCall=pc, stepIdx=step_i)
+        self.assertIs(verdict(self.state()), True)
+        # 取消同版本后一次通过 p2b -> 回退至 p2a（r2 chain_pass），仍保留必需 checks[key] 通过
+        self.event("PostToolUse", transcriptPath=str(tp2),
+                   toolCall={"name": "run_command", "id": "p2b", "args": {"CommandLine": luobo_cmd}},
+                   stepIdx=5, status="CANCELLED")
+        self.assertIs(verdict(self.state()), True)
+        # 再取消 p2a -> 回退至 r1 chain_pass，显示为 stale 并重新阻塞 r2
+        self.event("PostToolUse", transcriptPath=str(tp2),
+                   toolCall={"name": "run_command", "id": "p2a", "args": {"CommandLine": luobo_cmd}},
+                   stepIdx=4, status="CANCELLED")
+        self.assertIsNone(verdict(self.state()))
+        req_key = verification.identity(luobo_cmd)
+        self.assertEqual(self.state()["checks"][req_key]["revision"], 1)
+
+        # 5. 纯独立检查链（无 cd/export 等上下文命令）仍保持原有拆分语义；含修饰符/追加赋值上下文段不拆分
+        plain_cfg = {"deliveryTestCmd": "npm run typecheck && npm test"}
+        self.assertEqual(verification.required_commands(plain_cfg), ["npm run typecheck", "npm test"])
+        self.assertEqual(
+            verification.required_commands({"deliveryTestCmd": "command -p cd sub && PATH+=/opt/bin && go test ."}),
+            ["command -p cd sub && PATH+=/opt/bin && go test ."],
+        )
+
+
 
 

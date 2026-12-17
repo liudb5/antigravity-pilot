@@ -72,11 +72,67 @@ def identity(command: str) -> str:
     return fingerprint(command.strip())
 
 
+# 会改变目录或 shell 执行环境的控制命令：含此类前置段的 && 链不得拆分为彼此独立的根目录必需检查
+_CONTEXT_CHAIN_COMMANDS: frozenset[str] = frozenset({
+    "cd", "pushd", "popd", "export", "unset", "set", "source", ".",
+    "shopt", "umask", "ulimit", "eval", "declare", "typeset", "readonly", "alias",
+})
+_ENV_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+_CMD_MODIFIER_TOKENS: frozenset[str] = frozenset({"env", "time", "nice", "command", "builtin"})
+
+
+def _has_context_segment(parts: list[str]) -> bool:
+    """判断 && 链片段中是否包含目录切换、环境导出或纯赋值等上下文依赖段。"""
+    if len(parts) <= 1:
+        return False
+    for part in parts:
+        try:
+            tokens = shlex.split(part)
+        except ValueError:
+            return True
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if _ENV_ASSIGN_TOKEN_RE.match(tok):
+                idx += 1
+                continue
+            if tok.lower() in _CMD_MODIFIER_TOKENS:
+                idx += 1
+                # 跳过修饰符自身的短选项或 `--`（如 `command -p cd a`、`builtin -- cd a`）
+                while idx < len(tokens) and (tokens[idx] == "--" or (tokens[idx].startswith("-") and len(tokens[idx]) > 1)):
+                    is_end = tokens[idx] == "--"
+                    idx += 1
+                    if is_end:
+                        break
+                continue
+            break
+        # 纯变量赋值段（无后续可执行命令）或命中目录/环境控制命令均视为上下文依赖段
+        if idx >= len(tokens) or tokens[idx].lower() in _CONTEXT_CHAIN_COMMANDS:
+            return True
+    return False
+
+
 def required_commands(config: dict) -> list[str]:
     # 必需检查与实际执行命令走同一规范化，`npm test >/dev/null` 与 `npm test` 视为同一检查项
-    explicit = [c for c in (normalize_check_command(str(cmd)) for cmd in config.get("requiredChecks") or []) if c]
+    explicit: list[str] = []
+    for raw_cmd in config.get("requiredChecks") or []:
+        norm = normalize_check_command(str(raw_cmd))
+        if not norm:
+            continue
+        sp = split_chain(norm)
+        explicit.append(" && ".join(sp) if len(sp) > 1 else norm)
+    if explicit:
+        return list(dict.fromkeys(explicit))
     legacy = normalize_check_command(config.get("deliveryTestCmd") or "")
-    return list(dict.fromkeys(explicit or (split_chain(legacy) or ([legacy] if legacy else []))))
+    if not legacy:
+        return []
+    parts = split_chain(legacy)
+    if not parts:
+        return [legacy]
+    if _has_context_segment(parts):
+        # 含 cd/export 等上下文前置段的链条必须作为整体必需检查，与 resolve_command_targets 保持同一规范化格式
+        return [" && ".join(parts)]
+    return list(dict.fromkeys(parts))
 
 
 def sync_requirements(session: dict, config: dict) -> None:
@@ -1214,7 +1270,7 @@ def _apply_result(
     )
     checks = session["checks"]
     if status == "passed" and members:
-        # 组合检查完整通过：仅在没有更新证据且不覆盖更新版本硬阻塞占位时移除占位，并记录同组合完整通过序号供晚到旧失败比对
+        # 组合检查完整通过：若组合键本身是必需检查则保留通过行（不移除）；否则仅在无更新证据且不覆盖更新版硬阻塞时移除占位
         old_grp = checks.get(key)
         grp_newer_hard = (
             isinstance(old_grp, dict)
@@ -1223,7 +1279,26 @@ def _apply_result(
             and old_grp.get("revision", -1) > revision
         )
         if not grp_newer_hard and not _superseded(session, key, revision, seq, sub=eff_sub):
-            checks.pop(key, None)
+            if key in session["requiredChecks"]:
+                if revision == session["revision"] or (
+                    isinstance(old_grp, dict)
+                    and (
+                        old_grp.get("revision", -1) <= revision
+                        or (old_grp.get("status") == "unknown" and old_grp.get("seq") == 0 and not old_grp.get("hardBlock"))
+                    )
+                ):
+                    if _reserve_slot(session, key):
+                        g_row: dict[str, Any] = {
+                            "name": label or (old_grp.get("name") if isinstance(old_grp, dict) else "") or "",
+                            "revision": revision,
+                            "exitCode": code,
+                            "status": "passed",
+                            "seq": seq,
+                        }
+                        _set_sub(g_row, eff_sub)
+                        checks[key] = g_row
+            else:
+                checks.pop(key, None)
         _record_chain_pass(session, key, revision, seq, eff_sub)
         for m_key, m_label in members:
             if _superseded(session, m_key, revision, seq, sub=eff_sub):
@@ -1534,7 +1609,29 @@ def _recompute_keys(
             continue
 
         if w_kind == "chain_pass":
-            if can_replace_old:
+            if key in session["requiredChecks"]:
+                if can_replace_old:
+                    if w_rev == cur_rev and _reserve_slot(session, key):
+                        g_ok: dict[str, Any] = {
+                            "name": w_label or (old.get("name") if isinstance(old, dict) else "") or "",
+                            "revision": w_rev,
+                            "exitCode": w_code,
+                            "status": "passed",
+                            "seq": w_seq,
+                        }
+                        _set_sub(g_ok, w_sub)
+                        checks[key] = g_ok
+                    elif w_rev != cur_rev and isinstance(old, dict):
+                        g_ok = {
+                            "name": w_label or old.get("name") or "",
+                            "revision": w_rev,
+                            "exitCode": w_code,
+                            "status": "passed",
+                            "seq": w_seq,
+                        }
+                        _set_sub(g_ok, w_sub)
+                        checks[key] = g_ok
+            elif can_replace_old:
                 checks.pop(key, None)
             passes.pop(key, None)
             _record_chain_pass(session, key, w_rev, w_seq, w_sub)

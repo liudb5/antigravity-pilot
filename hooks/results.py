@@ -434,6 +434,11 @@ def resolve_command_targets(
             member_pairs.append(_scoped(part, tok))
 
     if not members:
+        joined = " && ".join(all_parts) if len(all_parts) > 1 else ""
+        # 整条含目录/环境前置段的自定义脚本链若精确命中必需检查，整体记为单条可靠检查（保持目录作用域隔离）
+        if joined and joined in required:
+            open_key, open_label = _scoped(joined, init_tok)
+            return open_key, open_label, [], all_parts, [joined], True
         return "", command_label(cmd), [], [], [], True
     if len(all_parts) > 1:
         open_cmd = " && ".join(all_parts)
@@ -3446,7 +3451,11 @@ def finish_command(
         )
 
 
-def _apply_virtual_check(virtual_checks: dict[str, dict[str, Any]], rec: dict[str, Any]) -> None:
+def _apply_virtual_check(
+    virtual_checks: dict[str, dict[str, Any]],
+    rec: dict[str, Any],
+    required: dict[str, Any] | set[str] | frozenset[str] = frozenset(),
+) -> None:
     """在重放虚拟快照上应用单条脱敏结算结果，与 record() 规则同构。"""
     ckey = rec.get("ckey") or ""
     if not rec["test"] or not ckey:
@@ -3454,7 +3463,10 @@ def _apply_virtual_check(virtual_checks: dict[str, dict[str, Any]], rec: dict[st
     mkeys = rec.get("mkeys") or []
     rev, seq = rec["rev"], rec["seq"]
     if rec["ok"] and mkeys:
-        virtual_checks.pop(ckey, None)
+        if ckey in required:
+            virtual_checks[ckey] = {"name": ckey, "revision": rev, "exitCode": 0, "status": "passed", "seq": seq}
+        else:
+            virtual_checks.pop(ckey, None)
         for mk in mkeys:
             virtual_checks[mk] = {"name": mk, "revision": rev, "exitCode": 0, "status": "passed", "seq": seq}
     else:
@@ -3860,7 +3872,7 @@ def _replay_outcomes(
     threshold = int((config or {}).get("circuitBreakerThreshold") or 3)
     breaker_enabled = config is not None and breaker_mode(config) != "off"
     for idx, rec in enumerate(log):
-        _apply_virtual_check(virtual_checks, rec)
+        _apply_virtual_check(virtual_checks, rec, required)
         seq = rec["seq"]
         is_last = idx == len(log) - 1
         if not rec["ok"]:

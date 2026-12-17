@@ -36,6 +36,7 @@
   - 为队列溢出淘汰（含当前版与旧版延迟入队）、历史截断、撤销兜底（含 `seq=0` 占位）与损坏恢复降级产生的 `unknown` 统一标记 `hardBlock=True` 并落盘 `evidenceFloor` 未知下界，加载净化对非法类型 `hardBlock` 执行 fail-closed 强制保留，确保安全红线绝不被取消重跑、旧版延迟通过或配置损坏洗绿。
   - `reconcile_pending()` 为 `lookup_evidence`、`inspect_call_in_transcript` 与 `lookup_planner_step_bounds` 统一补齐 `1MB` 兜底尾读窗口并共享单次对账尾块缓存 `tail_cache`，防止长会话在途测试滚出 `256KB` 窗口而无法结算或漏拦匿名取消。
   - `SessionStart`（及配置翻转时）与 `Stop`（自动重试/交付门禁）向模型展示经 `redact()` 脱敏的可读必需检查与 `.agents/agy-pilot.json` 指引（超长截断带省略号、重试时明确失败项优先排序、提醒无需重复输出完整交付总结），同时通过 `audit_text` 严格隔离，保证 `sessions/*.json` 与 `audit.jsonl` 继续只落盘短哈希。
+  - 修复含 `export`/`cd`/`pushd`/`popd` 等目录或环境上下文切换段的链式 `deliveryTestCmd` 必自锁缺陷：`required_commands()` 不再将含上下文段的 `&&` 链拆为彼此独立的根目录伪必需检查，整链通过时对命中 `requiredChecks` 的组合键保留通过状态（含 `_apply_result`、`_recompute_keys` 与 `_apply_virtual_check` 同构同步），同时支持纯自定义脚本的目录切换整链精确命中且严格保持子目录隔离。
 
 ### 性能与维护
 
