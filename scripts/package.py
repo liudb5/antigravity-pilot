@@ -20,6 +20,7 @@ FILES = (
     "plugin.json", "hooks.json", "mcp_config.json", "README.md", "README.en.md", "CHANGELOG.md", "LICENSE",
     "scripts/pilot_cli.py", "scripts/install.sh", "scripts/install.ps1", "assets/logo.svg",
     "mcp/panel/panel.html", "mcp/server.py", "rules/AGENTS.md",
+    "advisor/__init__.py", "advisor/advisor.py", "advisor/catalog.json",
 )
 PATTERNS = ("core/*.py", "hooks/*.py", "skills/*/SKILL.md", "agents/*.md",
             "docs/*.md", "docs/screenshots/*.png")

@@ -660,5 +660,104 @@ class TestMcpStdioServer(unittest.TestCase):
             self.assertFalse(load_session("conv-brk-only", data_dir=tmpdir)["circuitBreakerTripped"])
 
 
+class TestSessionTransition(unittest.TestCase):
+    def setUp(self):
+        from hooks.engine import process_hook_event
+        from mcp.server import PilotMcpServer
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.server = PilotMcpServer(self.data, brain_sources=[])
+        self.event = {"conversationId": "main-a", "workspacePaths": [str(self.data / "shop")],
+                      "lastUserInput": "看看旧任务 private-old-goal"}
+        process_hook_event({**self.event, "hookEventName": "PreInvocation"}, data_dir=self.data)
+        process_hook_event({**self.event, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                            "fullyIdle": True}, data_dir=self.data)
+        self.session = load_session("main-a", self.data)
+        self.key = self.server.build_dashboard()["sessions"][0]["sessionAdvice"]["turnKey"]
+        self.assertTrue(self.key)
+
+    def call(self, operation, *, root="main-a", **options):
+        params = {"name": "pilot_session_transition", "arguments": {
+            "conversationId": "main-a", "turnKey": self.key, "mode": "assist", "operation": operation, **options}}
+        if root:
+            params["_meta"] = {"antigravity.google/root_conversation_id": root}
+        return self.server.handle_message({"id": 1, "method": "tools/call", "params": params})["result"]
+
+    def test_preview_is_private_dedicated_to_this_root_and_does_not_send(self):
+        tools = self.server.handle_message({"id": 2, "method": "tools/list"})["result"]["tools"]
+        tool = next(t for t in tools if t["name"] == "pilot_session_transition")
+        self.assertEqual(tool["_meta"]["ui"]["visibility"], ["app"])
+        for root in (None, "other", "main/a", "main-a "):
+            self.assertTrue(self.call("status", root=root)["isError"])
+        self.session.update(sessionEditedFiles=["src/main.py", "/Users/example/.env", "secrets.pem"],
+                            turnOverrides={"noAgents": True, "readOnlyOnly": True}, planApproved=True)
+        save_session(self.session, self.data)
+        for draft, action in [("新任务：开发排行榜 draft-only", "new"), ("继续验证", "stay"),
+                              ("进入下一阶段，设计界面", "handoff")]:
+            with self.subTest(action=action):
+                data = self.call("preview", draft=draft)["structuredContent"]
+                self.assertEqual(data["advice"]["action"], action)
+                self.assertIn("src/main.py", data["summary"])
+                self.assertIn("只读", data["summary"])
+                self.assertIn("禁止委派", data["summary"])
+                self.assertIn("审批不延续", data["summary"])
+                self.assertIn("候选目录", data["advisor"]["source"])
+                for marker in ("private-old-goal", "draft-only", ".env", "secrets.pem", "/Users/example"):
+                    self.assertNotIn(marker, json.dumps(data, ensure_ascii=False))
+        self.assertNotIn("draft-only", (self.data / "sessions/main-a.json").read_text())
+        self.assertEqual(load_session("main-a", self.data)["sessionLaunchTurn"], "")
+        for draft in ("", "x"*2001, "token=private-test-value", "读取 .env"):
+            self.assertTrue(self.call("preview", draft=draft)["isError"])
+        self.assertTrue(self.call("status", root=None)["isError"])
+
+    def test_claim_is_atomic_and_consumed_before_unknown_transport_result(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from mcp.server import PilotMcpServer
+        at = self.session["updatedAt"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.call("claim", updatedAt=at), range(2)))
+        self.assertEqual(sum(bool(x.get("structuredContent", {}).get("reserved")) for x in results), 1)
+        self.assertEqual(sum(bool(x.get("isError")) for x in results), 1)
+        self.server = PilotMcpServer(self.data)
+        now = self.call("status")["structuredContent"]
+        self.assertIn("已登记", now["block"])
+        self.assertTrue(self.call("claim", updatedAt=now["updatedAt"])["isError"])
+        self.assertEqual(load_session("main-a", self.data)["sessionLaunchTurn"], self.key)
+
+    def test_ineligible_or_outdated_turns_cannot_be_claimed(self):
+        for blocker in ({"planLockActive": True}, {"circuitBreakerTripped": True}, {"revision": 1},
+                        {"dirtySinceLastTest": True}, {"lastTestPassed": False}, {"turnPendingConfirm": True},
+                        {"stopSummary": {"reason": "max_retries_reached"}}, {"stateRecovered": True}):
+            with self.subTest(blocker=blocker):
+                change = save_session({**self.session, **blocker}, self.data)
+                self.assertTrue(self.call("claim", updatedAt=change["updatedAt"])["isError"])
+        same_text = save_session({**self.session, "turnStartStep": 7}, self.data)
+        self.assertTrue(self.call("status")["isError"])
+        self.assertTrue(self.call("claim", updatedAt=same_text["updatedAt"])["isError"])
+        old = self.session["updatedAt"]
+        save_session(self.session, self.data)
+        self.assertTrue(self.call("claim", updatedAt=old - 10)["isError"])
+        self.assertEqual(load_session("main-a", self.data)["sessionLaunchTurn"], "")
+
+    def test_auto_requires_explicit_global_setting_and_an_idle_turn(self):
+        from hooks.config import load_config, save_config
+        project = self.data / "shop"
+        (project / ".agents").mkdir(parents=True)
+        (project / ".agents/agy-pilot.json").write_text('{"sessionMode":"auto"}')
+        self.assertEqual(load_config([str(project)], self.data)["sessionMode"], "assist")
+        self.assertTrue(self.call("status", mode="auto")["isError"])
+        save_config({"sessionMode": "remind"}, data_dir=self.data)
+        self.assertTrue(self.call("claim", mode="remind", updatedAt=self.session["updatedAt"])["isError"])
+        save_config({"sessionMode": "auto"}, data_dir=self.data)
+        for phase in ("running", "blocked"):
+            self.session["sessionAdvice"]["phase"] = phase
+            save_session(self.session, self.data)
+            result = self.call("status", mode="auto")["structuredContent"]
+            self.assertEqual(result["canWait"], phase == "running")
+            self.assertTrue(result["block"])
+            self.assertTrue(self.call("claim", mode="auto", updatedAt=result["updatedAt"])["isError"])
+
+
 if __name__ == "__main__":
     unittest.main()

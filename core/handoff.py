@@ -8,6 +8,8 @@ from core.diagnostics import build_revision_diagnostics, render_diagnostics_mark
 from core.execution_receipt import compute_build_identity
 from core.verification import blind_review_status, scope_summary, snapshot, verdict
 
+LONG_SESSION_TURNS = 12
+
 _STATUS_ZH = {
     "passed": "通过",
     "failed": "失败",
@@ -118,3 +120,44 @@ def next_step(session: dict) -> str:
     if session["sessionDirtySinceLastTest"]:
         return "按仓库配置复验最终改动。"
     return "待补充下一步操作。"
+
+
+def session_hold(session: dict) -> str:
+    """Shared reasons to keep work in its current thread. No check is run here."""
+    if session.get("stateRecovered") or session.get("evidenceTruncated"):
+        return "会话记录不完整，请先核对当前进度。"
+    if session.get("planLockActive") or session.get("circuitBreakerTripped"):
+        return "审批或熔断尚未处理，请留在当前会话。"
+    if (session.get("pendingBlindReviews") or session.get("pendingDelegationScopes")
+            or any(isinstance(d, dict) and d.get("active") for d in (session.get("dispatchLedger") or {}).values())):
+        return "仍有子任务或复核待处理，请先核对结果。"
+    if (session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
+            or session.get("pendingChecks") or session.get("pendingReconciles")
+            or session.get("lastTestPassed") is False or session.get("consecutiveCmdFailures")
+            or any(row["blocking"] for row in snapshot(session))):
+        return "还有失败或待验证的改动，先在当前会话完成复验。"
+    return ""
+
+
+def session_advice(session: dict) -> dict[str, str]:
+    """Use observed user boundaries, never cumulative token samples as context occupancy."""
+    stats = session.get("sessionAdvice") or {}
+    turns = stats.get("turns", 0)
+    intent = stats.get("intent")
+    hold = session_hold(session)
+    if hold:
+        if turns >= LONG_SESSION_TURNS:
+            return {"action": "compact", "reason": hold + "可先用 /compact 保留目标和未完成项。"}
+        return {"action": "stay", "reason": hold}
+    if turns >= 2 and intent == "new":
+        return {"action": "new", "reason": "任务相互独立，建议用空白会话，避免带入旧记录。"}
+    if turns >= 2 and intent == "stage":
+        return {"action": "handoff", "reason": "进入下一阶段，建议只带目标、约束和验收摘要。"}
+    if turns >= LONG_SESSION_TURNS:
+        if (intent != "continue" and stats.get("phase") == "idle"
+                and session.get("sessionEditedFiles") and verdict(session) is True):
+            return {"action": "handoff", "reason": "已记录检查通过。下一阶段可用简短交接替代长历史。"}
+        return {"action": "compact", "reason": "已积累多轮上下文，仍在处理同一任务时可用 /compact 保留关键进度。"}
+    if intent == "continue":
+        return {"action": "stay", "reason": "追问、调试和复验需要前面的细节，建议留在这里。"}
+    return {"action": "stay", "reason": "暂未发现明确的任务切换。独立需求可另开会话。"}

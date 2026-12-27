@@ -109,6 +109,41 @@
         <div class="proof-summary" id="home-proof"></div>
         <button class="btn btn-primary" type="button" data-open="verify">查看交付验收</button>
       </section>
+      <section class="panel-card hidden" id="session-guide" aria-label="会话建议">
+        <div class="section-head">
+          <span class="section-title" id="guide-title">会话建议</span>
+          <span class="proof-hint" id="guide-meta"></span>
+        </div>
+        <div class="proof-hint" id="guide-reason"></div>
+        <div class="btn-group">
+          <button class="btn btn-secondary btn-sm" id="guide-open" type="button" aria-expanded="false" aria-controls="guide-form">判断下一步</button>
+          <button class="btn btn-ghost btn-xs" id="guide-compact" type="button">复制 /compact</button>
+        </div>
+        <div id="guide-form" class="guide-stack hidden">
+          <label class="control-label" for="guide-task">下一步任务</label>
+          <textarea class="mono-input" id="guide-task" maxlength="2000" rows="4" placeholder="写下新任务，或补充要延续的目标、决策与限制。请勿填写密钥。"></textarea>
+          <div class="seg-group" id="cfg-sessionMode" data-config-key="sessionMode" role="radiogroup" aria-label="会话模式">
+            <button class="seg-btn" type="button" data-value="remind">仅提醒</button>
+            <button class="seg-btn" type="button" data-value="assist">智能辅助</button>
+            <button class="seg-btn" type="button" data-value="auto">自动续接</button>
+          </div>
+          <span class="proof-hint" id="guide-policy"></span>
+          <button class="btn btn-secondary btn-sm" id="guide-check" type="button">本地分析并预览</button>
+          <div class="guide-stack hidden" id="guide-result">
+            <strong id="guide-decision"></strong>
+            <span class="proof-hint" id="guide-model"></span>
+            <label class="guide-choice"><input id="guide-blank" type="checkbox">独立任务，只发送上面的任务</label>
+            <span class="control-label">新会话首条消息</span>
+            <pre id="guide-message" class="code-box"></pre>
+            <div class="btn-group">
+              <button class="btn btn-primary btn-sm" type="button" id="guide-launch">新建并发送</button>
+              <button class="btn btn-secondary btn-sm hidden" type="button" id="guide-cancel">取消等待</button>
+              <button class="btn btn-ghost btn-xs" type="button" id="guide-copy">复制消息</button>
+            </div>
+          </div>
+          <div role="status" class="proof-hint" id="guide-status"></div>
+        </div>
+      </section>
       <section class="panel-card">
         <div class="section-head"><span class="section-title">运行策略</span><button class="btn btn-xs btn-ghost" type="button" data-open="guard">配置护栏 →</button></div>
         <div id="home-controls" class="status-list"></div>

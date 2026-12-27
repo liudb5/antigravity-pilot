@@ -56,6 +56,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "accountTier": "free",
     "routingBadgeMode": "non_trivial",
     "hookNoticeMode": "all",
+    "sessionMode": "assist",
     "nextPromptPredictions": False,
     "quotaSaverMode": False,
     "preferBuiltinSubagents": True,
@@ -181,6 +182,8 @@ _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "accountTier": VALID_ACCOUNT_TIERS,
     "routingBadgeMode": VALID_BADGE_MODES,
     "hookNoticeMode": VALID_HOOK_NOTICE_MODES,
+    # 仅全局面板可设，工作区不能启用自动续接。
+    "sessionMode": ("remind", "assist", "auto"),
     "circuitBreakerMode": VALID_GUARD_MODES,
     "privacyGuardMode": VALID_GUARD_MODES,
     "outboundNetworkGuard": VALID_GUARD_MODES,

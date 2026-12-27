@@ -98,6 +98,16 @@ DEFAULT_RUNTIME_METRICS: dict[str, Any] = {
     "idleLoopStops": 0,
 }
 
+SESSION_ADVICE_TURN_LIMIT = 65_535
+_DEFAULT_SESSION_ADVICE = {
+    "turns": 0,
+    "intent": "general",
+    "phase": "running",
+    "lastLongNoticeTurn": 0,
+    "compactStep": -1,
+}
+
+
 DEFAULT_SESSION: dict[str, Any] = {
     "conversationId": "default",
     "updatedAt": 0.0,
@@ -247,6 +257,8 @@ DEFAULT_SESSION: dict[str, Any] = {
     "authorizedDelegationScopes": [],
     "pendingDelegationScopes": {},
     "compactCarryoverDirty": False,
+    "sessionAdvice": _DEFAULT_SESSION_ADVICE,
+    "sessionLaunchTurn": "",
     # 会话级累计状态（不随新一轮用户消息重置，供交接卡与跨轮复盘使用）
     "sessionEditedFiles": [],
     "sessionLastTestCmd": "",
@@ -318,6 +330,31 @@ def _session_lock_path(data_dir: Path, conv_id: str) -> Path:
 
 
 def _sanitize_state(session: dict) -> None:
+    raw_advice = session.get("sessionAdvice")
+    advice = _DEFAULT_SESSION_ADVICE.copy()
+    if isinstance(raw_advice, dict):
+        for field, allowed in (
+            ("intent", ("continue", "new", "stage", "general")),
+            ("phase", ("running", "idle", "blocked")),
+        ):
+            value = raw_advice.get(field)
+            if isinstance(value, str) and value in allowed:
+                advice[field] = value
+        for field, maximum in (
+            ("turns", SESSION_ADVICE_TURN_LIMIT),
+            ("lastLongNoticeTurn", SESSION_ADVICE_TURN_LIMIT),
+            ("compactStep", 2**31 - 1),
+        ):
+            value = raw_advice.get(field)
+            if type(value) is int and 0 <= value <= maximum:
+                advice[field] = value
+        advice["lastLongNoticeTurn"] = min(advice["lastLongNoticeTurn"], advice["turns"])
+    session["sessionAdvice"] = advice
+    launch_turn = session.get("sessionLaunchTurn")
+    if not isinstance(launch_turn, str) or not re.fullmatch(r"[0-9a-f]{32}", launch_turn):
+        if launch_turn != "":
+            session["stateRecovered"] = True
+        session["sessionLaunchTurn"] = ""
     session["projectName"] = safe_project_label(session.get("projectName", ""))
     for key in ("lastTestCmd", "sessionLastTestCmd"):
         session[key] = command_label(session.get(key, ""))

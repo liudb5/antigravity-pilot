@@ -17,7 +17,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from core import diagnostics, execution_receipt, failure_tracker, verification, worktree  # noqa: E402
+from core import diagnostics, execution_receipt, failure_tracker, handoff, verification, worktree  # noqa: E402
 from core.redaction import command_label, fingerprint, redact, safe_path  # noqa: E402
 from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
@@ -43,6 +43,7 @@ from hooks.guards import (  # noqa: E402
     normalize_tool_name,
 )
 from hooks.state import (  # noqa: E402
+    SESSION_ADVICE_TURN_LIMIT,
     append_audit,
     build_receipt_summary,
     cleanup_old_sessions,
@@ -76,6 +77,7 @@ from hooks.transcript_tail import (  # noqa: E402
     lookup_tool_call_text,
     lookup_verified_subagent_launch_via_inbox,
     parse_subagent_launch_receipt,
+    read_transcript_tail,
     resolve_transcript_path,
 )
 
@@ -1977,6 +1979,107 @@ def _user_markdown_step(markdown_text: str) -> dict[str, Any]:
     }
 
 
+_SESSION_INTENT_PATTERNS = (
+    ("new", re.compile(
+        r"(?:新任务(?:$|[：:\s])|(?:开始|开启|换|切换到)(?:一个|个)?新任务|换个话题"
+        r"|(?:另一个|下一个|切换到另一个)(?:独立)?(?:需求|功能|模块|项目)(?:$|[，。:：\s])"
+        r"|(?:接下来|下一步|现在)(?:开始)?(?:开发|实现|做)(?:另一个|新的|独立的)(?:功能|模块|需求)"
+        r"|(?:start|begin|switch to)\s+(?:a\s+)?(?:new|different)\s+task\b"
+        r"|new task(?:$|\s*[:：]))", re.IGNORECASE,
+    )),
+    ("stage", re.compile(
+        r"(?:(?:开始|进入|推进到|切换到|转到|转入)(?:下(?:一)?(?:个)?阶段|第[一二三四五六七八九十\d]+阶段)"
+        r"|(?:下(?:一)?(?:个)?阶段|第[一二三四五六七八九十\d]+阶段)(?:$|[：:\s])"
+        r"|(?:方案|设计|需求分析|调研)(?:已|已经)?(?:确认|完成|定稿)[，,。\s]+(?:现在|接下来|下一步)?(?:开始|进入)(?:开发|实现|编码)"
+        r"|(?:start|begin|move (?:on )?to|switch to|proceed to)\s+(?:the\s+)?next\s+(?:phase|stage)\b"
+        r"|next\s+(?:phase|stage)(?:$|\s*[:：]))", re.IGNORECASE,
+    )),
+    ("continue", re.compile(
+        r"(?:继续(?:$|[，。！!\s]|验证|测试|检查|排查|核验|复验|跑|处理|修复|完成|执行|推进|跟进|当前|这一)"
+        r"|接着(?:做|跑|查|验证|测试|复验|修复|处理)"
+        r"|(?:continue|carry on|keep (?:going|checking|testing|verifying)|resume)\b"
+        r"|(?:re[ -]?run|repeat)\s+(?:the\s+)?(?:checks|tests|verification)\b)", re.IGNORECASE,
+    )),
+)
+_COMPACT_COMMAND_RE = re.compile(r"^/compact(?:\s|$)", re.IGNORECASE)
+_COMPACT_EVENT_RE = re.compile(
+    r"^\s*(?:conversation\s+compacted\b|compacted\s+summary\b|<compacted_conversation>)",
+    re.IGNORECASE,
+)
+_SESSION_ADVICE_GUIDANCE = {
+    "compact": "若下一步是独立需求，可改用新会话。",
+    "handoff": "可先核对本地交接卡，再在面板为下一阶段发起新会话。",
+    "new": "面板新会话建议仅用于下一次启动。已经发送的内容不会重复派发。",
+}
+
+
+def session_intent(text: str) -> str:
+    """只识别用户消息开头的明确任务转换或继续指令。"""
+    start = re.sub(r"^(?:<USER_REQUEST>\s*|请\s*|please\s+)+", "", text[:256].lstrip(), flags=re.IGNORECASE)
+    return next((intent for intent, pattern in _SESSION_INTENT_PATTERNS if pattern.match(start)), "general")
+
+
+def _compact_advice_step(transcript_path: Path | None, session: dict[str, Any]) -> int:
+    if not transcript_path or not is_trusted_transcript_against_anchors(
+        transcript_path, _session_active_tx_anchors(session), require_window_coverage=False
+    ):
+        return -1
+    latest = -1
+    for row in read_transcript_tail(transcript_path, max_records=40):
+        step = row.get("step_index")
+        if type(step) is not int or step < 0 or step > 2**31 - 1:
+            continue
+        kind = str(row.get("type") or "").upper()
+        content = str(row.get("content") or "")
+        if (
+            kind == "USER_INPUT"
+            and str(row.get("source") or "").upper() in ("", "USER_EXPLICIT")
+            and _COMPACT_COMMAND_RE.match(content.strip())
+        ) or (kind in ("SYSTEM_MESSAGE", "GENERIC") and _COMPACT_EVENT_RE.match(content)):
+            latest = max(latest, step)
+    return latest
+
+
+def _set_session_advice_phase(session: dict[str, Any], phase: str) -> bool:
+    if not session.get("lastTurnInputHash"):
+        return False
+    advice = session["sessionAdvice"]
+    if advice["phase"] == phase:
+        return False
+    advice["phase"] = phase
+    return True
+
+
+def _session_advice_turn(
+    session: dict[str, Any], user_input: str, user_steps: list[int | None], compact_step: int,
+    config: dict[str, Any],
+) -> str:
+    advice = session["sessionAdvice"]
+    is_command = bool(_COMPACT_COMMAND_RE.match(user_input.strip()))
+    new_marker = compact_step > advice["compactStep"]
+    if is_command or new_marker:
+        advice.update(turns=0, lastLongNoticeTurn=0)
+    if new_marker:
+        advice["compactStep"] = compact_step
+    if not is_command:
+        turn_count = sum(step is None or step > advice["compactStep"] for step in user_steps)
+        advice["turns"] = min(SESSION_ADVICE_TURN_LIMIT, advice["turns"] + turn_count)
+    advice["intent"] = session_intent(user_input)
+    suggestion = handoff.session_advice(session) if (
+        not is_command
+        and config.get("hookNoticeMode", "all") != "off"
+        and config.get("routingMode") != "guard_only"
+    ) else {"action": "stay"}
+    advice["phase"] = "running"
+    action = suggestion["action"]
+    if action == "compact" or (action == "handoff" and advice["intent"] != "stage"):
+        if advice["turns"] - advice["lastLongNoticeTurn"] < handoff.LONG_SESSION_TURNS:
+            return ""
+        advice["lastLongNoticeTurn"] = advice["turns"]
+    guidance = _SESSION_ADVICE_GUIDANCE.get(action)
+    return f"> 🛡️ **AGY Pilot · 会话建议** · {suggestion['reason']} {guidance}" if guidance else ""
+
+
 def _badge_preference_message(badge_mode: str) -> str | None:
     """当徽章策略不是默认的 all 时，向模型说明首行徽章显示偏好。"""
     if badge_mode == "non_trivial":
@@ -2879,6 +2982,7 @@ def _handle_pre_invocation(
                 session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
             ):
                 session["compactCarryoverDirty"] = True
+            advice_steps: list[int | None] = []
 
             if not input_changed and has_new_explicit_user:
                 # 先补齐既有连续悬空边界链，再把多出的显式 USER_INPUT 按步号升序逐条切分并独立归档各历史回合桶
@@ -2888,6 +2992,7 @@ def _handle_pre_invocation(
                     _catchup_pending_user_boundaries(session, config, split_steps[:pending_boundary_k])
                     prev_u = split_steps[pending_boundary_k - 1]
                     split_steps = split_steps[pending_boundary_k:]
+                advice_steps.extend(split_steps)
                 for idx_u, u_step in enumerate(split_steps):
                     is_last_u = idx_u == len(split_steps) - 1
                     use_u_floor = had_pending_boundary and not (
@@ -2972,6 +3077,8 @@ def _handle_pre_invocation(
                         session["turnStartSeq"] = u_start_seq
                         prev_u = u_step
                         archived_any = True
+                        advice_steps.append(u_step)
+                advice_steps.append(curr_turn_user_step)
                 new_start_step = curr_turn_user_step
                 new_start_seq = int(session.get("checkSeq") or 0)
                 _reset_turn_state(
@@ -2988,6 +3095,14 @@ def _handle_pre_invocation(
                 )
                 session["turnStartStep"] = new_start_step
                 session["turnStartSeq"] = new_start_seq
+
+            if not is_system_wakeup_now or has_new_explicit_user or user_row_seen:
+                compact_step = _compact_advice_step(transcript_path, session) if is_compact_turn else -1
+                advice_notice = _session_advice_turn(session, user_input, advice_steps, compact_step, config)
+                if advice_notice:
+                    inject_steps.append(_user_markdown_step(advice_notice))
+            else:
+                _set_session_advice_phase(session, "running")
 
             session["userRowPending"] = bool(not user_row_seen)
             session["turnPendingConfirm"] = False
@@ -3079,6 +3194,9 @@ def _handle_pre_invocation(
                     inject_steps.append(_user_markdown_step(notice_md))
         else:
             # 同一回合或歧义延迟确认：不清空源码编辑/失败计数，推进调用游标并在必要时锚定旧轮用户步号上界
+            if continuing_same_turn or ambiguous_restart:
+                if _set_session_advice_phase(session, "running"):
+                    session_dirty = True
             if (
                 (ambiguous_restart or is_system_wakeup_now)
                 and not delayed_user_row_catchup
@@ -3193,6 +3311,8 @@ def _handle_pre_tool_use(
     is_subagent = detect_subagent_or_swarm_worker(
         payload, tx_anchors=_session_active_tx_anchors(session)
     )
+    if not is_subagent and session["sessionAdvice"]["phase"] != "running":
+        update_session(conv_id, lambda current: _set_session_advice_phase(current, "running"), data_dir=data_dir)
     overrides = session.get("turnOverrides") or {}
     breaker_mode = _breaker_mode(config)
     breaker_active = bool(
@@ -5436,6 +5556,7 @@ def _handle_post_tool_use(
             return changed
 
         if tool_name in FILE_WRITE_TOOLS or tool_name == "run_command" or tool_name == "invoke_subagent":
+            _set_session_advice_phase(session, "running")
             session["totalActionCount"] = int(session.get("totalActionCount") or 0) + 1
             _bump_runtime_metric(session, config, "toolCalls")
             changed = True
@@ -5695,30 +5816,59 @@ def _handle_stop(
     """在 Agent 准备结束当前回合时，执行安全刹车、反削弱核验、自动重试、交付门禁与独立盲审核验。"""
     conv_id = payload.get("conversationId")
     transcript_path = resolve_transcript_path(payload)
-    stop_entry_hint: dict[str, Any] = (
-        load_session(conv_id, data_dir=data_dir) if (conv_id and transcript_path is not None) else {}
-    )
+    stop_entry_hint = load_session(conv_id, data_dir=data_dir)
     stop_entry_anchors = _session_active_tx_anchors(stop_entry_hint)
     if detect_subagent_or_swarm_worker(payload, tx_anchors=stop_entry_anchors):
         return {}
     termination_reason = str(payload.get("terminationReason") or "")
+    stop_turn_fields = (
+        "turnStartedAt", "lastTurnInputHash", "lastTurnInitialSteps", "lastInvocationNum",
+        "totalActionCount", "checkSeq", "revision", "sessionLaunchTurn",
+    )
+
+    def same_stop_turn(session: dict[str, Any]) -> bool:
+        return all(session.get(field) == stop_entry_hint.get(field) for field in stop_turn_fields)
+
+    def set_stop_phase(session: dict[str, Any], phase: str) -> bool:
+        return (
+            same_stop_turn(session)
+            and (phase != "running" or session["sessionAdvice"]["phase"] != "blocked")
+            and _set_session_advice_phase(session, phase)
+        )
+
+    def record_abnormal_stop(phase: str) -> None:
+        if stop_entry_hint.get("lastTurnInputHash"):
+            update_session(conv_id, lambda session: set_stop_phase(session, phase), data_dir=data_dir)
+
     if termination_reason in STOP_ALLOW_REASONS:
+        record_abnormal_stop("blocked")
         return {}
 
     if payload.get("fullyIdle") is False:
+        record_abnormal_stop("running")
         return {}
 
     brakes = inspect_stop_brakes(transcript_path, tx_anchors=stop_entry_anchors)
     # 刹车 1：命中 429 / RESOURCE_EXHAUSTED 限流时立刻放行，绝不火上浇油重试
     if brakes.get("rateLimited"):
+        record_abnormal_stop("blocked")
         append_audit("Stop", "allow", "[AGY Pilot 限流刹车] 检测到 429 / RESOURCE_EXHAUSTED，停止自动拉回", conv_id, "", data_dir)
         return {}
     # 刹车 2：原生 /goal 或 /swarm 自治循环活跃时让位，不与宿主抢控制权
     if brakes.get("nativeGoalActive") or brakes.get("nativeSwarmActive"):
+        record_abnormal_stop("running")
         return {}
 
     continuation_active = bool(
         payload.get("continuation_active") or payload.get("continuationActive")
+    )
+    normal_stop = (
+        termination_reason == "NO_TOOL_CALL"
+        and payload.get("fullyIdle") is True
+        and not continuation_active
+        and not payload.get("error")
+        and isinstance(payload.get("lastUserInput"), str)
+        and _hash_input(payload["lastUserInput"]) == stop_entry_hint.get("lastTurnInputHash")
     )
     max_stop_tree_attempts = 3
     stop_hint_guard: tuple[Any, ...] = ()
@@ -5733,6 +5883,7 @@ def _handle_stop(
 
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal decision_payload, audit_reason, breaker_triggered, retry_stop_tree
+        matches_stop_turn = same_stop_turn(session)
         decision_payload = {}
         audit_reason = None
         breaker_triggered = False
@@ -5813,17 +5964,41 @@ def _handle_stop(
                 pending_confirm_active = False
                 session["lastUserInputStep"] = latest_u
                 session["userRowPending"] = False
+                if matches_stop_turn:
+                    advice = session["sessionAdvice"]
+                    advice["turns"] = min(
+                        SESSION_ADVICE_TURN_LIMIT,
+                        advice["turns"] + sum(step > advice["compactStep"] for step in new_u_steps),
+                    )
                 reconciled = True
         overrides = session.get("turnOverrides") or {}
 
         def allow_stop() -> bool:
             """允许结束回合时清除尚未落定的歧义待确认标记；若拉回继续则保留，待后续事件或晚到用户行确认。"""
+            last_pullback_action = session.get("lastStopActionCount", -1)
+            still_blocked = (
+                pending_confirm_active
+                or session["sessionAdvice"]["phase"] == "blocked"
+                or _plan_locked(session, config)
+                or (session.get("circuitBreakerTripped") and _breaker_mode(config) != "off")
+                or session.get("pauseRetries")
+                or session.get("lastTestPassed") is False
+                or bool((session.get("stopSummary") or {}).get("reason"))
+                or (last_pullback_action >= 0 and session["totalActionCount"] <= last_pullback_action)
+                or (
+                    config.get("deliveryTestGate")
+                    and (session.get("dirtySinceLastTest") or session.get("compactCarryoverDirty"))
+                )
+            )
+            phase_changed = matches_stop_turn and _set_session_advice_phase(
+                session, "idle" if normal_stop and not still_blocked else "blocked"
+            )
             attached = _attach_stop_receipt_summary(session, config)
             if pending_confirm_active:
                 session["turnPendingConfirm"] = False
                 session["turnPendingMarks"] = []
                 return True
-            return reconciled or attached
+            return reconciled or attached or phase_changed
 
         # 最终复用通过记录前按工作树摘要核对实际文件：
         # 若采样期间或本次延迟补证改变了 revision / checkSeq / worktree / 当前 passed 快照（含同序写回），
@@ -5892,6 +6067,8 @@ def _handle_stop(
             if is_retry:
                 _bump_runtime_metric(session, config, "retries")
             _attach_stop_receipt_summary(session, config)
+            if matches_stop_turn:
+                _set_session_advice_phase(session, "blocked")
             decision_payload = {"decision": "continue", "reason": reason}
             audit_reason = (audit_text if audit_text is not None else reason) if audit else None
             return True

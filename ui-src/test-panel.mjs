@@ -33,7 +33,7 @@ function rpc(method, params) {
 
 const requests = [];
 const errors = [];
-const current = 'checkout-revision-28';
+let current = 'checkout-revision-28';
 const shots = process.env.PILOT_SCREENSHOTS;
 let browser;
 let listGate = null;
@@ -52,24 +52,29 @@ async function expectSoon(check, timeout = 4000) {
   }
 }
 
-async function open(page, html, theme) {
+async function open(page, html, theme, hostVersion = '2.43.1') {
   await page.setContent('<style>body{margin:0}iframe{width:100%;height:100%;border:0;display:block}</style><iframe title="Pilot"></iframe>');
-  await page.evaluate(({html, theme}) => {
+  await page.evaluate(({html, theme, hostVersion}) => {
     const frame = document.querySelector('iframe');
+    window.sentTasks = [];
     window.onmessage = async ({source, data}) => {
       if (source !== frame.contentWindow || data.id === undefined) return;
       const base = {jsonrpc: '2.0', id: data.id};
       if (data.method === 'ui/initialize') {
         source.postMessage({...base, result: {protocolVersion: data.params.protocolVersion,
-          hostInfo:{name:'pilot-test', version:'1.0'}, hostCapabilities:{serverTools:{}},
+          hostInfo:{name:'Antigravity', version:hostVersion}, hostCapabilities:{serverTools:{}, message:{text:{}}},
           hostContext:{theme, displayMode:'inline'}}}, '*');
+      } else if (data.method === 'ui/message') {
+        window.sentTasks.push(data.params);
+        const result = window.dropReceipt ? {} : {_meta:{'com.google.antigravity/message':{conversationId:'child-42'}}};
+        source.postMessage({...base, result}, '*');
       } else if (data.method === 'tools/call') {
         const response = await window.pilotTestRpc(data.params);
         source.postMessage({...response, id: data.id}, '*');
       } else source.postMessage({...base, result:{}}, '*');
     };
     frame.srcdoc = html;
-  }, {html, theme});
+  }, {html, theme, hostVersion});
   const view = page.frameLocator('iframe');
   await view.locator('#privacy-status-text').filter({hasText:/已审/}).waitFor();
   const themeState = await view.locator('html').evaluate(el => ({
@@ -226,6 +231,93 @@ for conv, proj, prompt in (
   await view.locator('#btn-run-privacy').click();
   await view.locator('#toast-bar').filter({hasText:'自检通过'}).waitFor();
   recordCase('interaction:privacy-self-check');
+
+  // Only the host bridge is simulated. Source state and once-only reservations
+  // are read back through the same MCP process used by the shipped panel.
+  current = 'guide-test';
+  const signal = (name, input) => execFileSync(python, ['-B', '-c', `
+import sys
+from hooks.config import save_config
+from hooks.engine import process_hook_event
+data, cid, name, text = sys.argv[1:]
+save_config({"requiredChecks": [], "deliveryTestGate": False}, data_dir=data)
+process_hook_event(dict(hookEventName=name, conversationId=cid, lastUserInput=text,
+                        workspacePaths=["/tmp/shop"], terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                   data_dir=data)
+`, scratch, current, name, input], options);
+  const sent = () => page.evaluate(() => window.sentTasks);
+  const guide = name => view.locator('#guide-' + name);
+  const task = '新任务：开发排行榜';
+  const analyze = async text => {
+    await guide('task').fill(text);
+    await guide('check').click();
+    await guide('result').waitFor();
+  };
+  const mode = async name => {
+    await view.locator('#cfg-sessionMode [data-value=' + name + ']').click();
+    await guide('meta').filter({hasText: {auto:'自动续接', assist:'智能辅助', remind:'仅提醒'}[name]}).waitFor();
+  };
+  signal('PreInvocation', '核对登录流程');
+  signal('Stop', '核对登录流程');
+  view = await open(page, html, 'light', '1.0.0');
+  await guide('open').click();
+  await analyze(task);
+  assert.ok(await guide('launch').isHidden());
+  assert.match(await guide('status').innerText(), /手动新建/);
+  assert.deepEqual(await sent(), []);
+  recordCase('session:unverified-host-manual-only');
+  view = await open(page, html, 'dark');
+  await guide('open').click();
+  await mode('remind');
+  await analyze(task);
+  assert.ok(await guide('launch').isHidden());
+  assert.deepEqual(await sent(), []);
+  await mode('assist');
+  await analyze('进入下一阶段，设计接口');
+  assert.match(await guide('decision').innerText(), /带摘要续接/);
+  assert.match(await guide('model').innerText(), /候选目录/);
+  assert.match(await guide('message').innerText(), /来源项目 shop/);
+  await guide('task').fill('未授权的修改');
+  assert.ok(await guide('result').isHidden());
+  await analyze(task);
+  assert.equal(await guide('message').textContent(), task);
+  assert.deepEqual(await sent(), []);
+  await shot('session-guide');
+  for (const width of [320,390,720]) {
+    await page.setViewportSize({width, height:860});
+    assert.ok(await view.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
+  recordCase('session:preview-private-remind-assist');
+  await guide('launch').evaluate(el => { el.click(); el.click(); });
+  await guide('status').filter({hasText:'child-42'}).waitFor();
+  const [message] = await sent();
+  assert.equal(message._meta['com.google.antigravity/message'].target, 'new');
+  assert.deepEqual(message.content, [{type:'text', text:task}]);
+  assert.equal(message.role, 'user');
+  await analyze(task);
+  assert.ok(await guide('launch').isHidden());
+  assert.equal((await sent()).length, 1);
+  recordCase('session:target-new-exactly-once');
+  signal('PreInvocation', '检查订单数据');
+  await view.locator('#btn-refresh').click();
+  await guide('form').waitFor({state:'hidden'});
+  await guide('open').click();
+  await mode('auto');
+  await analyze(task);
+  await guide('launch').click();
+  await guide('cancel').click();
+  assert.equal((await sent()).length, 1);
+  await analyze(task);
+  await guide('launch').click();
+  await guide('cancel').waitFor();
+  signal('Stop', '检查订单数据');
+  await page.evaluate(() => { window.dropReceipt = true; });
+  await guide('status').filter({hasText:'结果不明'}).waitFor({timeout:10000});
+  assert.equal((await sent()).length, 2);
+  await analyze(task);
+  assert.ok(await guide('launch').isHidden());
+  assert.equal((await sent()).length, 2);
+  recordCase('session:cancel-wait-idle-and-missing-receipt');
   assert.deepEqual(requests, []);
   assert.deepEqual(errors, []);
   recordCase('invariant:zero-external-requests-and-console-errors');

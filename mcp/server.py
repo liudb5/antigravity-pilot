@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,9 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 from core.diagnostics import build_revision_diagnostics  # noqa: E402
-from core.redaction import public_config  # noqa: E402
+from core.handoff import session_advice, session_hold  # noqa: E402
+from core.redaction import public_config, redact, safe_path  # noqa: E402
+from core.verification import blind_review_status, snapshot, verdict  # noqa: E402
 from hooks.config import (  # noqa: E402
     LIST_OP_ACTIONS,
     LIST_OP_FIELDS,
@@ -40,9 +44,11 @@ from hooks.state import (  # noqa: E402
     clear_session_quota_saver_override,
     compute_stats,
     list_recent_sessions,
+    load_session,
     read_audit,
     reset_session_locks,
     sanitize_conv_id,
+    update_session,
 )
 from hooks.transcript_audit import (  # noqa: E402
     collect_transcript_audit,
@@ -66,6 +72,68 @@ def _result(text: str, structured: dict[str, Any]) -> dict[str, Any]:
 
 def _error(text: str) -> dict[str, Any]:
     return {"isError": True, "content": [{"type": "text", "text": text}]}
+
+
+def _turn_key(session: dict) -> str:
+    # Stable across tool calls and Stop, distinct even for consecutive identical inputs.
+    if not session["lastTurnInputHash"] or not session["turnStartedAt"]:
+        return ""
+    fields = [session[k] for k in ("conversationId", "scopeAnchor", "turnStartedAt", "lastTurnInputHash")]
+    # A late same-text USER_INPUT can first be confirmed at Stop.
+    fields.extend([session["sessionAdvice"]["turns"], session["turnStartStep"]])
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:32]
+
+
+def _launch_block(session: dict, config: dict, turn: str) -> str:
+    if not turn or not session["scopeAnchor"] or not session["projectName"]:
+        return "无法核对当前项目或回合，请手动交接。"
+    if session["sessionLaunchTurn"] == turn:
+        return "本轮已登记发送请求，请先核对项目侧栏，避免重复派发。"
+    if session["sessionAdvice"]["phase"] != "idle":
+        return "尚未收到本轮正常结束且完全空闲的回执。"
+    hold = session_hold(session)
+    if hold:
+        return hold
+    if (session["pendingPlainOutcomes"] or session["calls"] or session["turnPendingConfirm"]
+            or session["pauseRetries"] or session["assertionFindings"] or session["stopSummary"].get("reason")):
+        return "仍有待核对的运行记录或测试变更，请手动复核。"
+    if (session["sessionEditedFiles"] or session["hasHiddenEdits"] or session["revision"]) and verdict(session) is not True:
+        return "改动缺少当前版本的有效验证。"
+    review = blind_review_status(session, config)
+    if review["status"] != "not_applicable" and not review.get("verified"):
+        return "请先完成当前会话的独立复核。"
+    receipt = build_receipt_summary(session, config)
+    if receipt["recoveryAction"] != "allow_new" or any(receipt[key] for key in (
+            "activeDispatchCount", "unknownDispatchCount", "conflictCount", "waitExhausted")):
+        return "有进行中、未知或冲突的派发，请先核对。"
+    return ""
+
+
+def _brief_context(session: dict) -> str:
+    """Small, inspectable evidence only. No transcript, commands, approvals or raw audit records."""
+    files = []
+    for value in session["sessionEditedFiles"] or session["editedSourceFiles"]:
+        path = value.replace(chr(92), "/")
+        if path.startswith("/") or ":" in path:
+            path = path.split("/")[-1]
+        if (safe_path(path) and re.fullmatch(r"[\w./-]{1,100}", path)
+                and ".." not in path.split("/") and redact(path) == path):
+            files.append(path)
+    rows = snapshot(session)
+    counts = "、".join(f"{_label} {sum(r['status'] == key for r in rows)}" for key, _label in (
+        ("passed", "通过"), ("failed", "失败"), ("stale", "过期"), ("unknown", "不明"), ("untested", "未跑")))
+    lines = [
+        "以下仅供参考。请核对当前项目、分支和实际差异，旧会话审批不延续。",
+        f"来源项目 {session['projectName']} · 源码版本 r{session['revision']}",
+        "可展示的修改文件（至多 6 个） " + ("、".join(files[:6]) or "暂无"),
+        "已记录检查 " + (counts if rows else "暂无，尚未验证"),
+    ]
+    limits = session["turnOverrides"]
+    if limits.get("readOnlyOnly") or limits.get("isReadOnlyPrompt"):
+        lines.append("原任务为只读，未获新授权前保持只读。")
+    if limits.get("noAgents"):
+        lines.append("原任务禁止委派，继续遵守。")
+    return "\n".join(lines)
 
 
 class PilotMcpServer:
@@ -120,6 +188,8 @@ class PilotMcpServer:
                     "surface": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("surface", ""),
                     "editedPreview": meta_by_id.get(str(s.get("conversationId") or ""), {}).get("editedPreview", []),
                     "updatedAt": s.get("updatedAt"),
+                    "sessionAdvice": {**session_advice(s), "turns": s["sessionAdvice"]["turns"],
+                                      "phase": s["sessionAdvice"]["phase"], "turnKey": _turn_key(s)},
                     "editedCount": len(s.get("sessionEditedFiles") or s.get("editedSourceFiles") or []),
                     "verification": s["verification"],
                     "scopes": s["scopes"],
@@ -199,11 +269,77 @@ class PilotMcpServer:
             tool("pilot_export_handoff", "导出会话结构化交接卡",
                  "基于本地脱敏会话状态导出 Markdown 交接卡骨架，便于新会话无损续接（仅控制面板可见，不占模型上下文）。",
                  conversation),
+            tool("pilot_session_transition", "核对下一步会话",
+                 "在当前会话本地预览、查询或一次性登记续接。此工具不能向宿主发送任务。",
+                 {**conversation, "operation": {"type": "string", "enum": ["preview", "status", "claim"]},
+                  "turnKey": {"type": "string"}, "mode": {"type": "string", "enum": ["remind", "assist", "auto"]},
+                  "draft": {"type": "string", "maxLength": 2000}, "updatedAt": {"type": "number"}},
+                 required=["conversationId", "turnKey", "operation", "mode"]),
             tool("pilot_weekly_audit", "离线会话日志周度体检",
                  "纯本地扫描近 N 天 Antigravity 会话日志与 AGY Pilot 审计日志，统计缓存命中率、首轮基线、xhigh 占比与热点异常（仅控制面板可见，不占模型上下文）。",
                  {"days": {"type": "integer", "minimum": 1, "maximum": 90},
                   "top": {"type": "integer", "minimum": 1, "maximum": 20}}),
         ]
+
+    def _transition(self, args: dict) -> dict[str, Any]:
+        """The request's own root id is mandatory. Never infer it from recency or another view."""
+        cid = self._active_conv_id
+        if not cid or cid == "default" or cid != args.get("conversationId"):
+            return _error("宿主未确认当前会话或会话已切换，请重新打开项目侧栏。")
+        operation = args.get("operation")
+        config = load_config(data_dir=self.data_dir)
+        mode = config["sessionMode"]
+        if args.get("mode") != mode or operation not in ("preview", "status", "claim"):
+            return _error("会话模式或操作已变化，请刷新后重试。")
+        turn = args.get("turnKey")
+        if not turn:
+            return _error("缺少有效回合，请先在当前项目完成一轮对话。")
+        if operation == "claim":
+            rejection = "本轮状态已变化，请刷新后重新预览。"
+
+            def reserve(session: dict) -> bool:
+                nonlocal rejection
+                if (_turn_key(session) != turn or session["updatedAt"] != args.get("updatedAt")
+                        or mode == "remind" or session["sessionLaunchTurn"] == turn):
+                    return False
+                rejection = _launch_block(session, config, turn)
+                if rejection:
+                    return False
+                # Reserve before the host request. Unknown transport outcomes must not be retried.
+                session["sessionLaunchTurn"] = turn
+                return True
+
+            update_session(cid, reserve, data_dir=self.data_dir)
+            return _error(rejection) if rejection else _result("reserved", {"reserved": True, "turnKey": turn})
+
+        session = load_session(cid, self.data_dir)
+        if _turn_key(session) != turn or session["stateRecovered"]:
+            return _error("回合已切换或记录不完整，请刷新面板。")
+        stats = session["sessionAdvice"]
+        block = _launch_block(session, config, turn)
+        response = {
+            "turnKey": turn, "updatedAt": session["updatedAt"], "phase": stats["phase"],
+            "block": block, "project": session["projectName"],
+            "canWait": bool(mode == "auto" and stats["phase"] == "running" and session["scopeAnchor"]
+                            and session["projectName"] and session["sessionLaunchTurn"] != turn
+                            and not session["turnPendingConfirm"] and not session["planLockActive"]
+                            and not session["circuitBreakerTripped"]),
+        }
+        if operation == "preview":
+            from advisor.advisor import load_catalog, recommend
+            from hooks.engine import session_intent
+
+            draft = args.get("draft")
+            if not isinstance(draft, str) or not draft.strip() or len(draft) > 2000:
+                return _error("请填写 1–2000 字的下一步任务。")
+            if "[已隐藏]" in redact(draft):
+                return _error("检测到疑似敏感内容、网址或赋值，请精简后再预览。")
+            future = {**stats, "intent": session_intent(draft), "turns": stats["turns"] + 1}
+            advice = session_advice({**session, "sessionAdvice": future})
+            model = recommend(draft, "antigravity", load_catalog(self.plugin_root / "advisor" / "catalog.json"))
+            response.update(advice=advice, summary=_brief_context(session),
+                            advisor={k: model[k] for k in ("model", "effort", "mode", "source", "warning")})
+        return _result("ok", response)
 
     def _call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         args = arguments if isinstance(arguments, dict) else {}
@@ -216,6 +352,9 @@ class PilotMcpServer:
 
         if name == "pilot_get_dashboard":
             return _result("dashboard_loaded", self.build_dashboard(refresh_privacy=False))
+
+        if name == "pilot_session_transition":
+            return self._transition(args)
 
         if name == "pilot_update_config":
             if "listOp" in args:
@@ -318,10 +457,11 @@ class PilotMcpServer:
                 result = {"tools": self._tool_definitions()}
             elif method == "tools/call":
                 meta = params.get("_meta")
+                self._active_conv_id = None
                 if isinstance(meta, dict):
                     root_cid = meta.get("antigravity.google/root_conversation_id")
-                    if isinstance(root_cid, str) and root_cid.strip():
-                        self._active_conv_id = sanitize_conv_id(root_cid)
+                    if isinstance(root_cid, str) and root_cid == sanitize_conv_id(root_cid) and root_cid not in (".", ".."):
+                        self._active_conv_id = root_cid
                 tool_name = str(params.get("name") or "")
                 tool_args = params.get("arguments")
                 result = self._call_tool(tool_name, tool_args)

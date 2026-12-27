@@ -49,6 +49,7 @@ python3 scripts/pilot_cli.py --set deliveryTestGate=true
 | `routingMode` | `auto` | 自动路由、`plan_first` 计划优先、`guard_only` 仅护栏 |
 | `routingBadgeMode` | `non_trivial` | 默认仅 L1–L4，`all` 全部，`off` 关闭 |
 | `hookNoticeMode` | `all` | `events_only` 仅事件，`off` 关闭 Hook 状态提示 |
+| `sessionMode` | `assist` | 全局选项，`remind` 仅提醒，`assist` 智能辅助，`auto` 单次授权后自动续接。工作区配置不能覆写 |
 | `planApprovalGuard` | `true` | 计划未批准时限制写入及退出计划模式 |
 | `accountTier` | `free` | 也可选 `pro_ultra`，用于本地建议 |
 | `quotaSaverMode` | `false` | 优先留在主会话，委派前提示确认 |
@@ -72,6 +73,15 @@ python3 scripts/pilot_cli.py --set deliveryTestGate=true
 | 这次不要使用子 Agent | 本轮仅限主会话 |
 
 计划锁下的源码修改会被拒绝，可能写入的终端命令交由宿主确认。熔断弹窗只处理熔断授权。模型是否遵循提示取决于宿主及可用工具。
+
+## 会话建议
+
+在对话侧栏的「总览」看建议。继续调试、验证、有审批或失败待处理时，优先留在原会话。明确切换需求或阶段时会提示新开或带摘要续接。已观察到 12 轮用户输入后，每隔 12 轮最多提示一次长会话建议。可识别的 `/compact` 会重置轮数。轮数是经验值，累计 Token 不能换算成上下文占比。Hook 遵守 `hookNoticeMode` 和 `guard_only`，只提示，不拦截、重发或代为压缩。
+
+- 发送前可点「判断下一步」，在面板输入草稿并预览。草稿通过宿主传给本地 MCP 做规则分析，Pilot 不把草稿写入会话状态。Advisor 只展示随包目录中的建议，不改变模型。宿主可能保留调用记录，请勿填写密钥。
+- 交接摘要只列本地已知的项目名、版本、部分文件、检查统计及可识别的只读或委派限制。请补充目标、关键决策和遗留事项，在新会话重新核对分支和授权。勾选「独立任务」只发送草稿。普通交接卡仍可从「会话」导出。
+- 智能辅助需核对预览再点击发送。自动续接仅在当前回合仍运行时提供单条独立任务的预约。点击授权后，面板每 4 秒查询一次本地状态，最多等 15 分钟。取消等待、编辑草稿、切换会话或模式、离开总览、页面隐藏或销毁会中止等待。宿主未正常结束、仍有待办或无法核实回合时不发送。
+- [Antigravity 侧栏接口](https://antigravity.google/docs/mcp-apps/)在同一项目创建后台会话并发送首条消息。当前仅对标识为 Antigravity 2.43.1 且提供消息能力和当前会话 ID 的宿主启用。其他版本请复制后手动新建。每个来源回合只登记一次，失败或缺少新会话 ID 都不重试，请到项目侧栏核对。发送时使用宿主和模型服务，可能消耗额度。
 
 ## 隐私和数据生命周期
 

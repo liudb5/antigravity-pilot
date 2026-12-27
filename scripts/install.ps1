@@ -40,6 +40,11 @@ foreach ($dir in @("docs", "assets", "rules", "agents", "skills", "core", "hooks
 }
 
 $ScriptsTarget = Join-Path $TargetDir "scripts"
+$AdvisorTarget = Join-Path $TargetDir "advisor"
+New-Item -ItemType Directory -Force -Path $AdvisorTarget | Out-Null
+foreach ($file in @("__init__.py", "advisor.py", "catalog.json")) {
+  Copy-Item (Join-Path $RepoRoot "advisor/$file") -Destination $AdvisorTarget -Force
+}
 New-Item -ItemType Directory -Force -Path $ScriptsTarget | Out-Null
 Copy-Item (Join-Path $RepoRoot "scripts\pilot_cli.py") -Destination $ScriptsTarget -Force
 

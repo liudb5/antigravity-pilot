@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hooks.config import load_config, resolve_data_dir, save_config
-from hooks.engine import process_hook_event
+from hooks.engine import process_hook_event, session_intent
 from hooks.guards import is_protected_guard_config_path, is_sensitive_path, is_source_file
 from hooks.routing import parse_turn_directives
 from hooks.state import (
@@ -3124,6 +3124,201 @@ class TestHooksEngine(unittest.TestCase):
         v_no_params = evaluate_routing_candidate(rep_no_params, cost_metric="durationMs", min_pairs=3)
         self.assertFalse(v_no_params["promote"], f"缺整个 runParams 竟获推荐: {v_no_params}")
         self.assertEqual(v_no_params["decision"], "keep_default")
+
+
+class TestSessionAdvice(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        save_config({"hookNoticeMode": "events_only"}, data_dir=self.data)
+
+    def event(self, name, **payload):
+        return process_hook_event(
+            {"hookEventName": name, "conversationId": "advice", **payload}, data_dir=self.data,
+        )
+
+    def pre(self, message, **payload):
+        self.last_input = message
+        return self.event("PreInvocation", lastUserInput=message, **payload)
+
+    def stop(self, **payload):
+        return self.event("Stop", **{"terminationReason": "NO_TOOL_CALL", "fullyIdle": True,
+                                    "lastUserInput": self.last_input, **payload})
+
+    def test_late_or_unattributed_stop_does_not_certify_next_turn(self):
+        self.pre("第一轮")
+        self.pre("第二轮")
+        self.stop(lastUserInput="第一轮")
+        self.assertEqual(self.state()["sessionAdvice"]["phase"], "blocked")
+        self.pre("第三轮")
+        self.event("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(self.state()["sessionAdvice"]["phase"], "blocked")
+
+    def state(self):
+        return load_session("advice", data_dir=self.data)
+
+    @staticmethod
+    def advice_notices(result):
+        return [
+            step["systemMessage"] for step in result.get("injectSteps", [])
+            if "会话建议" in step["systemMessage"].get("metadata", {}).get("user_markdown", "")
+        ]
+
+    def test_intent_requires_an_explicit_instruction(self):
+        for text, expected in (
+            ("请继续验证现有改动", "continue"),
+            ("Please rerun the tests", "continue"),
+            ("新任务：核对库存", "new"),
+            ("接下来开发新的模块", "new"),
+            ("下一个需求：开发排行榜", "new"),
+            ("方案已确认，接下来开始开发", "stage"),
+            ("Start a different task", "new"),
+            ("进入下一阶段，核对发布条件", "stage"),
+            ("Move on to the next phase", "stage"),
+            ("比较开始新任务和继续验证两种方案", "general"),
+            ("What is needed before we start a new task?", "general"),
+            ("不要开始新任务", "general"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(session_intent(text), expected)
+
+    def test_new_task_advises_once_without_model_content(self):
+        self.pre("核对旧任务")
+        self.stop()
+        notices = self.advice_notices(self.pre("新任务：检查账户接口"))
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["systemMessage"], "")
+        detail = notices[0]["metadata"]["user_markdown"]
+        self.assertIn("下一次启动", detail)
+        self.assertIn("不会重复派发", detail)
+        self.assertEqual(self.advice_notices(self.pre("新任务：检查账户接口")), [])
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 2)
+        self.assertEqual(self.state()["sessionAdvice"]["phase"], "running")
+
+    def test_notice_modes_leave_tracking_active(self):
+        self.pre("核对旧任务")
+        for config in (
+            {"hookNoticeMode": "off", "routingMode": "auto"},
+            {"hookNoticeMode": "all", "routingMode": "guard_only"},
+        ):
+            with self.subTest(config=config):
+                save_config(config, data_dir=self.data)
+                result = self.pre(f"新任务：核对 {config['routingMode']} 的行为")
+                self.assertEqual(self.advice_notices(result), [])
+                self.assertEqual(self.state()["sessionAdvice"]["intent"], "new")
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 3)
+
+    def test_open_work_outweighs_switch_and_cumulative_usage_is_not_occupancy(self):
+        from core.handoff import session_advice
+        self.pre("核对旧任务")
+        self.stop()
+        state = self.state()
+        state["runtimeMetrics"]["tokensObserved"] = 10_000_000
+        self.assertEqual(session_advice(state)["action"], "stay")
+        state["sessionAdvice"].update(turns=4, intent="stage")
+        self.assertEqual(session_advice(state)["action"], "handoff")
+        state["planLockActive"] = True
+        self.assertEqual(session_advice(state)["action"], "stay")
+        state.update(planLockActive=False, sessionDirtySinceLastTest=True)
+        self.assertEqual(session_advice(state)["action"], "stay")
+        state["sessionAdvice"].update(turns=12, intent="new")
+        self.assertEqual(session_advice(state)["action"], "compact")
+
+    def test_long_context_notice_is_throttled_and_compact_restarts_count(self):
+        advised_at = []
+        for turn in range(1, 25):
+            if self.advice_notices(self.pre(f"继续验证第 {turn} 项")):
+                advised_at.append(turn)
+        self.assertEqual(advised_at, [12, 24])
+        self.assertFalse(self.advice_notices(self.pre("/compact")))
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 0)
+        self.pre("请继续验证")
+        self.pre("请继续验证")
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 1)
+        self.assertEqual(self.state()["sessionAdvice"]["lastLongNoticeTurn"], 0)
+
+    def test_transcript_compact_marker_applies_once_and_same_prompt_can_be_new_turn(self):
+        transcript = self.data / "transcript.jsonl"
+        records = []
+
+        def add(step, text, kind="USER_INPUT"):
+            row = {"step_index": step, "type": kind, "content": text}
+            if kind == "USER_INPUT":
+                row["source"] = "USER_EXPLICIT"
+            records.append(row)
+            transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+        def pre(text, step, invocation=0):
+            return self.pre(text, initialNumSteps=step, invocationNum=invocation, transcriptPath=str(transcript))
+
+        add(1, "继续验证")
+        pre("继续验证", 1)
+        add(3, "继续验证")
+        pre("继续验证", 3)
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 2)
+        add(4, "Conversation compacted", "SYSTEM_MESSAGE")
+        add(5, "继续验证最终结果")
+        pre("继续验证最终结果", 5)
+        pre("继续验证最终结果", 6, invocation=1)
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 1)
+        add(7, "继续验证异常情况")
+        pre("继续验证异常情况", 7)
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 2)
+        self.assertEqual(self.state()["sessionAdvice"]["compactStep"], 4)
+
+    def test_only_normal_fully_idle_stop_records_idle_and_new_activity_invalidates_it(self):
+        for turn, (signals, expected) in enumerate((
+            ({"fullyIdle": False}, "running"),
+            ({"fullyIdle": 1}, "blocked"),
+            ({"terminationReason": "USER_CANCELED"}, "blocked"),
+            ({"terminationReason": "ERROR"}, "blocked"),
+            ({"error": "host error"}, "blocked"),
+            ({}, "idle"),
+        ), start=1):
+            with self.subTest(signals=signals):
+                self.pre(f"核对任务 {turn}")
+                self.assertEqual(self.state()["sessionAdvice"]["phase"], "running")
+                self.assertEqual(self.stop(**signals), {})
+                self.assertEqual(self.state()["sessionAdvice"]["phase"], expected)
+                if expected == "blocked":
+                    self.stop()
+                    self.assertEqual(self.state()["sessionAdvice"]["phase"], "blocked")
+        self.event("PreToolUse", toolCall={"name": "read_file", "args": {"Path": "/tmp/item.py"}})
+        self.assertEqual(self.state()["sessionAdvice"]["phase"], "running")
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 6)
+
+    def test_stop_pullback_cannot_record_idle(self):
+        self.pre("请修复问题")
+        state = self.state()
+        state.update(turnSourceEdited=True, dirtySinceLastTest=True, lastTestPassed=False)
+        save_session(state, data_dir=self.data)
+        self.assertEqual(self.stop().get("decision"), "continue")
+        self.assertEqual(self.state()["sessionAdvice"]["phase"], "blocked")
+        self.assertEqual(self.stop(), {})
+        self.assertEqual(self.state()["sessionAdvice"]["phase"], "blocked")
+
+    def test_advice_storage_uses_only_allowed_enums_and_bounded_integers(self):
+        self.pre("请核对 private-user-prompt")
+        state = self.state()
+        state["sessionAdvice"] = {
+            "turns": True, "intent": "private-user-prompt", "phase": [],
+            "compactStep": 2**40, "rawMessage": "private-user-prompt",
+        }
+        state["sessionLaunchTurn"] = "private-user-prompt"
+        save_session(state, data_dir=self.data)
+        encoded = (self.data / "sessions" / "advice.json").read_text()
+        self.assertNotIn("private-user-prompt", encoded)
+        persisted = json.loads(encoded)
+        self.assertEqual(persisted["sessionAdvice"], {
+            "turns": 0, "intent": "general", "phase": "running", "compactStep": -1,
+            "lastLongNoticeTurn": 0,
+        })
+        self.assertEqual(persisted["sessionLaunchTurn"], "")
+        self.assertTrue(self.state()["stateRecovered"])
+        state["sessionLaunchTurn"] = "0123456789abcdef" * 2
+        save_session(state, data_dir=self.data)
+        self.assertEqual(self.state()["sessionLaunchTurn"], "0123456789abcdef" * 2)
 
 
 if __name__ == "__main__":
