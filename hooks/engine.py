@@ -3096,7 +3096,12 @@ def _handle_pre_invocation(
                 session["turnStartStep"] = new_start_step
                 session["turnStartSeq"] = new_start_seq
 
-            if not is_system_wakeup_now or has_new_explicit_user or user_row_seen:
+            # Desktop wraps USER_EXPLICIT in <USER_REQUEST> and appends startup
+            # SYSTEM_MESSAGEs before the first hook. Its row hash can therefore
+            # differ from lastUserInput. Count the first explicit row for advice
+            # only, without relaxing the turn boundaries used for edit evidence.
+            first_explicit = not had_prev_turn and latest_user_step is not None
+            if not is_system_wakeup_now or has_new_explicit_user or user_row_seen or first_explicit:
                 compact_step = _compact_advice_step(transcript_path, session) if is_compact_turn else -1
                 advice_notice = _session_advice_turn(session, user_input, advice_steps, compact_step, config)
                 if advice_notice:

@@ -711,6 +711,105 @@ class TestSessionTransition(unittest.TestCase):
             self.assertTrue(self.call("preview", draft=draft)["isError"])
         self.assertTrue(self.call("status", root=None)["isError"])
 
+    def test_desktop_bridge_uses_verified_parent_version(self):
+        import os
+        import plistlib
+        from unittest import mock
+
+        bundle = self.data / "Apps With Spaces" / "Antigravity.app"
+        contents = bundle / "Contents"
+        agent = contents / "Resources/bin/language_server"
+        app = contents / "MacOS/Antigravity"
+        for exe in (agent, app):
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.touch()
+        plist = contents / "Info.plist"
+        metadata = {"CFBundleIdentifier": "com.google.antigravity", "CFBundleExecutable": "Antigravity",
+                    "CFBundleShortVersionString": "2.43.1"}
+        plist.write_bytes(plistlib.dumps(metadata))
+        processes = {"201": f"  200 {agent}", "200": f"  1 {app}"}
+        signed = []
+
+        def probe(argv, **kwargs):
+            if argv[0] == "/bin/ps":
+                return processes[argv[argv.index("-p") + 1]]
+            self.assertEqual(argv[0], "/usr/bin/codesign")
+            self.assertIn("--verify", argv)
+            self.assertIn("EQHXZ8M8AV", " ".join(argv))
+            signed.append(argv[-1])
+            return ""
+
+        opened = self.server.handle_message({"id": 3, "method": "tools/call", "params": {
+            "name": "open_control_panel", "arguments": {},
+            "_meta": {"antigravity.google/root_conversation_id": "main-a"},
+        }})["result"]["structuredContent"]
+        options = dict(root=None, panelBinding=opened["panelBinding"], desktopBridge=True)
+
+        def preview():
+            return self.call("preview", draft="新任务：验证桌面版本", **options)["structuredContent"]
+
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(os, "getppid", return_value=201), \
+                mock.patch.object(subprocess, "check_output", side_effect=probe) as command:
+            result = preview()
+            self.assertEqual(result.get("desktopVersion"), "2.43.1")
+            self.assertCountEqual(signed, [str(bundle), str(agent)])
+            self.assertNotIn(str(bundle), json.dumps(result))
+            self.assertFalse(self.call("preview", draft="新任务：未绑定", desktopBridge=True)
+                             ["structuredContent"].get("desktopVersion"))
+            with mock.patch.dict(processes, {"200": f" 1 {self.data}/Other.app/Contents/MacOS/Antigravity"}):
+                self.assertFalse(preview().get("desktopVersion"))
+            with mock.patch.dict(processes, {"201": f" 200 {agent}-other"}):
+                self.assertFalse(preview().get("desktopVersion"))
+            with mock.patch.object(sys, "platform", "linux"):
+                self.assertFalse(preview().get("desktopVersion"))
+            for field, wrong in (("CFBundleIdentifier", "other"), ("CFBundleShortVersionString", "2.43.10")):
+                plist.write_bytes(plistlib.dumps({**metadata, field: wrong}))
+                self.assertFalse(preview().get("desktopVersion"))
+            plist.write_bytes(plistlib.dumps(metadata))
+            for failure in (PermissionError(), subprocess.TimeoutExpired("ps", 1),
+                            subprocess.CalledProcessError(1, "codesign")):
+                command.side_effect = failure
+                self.assertFalse(preview().get("desktopVersion"))
+                self.assertTrue(self.call("claim", updatedAt=result["updatedAt"], **options)["isError"])
+                self.assertEqual(load_session("main-a", self.data)["sessionLaunchTurn"], "")
+            command.side_effect = probe
+            signed.clear()
+            claimed = self.call("claim", updatedAt=result["updatedAt"], **options)["structuredContent"]
+            self.assertTrue(claimed["reserved"])
+            self.assertEqual(claimed["desktopVersion"], "2.43.1")
+            self.assertCountEqual(signed, [str(bundle), str(agent)])
+            self.assertTrue(self.call("claim", updatedAt=result["updatedAt"], **options)["isError"])
+
+    def test_opened_panel_binds_only_the_confirmed_root_and_turn(self):
+        def opened(root=None):
+            params = {"name": "open_control_panel", "arguments": {}}
+            if root is not None:
+                params["_meta"] = {"antigravity.google/root_conversation_id": root}
+            return self.server.handle_message({"id": 1, "method": "tools/call", "params": params})["result"]
+
+        self.assertFalse(opened()["structuredContent"].get("panelBinding"))
+        panel = opened("main-a")
+        binding = panel["structuredContent"].get("panelBinding")
+        self.assertTrue(binding, "An agent-opened desktop panel must retain its host-confirmed turn")
+        self.assertNotIn(binding, json.dumps(panel["content"]))
+        self.assertNotIn(binding, json.dumps(self.server.build_dashboard()))
+        options = {"root": None, "panelBinding": binding}
+        preview = self.call("preview", draft="新任务：检查库存", **options)
+        self.assertEqual(preview["structuredContent"]["advice"]["action"], "new")
+        for root in ("different", "main/a", "main-a "):
+            self.assertTrue(self.call("status", root=root, panelBinding=binding)["isError"])
+        self.assertTrue(self.call("status", root=None, panelBinding="forged")["isError"])
+        self.assertTrue(self.call("status", root=None)["isError"])
+        self.assertTrue(self.call("status", conversationId="other", **options)["isError"])
+        at = self.call("status", **options)["structuredContent"]["updatedAt"]
+        self.assertTrue(self.call("claim", updatedAt=at, **options)["structuredContent"]["reserved"])
+        self.assertTrue(self.call("claim", updatedAt=at, **options)["isError"])
+        from hooks.engine import process_hook_event
+        process_hook_event({**self.event, "lastUserInput": "另一个回合", "hookEventName": "PreInvocation"},
+                           data_dir=self.data)
+        self.key = self.server.build_dashboard()["sessions"][0]["sessionAdvice"]["turnKey"]
+        self.assertTrue(self.call("status", **options)["isError"])
+
     def test_claim_is_atomic_and_consumed_before_unknown_transport_result(self):
         from concurrent.futures import ThreadPoolExecutor
         from mcp.server import PilotMcpServer
@@ -739,6 +838,46 @@ class TestSessionTransition(unittest.TestCase):
         save_session(self.session, self.data)
         self.assertTrue(self.call("claim", updatedAt=old - 10)["isError"])
         self.assertEqual(load_session("main-a", self.data)["sessionLaunchTurn"], "")
+
+    def test_readonly_session_with_required_check_can_handoff(self):
+        from core.handoff import session_hold
+        from core.verification import snapshot, verdict
+        from hooks.config import save_config
+        from hooks.engine import process_hook_event
+
+        project = self.data / "shop"
+        (project / ".agents").mkdir(parents=True)
+        (project / ".agents/agy-pilot.json").write_text(json.dumps({
+            "deliveryTestGate": True, "deliveryTestCmd": "python3 -m unittest discover -s tests -v",
+        }))
+        save_config({"sessionMode": "auto", "hookNoticeMode": "events_only"}, data_dir=self.data)
+        # Prime the session with this workspace's requirement before the task changes.
+        for i, message in enumerate(("只读查看进度", "新任务：只读核对库存")):
+            event = {**self.event, "lastUserInput": message, "initialNumSteps": 5 * i + 1, "invocationNum": 0}
+            notice = process_hook_event({**event, "hookEventName": "PreInvocation"}, data_dir=self.data)
+            self.key = self.server.build_dashboard()["sessions"][0]["sessionAdvice"]["turnKey"]
+            wait = self.call("status", mode="auto")["structuredContent"]
+            self.assertTrue(wait["canWait"])
+            self.assertTrue(wait["block"])
+            process_hook_event({**event, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                                "fullyIdle": True}, data_dir=self.data)
+        state = load_session("main-a", self.data)
+        self.assertEqual(state["revision"], 0)
+        self.assertEqual([(row["status"], row["blocking"]) for row in snapshot(state)], [("untested", True)])
+        self.assertIsNone(verdict(state))
+        for changed in ({"revision": 1}, {"hasHiddenEdits": True}, {"turnSourceEdited": True},
+                        {"sessionEditedFiles": ["src/item.py"]}, {"editedSourceFiles": ["src/item.py"]},
+                        {"compactCarryoverDirty": True}, {"lastTestPassed": False},
+                        {"planLockActive": True}, {"circuitBreakerTripped": True}):
+            self.assertTrue(session_hold({**state, **changed}), changed)
+        status = self.call("status", mode="auto")["structuredContent"]
+        self.assertEqual(status["phase"], "idle")
+        self.assertEqual(status["block"], "")
+        self.assertIn("会话建议", str(notice))
+        self.assertEqual(self.server.build_dashboard()["sessions"][0]["sessionAdvice"]["action"], "new")
+        result = self.call("claim", mode="auto", updatedAt=status["updatedAt"])
+        self.assertTrue(result["structuredContent"]["reserved"])
+        self.assertEqual(snapshot(load_session("main-a", self.data)), snapshot(state))
 
     def test_auto_requires_explicit_global_setting_and_an_idle_turn(self):
         from hooks.config import load_config, save_config

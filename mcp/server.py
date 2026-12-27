@@ -6,7 +6,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import plistlib
 import re
+import secrets
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -72,6 +76,44 @@ def _result(text: str, structured: dict[str, Any]) -> dict[str, Any]:
 
 def _error(text: str) -> dict[str, Any]:
     return {"isError": True, "content": [{"type": "text", "text": text}]}
+
+
+def _verified_desktop_version() -> str | None:
+    """Identify the signed macOS app that launched this server, never an installed copy by name."""
+    if sys.platform != "darwin":
+        return None
+
+    def output(*args: str) -> str:
+        return subprocess.check_output(list(args), text=True, stderr=subprocess.DEVNULL, timeout=2)
+
+    def process(pid: int) -> tuple[int, Path]:
+        parent, path = output("/bin/ps", "-ww", "-p", str(pid), "-o", "ppid=,comm=").strip().split(None, 1)
+        return int(parent), Path(path)
+
+    try:
+        pid = os.getppid()
+        app_pid, agent = process(pid)
+        if not agent.is_absolute() or agent.parts[-4:] != ("Contents", "Resources", "bin", "language_server"):
+            return None
+        bundle = agent.parents[3]
+        contents = bundle / "Contents"
+        _, executable = process(app_pid)
+        if bundle.suffix != ".app" or executable != contents / "MacOS/Antigravity":
+            return None
+        # A renamed executable or edited plist must not authorize targeted messaging.
+        for path, identifier in ((bundle, "com.google.antigravity"), (agent, "language_server")):
+            requirement = (f'anchor apple generic and identifier "{identifier}" and '
+                           'certificate leaf[subject.OU] = "EQHXZ8M8AV"')
+            output("/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(path))
+        with (contents / "Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+        if (isinstance(info, dict) and info.get("CFBundleIdentifier") == "com.google.antigravity"
+                and info.get("CFBundleExecutable") == "Antigravity" and os.getppid() == pid
+                and info.get("CFBundleShortVersionString") == "2.43.1"):
+            return "2.43.1"
+    except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        return None
+    return None
 
 
 def _turn_key(session: dict) -> str:
@@ -151,6 +193,8 @@ class PilotMcpServer:
         self._meta_cache: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
         self._cached_privacy: dict[str, Any] | None = None
         self._active_conv_id: str | None = None
+        self._root_supplied = False
+        self._panel_bindings: dict[str, tuple[str, str]] = {}
 
     def build_dashboard(self, refresh_privacy: bool = False) -> dict[str, Any]:
         """聚合面板渲染所需的全部纯本地数据（默认复用已缓存的静态隐私审计结果）。"""
@@ -272,7 +316,9 @@ class PilotMcpServer:
             tool("pilot_session_transition", "核对下一步会话",
                  "在当前会话本地预览、查询或一次性登记续接。此工具不能向宿主发送任务。",
                  {**conversation, "operation": {"type": "string", "enum": ["preview", "status", "claim"]},
-                  "turnKey": {"type": "string"}, "mode": {"type": "string", "enum": ["remind", "assist", "auto"]},
+                  "turnKey": {"type": "string"}, "panelBinding": {"type": "string", "maxLength": 64},
+                  "desktopBridge": {"type": "boolean"},
+                  "mode": {"type": "string", "enum": ["remind", "assist", "auto"]},
                   "draft": {"type": "string", "maxLength": 2000}, "updatedAt": {"type": "number"}},
                  required=["conversationId", "turnKey", "operation", "mode"]),
             tool("pilot_weekly_audit", "离线会话日志周度体检",
@@ -282,8 +328,16 @@ class PilotMcpServer:
         ]
 
     def _transition(self, args: dict) -> dict[str, Any]:
-        """The request's own root id is mandatory. Never infer it from recency or another view."""
+        """Require a host root or the same view's host-confirmed, turn-bound handle."""
         cid = self._active_conv_id
+        binding = args.get("panelBinding")
+        if binding is not None:
+            bound = self._panel_bindings.get(binding) if isinstance(binding, str) else None
+            if not bound or bound != (args.get("conversationId"), args.get("turnKey")):
+                return _error("面板授权已失效，请在当前对话重新打开 AGY Pilot 面板。")
+            # An explicit root, even malformed, always takes precedence.
+            if not self._root_supplied:
+                cid = bound[0]
         if not cid or cid == "default" or cid != args.get("conversationId"):
             return _error("宿主未确认当前会话或会话已切换，请重新打开项目侧栏。")
         operation = args.get("operation")
@@ -294,6 +348,15 @@ class PilotMcpServer:
         turn = args.get("turnKey")
         if not turn:
             return _error("缺少有效回合，请先在当前项目完成一轮对话。")
+        # Bridge 1.0.0 does not report the desktop version. Only a host-opened
+        # panel qualifies, and a preview never serves as proof at claim time.
+        desktop = {}
+        if args.get("desktopBridge") is True and operation in ("preview", "claim"):
+            verified = _verified_desktop_version() if binding else None
+            if verified:
+                desktop["desktopVersion"] = verified
+            elif operation == "claim":
+                return _error("无法重新确认桌面宿主版本，未发送。")
         if operation == "claim":
             rejection = "本轮状态已变化，请刷新后重新预览。"
 
@@ -310,7 +373,7 @@ class PilotMcpServer:
                 return True
 
             update_session(cid, reserve, data_dir=self.data_dir)
-            return _error(rejection) if rejection else _result("reserved", {"reserved": True, "turnKey": turn})
+            return _error(rejection) if rejection else _result("reserved", {"reserved": True, "turnKey": turn, **desktop})
 
         session = load_session(cid, self.data_dir)
         if _turn_key(session) != turn or session["stateRecovered"]:
@@ -318,6 +381,7 @@ class PilotMcpServer:
         stats = session["sessionAdvice"]
         block = _launch_block(session, config, turn)
         response = {
+            **desktop,
             "turnKey": turn, "updatedAt": session["updatedAt"], "phase": stats["phase"],
             "block": block, "project": session["projectName"],
             "canWait": bool(mode == "auto" and stats["phase"] == "running" and session["scopeAnchor"]
@@ -346,6 +410,17 @@ class PilotMcpServer:
 
         if name == "open_control_panel":
             dashboard = self.build_dashboard(refresh_privacy=True)
+            # Desktop supplies the root on the agent's tool call, but can omit
+            # it on subsequent app-only calls. Never use a last-seen root.
+            cid = self._active_conv_id
+            turn = next((row["sessionAdvice"]["turnKey"] for row in dashboard["sessions"]
+                         if row["conversationId"] == cid), None)
+            if cid and cid != "default" and turn:
+                binding = secrets.token_hex(24)
+                if len(self._panel_bindings) >= 32:
+                    self._panel_bindings.pop(next(iter(self._panel_bindings)))
+                self._panel_bindings[binding] = (cid, turn)
+                dashboard["panelBinding"] = binding
             summary = {"status": "ready", **{key: dashboard["config"][key] for key in _PANEL_SUMMARY_KEYS},
                        "privacyPassed": dashboard["privacy"]["passed"]}
             return _result(json.dumps(summary, ensure_ascii=False), dashboard)
@@ -458,6 +533,7 @@ class PilotMcpServer:
             elif method == "tools/call":
                 meta = params.get("_meta")
                 self._active_conv_id = None
+                self._root_supplied = isinstance(meta, dict) and "antigravity.google/root_conversation_id" in meta
                 if isinstance(meta, dict):
                     root_cid = meta.get("antigravity.google/root_conversation_id")
                     if isinstance(root_cid, str) and root_cid == sanitize_conv_id(root_cid) and root_cid not in (".", ".."):

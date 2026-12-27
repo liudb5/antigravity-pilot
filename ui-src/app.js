@@ -111,10 +111,11 @@ function createSessionGuide() {
   const visible = () => !document.hidden && document.getElementById('tab-home').classList.contains('active');
   // The installed 2.43.1 MCP App guide documents target:new and its ID receipt.
   // Generic ui/message support alone could post to the current thread.
-  const supported = () => {
+  const desktopBridge = () => app.getHostVersion()?.version === '1.0.0' && Boolean(source?.panelBinding);
+  const supported = (proof = preview) => {
     const host = app.getHostVersion();
     return Boolean(app.getHostCapabilities()?.message && /^(?:google )?antigravity(?: app)?$/i.test(host?.name)
-      && host.version === '2.43.1');
+      && (host.version === '2.43.1' || (desktopBridge() && proof?.desktopVersion === '2.43.1')));
   };
   const reset = (note = '') => {
     ++version;
@@ -142,11 +143,12 @@ function createSessionGuide() {
     const mode = data.config.sessionMode;
     const id = active?.conversationId;
     const turnKey = advice?.turnKey;
-    if (source?.conversationId !== id || source?.turnKey !== turnKey) {
+    const panelBinding = data.panelBinding;
+    if (source?.conversationId !== id || source?.turnKey !== turnKey || source?.panelBinding !== panelBinding) {
       collapse();
       el('task').value = '';
     } else if (source?.mode !== mode) reset();
-    source = { conversationId: id, turnKey, mode };
+    source = { conversationId: id, turnKey, mode, panelBinding };
     document.getElementById('session-guide').classList.toggle('hidden', !advice);
     if (!advice) return;
     el('title').textContent = titles[advice.action];
@@ -157,7 +159,7 @@ function createSessionGuide() {
   }
   async function request(operation, extra = {}) {
     const result = await app.callServerTool({ name: 'pilot_session_transition',
-      arguments: { ...source, operation, ...extra } });
+      arguments: { ...source, operation, ...extra, ...(desktopBridge() ? {desktopBridge: true} : {}) } });
     if (result?.isError || !result?.structuredContent || result.structuredContent.turnKey !== source.turnKey) {
       throw new Error(result?.content?.[0]?.text || '无法核对回合，请刷新后重试。');
     }
@@ -176,7 +178,11 @@ function createSessionGuide() {
     el('launch').textContent = wait ? '授权空闲后自动发送一次' : '新建并发送';
     el('result').classList.remove('hidden');
     if (source.mode === 'remind') return status('仅提醒模式，消息可手动复制。');
-    if (!supported()) return status('未确认宿主支持定向新建会话，请复制后手动新建。');
+    if (!supported()) {
+      const host = app.getHostVersion();
+      const label = [host?.name, host?.version].filter(Boolean).join(' ').slice(0, 80);
+      return status('未确认宿主支持定向新建会话（' + (label || '未知宿主') + '），请复制后手动新建。');
+    }
     if (!enabled) return status(block + (canWait ? '仅独立任务可预约。' : '可复制后手动处理。'));
     status('目标项目 ' + project + '。将向宿主请求新会话，请先确认版本支持并核对消息。');
   }
@@ -219,7 +225,7 @@ function createSessionGuide() {
       el('cancel').classList.add('hidden');
       status('正在核对当前回合并登记一次性请求…');
       const result = await request('claim', { updatedAt: evidence.updatedAt });
-      if (!valid() || !result.reserved || !supported()) {
+      if (!valid() || !result.reserved || !supported(result)) {
         if (seq === version) reset('会话状态已变化，未发送。');
         return;
       }
@@ -777,7 +783,16 @@ async function callServer(name, args = {}, { expectedConfigSeq = null } = {}) {
           !res.structuredContent.passed
         );
       } else {
-        renderDashboard(res.structuredContent);
+        // Only app-initiated refreshes may retain this view's opening result.
+        // A new ontoolresult always replaces the view, even without a root.
+        const data = res.structuredContent;
+        const { activeConversationId: id, panelBinding, sessions } = currentDashboard || {};
+        const turn = rows => rows?.find(s => s.conversationId === id)?.sessionAdvice?.turnKey;
+        if (panelBinding && id && !data.activeConversationId && turn(sessions) && turn(sessions) === turn(data.sessions)) {
+          renderDashboard({ ...data, activeConversationId: id, panelBinding });
+        } else {
+          renderDashboard(data);
+        }
       }
     }
     return true;

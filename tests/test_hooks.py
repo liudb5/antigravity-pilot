@@ -3209,6 +3209,28 @@ class TestSessionAdvice(unittest.TestCase):
                 self.assertEqual(self.state()["sessionAdvice"]["intent"], "new")
         self.assertEqual(self.state()["sessionAdvice"]["turns"], 3)
 
+    def test_desktop_wrapped_first_input_before_startup_messages_counts_once(self):
+        transcript = self.data / "transcript.jsonl"
+        rows = []
+
+        def user(message):
+            rows.append({"step_index": len(rows), "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                         "content": f"<USER_REQUEST>\n{message}\n</USER_REQUEST>\n<ADDITIONAL_METADATA/>"})
+
+        def invoke(message, steps, invocation=0):
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return self.pre(message, transcriptPath=str(transcript), initialNumSteps=steps, invocationNum=invocation)
+
+        user("只读基线")
+        rows.extend({"step_index": i, "type": "SYSTEM_MESSAGE"} for i in (1, 2))
+        self.assertFalse(self.advice_notices(invoke("只读基线", 1)))
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 1)
+        invoke("只读基线", 3, 1)
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 1)
+        user("新任务：核对库存")
+        self.assertEqual(len(self.advice_notices(invoke("新任务：核对库存", 4))), 1)
+        self.assertEqual(self.state()["sessionAdvice"]["turns"], 2)
+
     def test_open_work_outweighs_switch_and_cumulative_usage_is_not_occupancy(self):
         from core.handoff import session_advice
         self.pre("核对旧任务")

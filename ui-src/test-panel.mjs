@@ -34,6 +34,8 @@ function rpc(method, params) {
 const requests = [];
 const errors = [];
 let current = 'checkout-revision-28';
+let appCallsHaveRoot = true;
+let previewDesktop = '';
 const shots = process.env.PILOT_SCREENSHOTS;
 let browser;
 let listGate = null;
@@ -57,6 +59,7 @@ async function open(page, html, theme, hostVersion = '2.43.1') {
   await page.evaluate(({html, theme, hostVersion}) => {
     const frame = document.querySelector('iframe');
     window.sentTasks = [];
+    window.dropReceipt = false;
     window.onmessage = async ({source, data}) => {
       if (source !== frame.contentWindow || data.id === undefined) return;
       const base = {jsonrpc: '2.0', id: data.id};
@@ -99,6 +102,16 @@ try {
     if (listGate && params.name === 'pilot_update_config' && (args.listOp || args.patch?.sensitivePathAllowlist)) {
       listGate.seen.push(args.listOp?.value ?? args.patch.sensitivePathAllowlist);
       if (listGate.seen.length === 1) await listGate.wait;
+    }
+    if (!appCallsHaveRoot) {
+      const response = await rpc('tools/call', params);
+      // Simulate a signed desktop at preview only. The real stdio server
+      // must still reject the claim when launched by this Node test process.
+      if (previewDesktop && params.name === 'pilot_session_transition' && args.operation === 'preview'
+          && args.desktopBridge === true) {
+        response.result.structuredContent.desktopVersion = previewDesktop;
+      }
+      return response;
     }
     return rpc('tools/call', {
       ...params, _meta:{'antigravity.google/root_conversation_id':current}
@@ -318,6 +331,51 @@ process_hook_event(dict(hookEventName=name, conversationId=cid, lastUserInput=te
   assert.ok(await guide('launch').isHidden());
   assert.equal((await sent()).length, 2);
   recordCase('session:cancel-wait-idle-and-missing-receipt');
+  // The desktop host attaches the root to the original tool result only.
+  signal('PreInvocation', '打开当前项目面板');
+  appCallsHaveRoot = false;
+  view = await open(page, html, 'light');
+  assert.ok(await guide('open').isHidden());
+  const opened = await rpc('tools/call', {name:'open_control_panel', arguments:{},
+    _meta:{'antigravity.google/root_conversation_id':current}});
+  await page.evaluate(result => document.querySelector('iframe').contentWindow.postMessage({
+    jsonrpc:'2.0', method:'ui/notifications/tool-result', params:result
+  }, '*'), opened.result);
+  await guide('open').click();
+  await mode('assist');
+  await mode('auto');
+  await analyze(task);
+  await guide('launch').click();
+  await guide('cancel').waitFor();
+  assert.deepEqual(await sent(), []);
+  signal('Stop', '打开当前项目面板');
+  await guide('status').filter({hasText:'child-42'}).waitFor({timeout:10000});
+  assert.equal((await sent()).length, 1);
+  assert.equal((await sent())[0]._meta['com.google.antigravity/message'].target, 'new');
+  signal('PreInvocation', '下一回合');
+  await view.locator('#btn-refresh').click();
+  await guide('open').waitFor({state:'hidden'});
+  recordCase('session:agent-opened-panel-without-repeated-root');
+  signal('Stop', '下一回合');
+  view = await open(page, html, 'light', '1.0.0');
+  const bridge = await rpc('tools/call', {name:'open_control_panel', arguments:{},
+    _meta:{'antigravity.google/root_conversation_id':current}});
+  await page.evaluate(result => document.querySelector('iframe').contentWindow.postMessage({
+    jsonrpc:'2.0', method:'ui/notifications/tool-result', params:result
+  }, '*'), bridge.result);
+  await guide('open').click();
+  for (const version of ['', '2.43.10']) {
+    previewDesktop = version;
+    await analyze(task);
+    assert.ok(await guide('launch').isHidden());
+  }
+  previewDesktop = '2.43.1';
+  await analyze(task);
+  assert.ok(await guide('launch').isVisible(), 'Verified desktop must support bridge 1.0.0');
+  await guide('launch').click();
+  await guide('status').filter({hasText:/未发送/}).waitFor();
+  assert.deepEqual(await sent(), []);
+  recordCase('session:desktop-bridge-requires-verification-at-claim');
   assert.deepEqual(requests, []);
   assert.deepEqual(errors, []);
   recordCase('invariant:zero-external-requests-and-console-errors');

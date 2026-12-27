@@ -131,10 +131,17 @@ def session_hold(session: dict) -> str:
     if (session.get("pendingBlindReviews") or session.get("pendingDelegationScopes")
             or any(isinstance(d, dict) and d.get("active") for d in (session.get("dispatchLedger") or {}).values())):
         return "仍有子任务或复核待处理，请先核对结果。"
+    # A configured suite is listed even in a fresh conversation. It remains
+    # untested for delivery, but by itself is not unfinished work to hand off.
+    has_work_to_verify = any(session.get(key) for key in (
+        "revision", "turnSourceEdited", "editedSourceFiles", "sessionEditedFiles",
+        "hasHiddenEdits", "compactCarryoverDirty", "checks",
+    ))
     if (session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
             or session.get("pendingChecks") or session.get("pendingReconciles")
             or session.get("lastTestPassed") is False or session.get("consecutiveCmdFailures")
-            or any(row["blocking"] for row in snapshot(session))):
+            or any(row["blocking"] and (has_work_to_verify or row["status"] != "untested")
+                   for row in snapshot(session))):
         return "还有失败或待验证的改动，先在当前会话完成复验。"
     return ""
 
