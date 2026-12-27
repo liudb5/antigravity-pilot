@@ -168,6 +168,7 @@
         </div>
         <select class="mono-input" id="verify-session" aria-label="选择验收会话"></select>
         <div class="proof-summary" id="verify-proof" aria-live="polite"></div>
+        <div class="status-list" id="scope-list"></div>
         <div class="status-list" id="check-list"></div>
         <p class="control-desc">按完整命令区分检查范围。参数以短摘要区分，r 表示会话中记录到的源码版本。</p>
         <div class="handoff-preview hidden" id="report-box">
@@ -181,6 +182,16 @@
         <div class="section-head"><span class="section-title">测试完整性</span><span class="section-tag">最近 10 次提示</span></div>
         <div id="finding-list" class="status-list"></div>
         <p class="control-desc">历史提示会保留。请对照最终差异确认跳过、断言和预期变化是否合理。</p>
+      </section>
+      <section class="panel-card">
+        <div class="section-head"><span class="section-title">诊断与失败归因</span><span class="section-tag">不计正式通过</span></div>
+        <div id="diag-list" class="status-list"></div>
+        <p class="control-desc">客观事实与推测原因分开展示，历史修订待办与窗口缺口均予保留。</p>
+      </section>
+      <section class="panel-card">
+        <div class="section-head"><span class="section-title">构建身份与回执状态</span><span class="section-tag">不跳过检查</span></div>
+        <div id="receipt-list" class="status-list"></div>
+        <p class="control-desc">严格区分尚未收到、已核销但有问题与通过认证；复用建议仅作并行参考。</p>
       </section>
     </main>
     <main class="tab-content" id="tab-modes" role="tabpanel">

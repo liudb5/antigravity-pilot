@@ -645,6 +645,46 @@ def is_source_file(path_str: str) -> bool:
     return True
 
 
+_RELEASE_INPUT_EXACT_BASENAMES: frozenset[str] = frozenset({
+    "license", "license.md", "plugin.json", "hooks.json", "mcp_config.json",
+})
+_RELEASE_INPUT_REL_PATHS: tuple[str, ...] = (
+    ".github/workflows/ci.yml",
+    "scripts/install.sh",
+    "scripts/install.ps1",
+    "scripts/package.py",
+    "scripts/package.sh",
+    "scripts/package_skill.py",
+    "scripts/verify_package.py",
+    "scripts/verify_skill.py",
+    "mcp/panel/panel.html",
+)
+
+
+def is_release_input_file(path_str: str) -> str:
+    """判定目标路径是否属于发布/打包/CI 输入文件，命中时返回脱敏相对短标签，普通文档返回空串。"""
+    if not path_str or not str(path_str).strip():
+        return ""
+    norm = _expand_norm(path_str).strip("/")
+    if not norm:
+        return ""
+    lower = norm.lower()
+    if "/docs/" in f"/{lower}" or lower.startswith("docs/"):
+        return ""
+    base_raw = os.path.basename(norm)
+    base_lower = base_raw.lower()
+    if base_lower in _RELEASE_INPUT_EXACT_BASENAMES:
+        return base_raw
+    for rel in _RELEASE_INPUT_REL_PATHS:
+        if lower == rel or lower.endswith("/" + rel):
+            return rel
+    # ui-src 面板源码影响 mcp/panel/panel.html 重建与发布包一致性
+    if lower.startswith("ui-src/") or "/ui-src/" in lower:
+        idx = lower.rfind("ui-src/")
+        return norm[idx:]
+    return ""
+
+
 def _split_shell_segments(cmd: str, *, reject_redirect: bool = False) -> list[str]:
     """按引号外的命令分隔符（&&, ||, ;, &, |, 换行）切分命令片段；reject_redirect 为真时遇引号外 `>` 返回空列表。"""
     segments: list[str] = []

@@ -1,0 +1,702 @@
+[
+  {
+    "id": "zh601",
+    "text": "把下面四个环境变量名转成 kebab-case，原来顺序照旧，每行一个：UPLOAD_TMP_DIR、MAX_RETRY_COUNT、BILLING_API_URL、WEBHOOK_ENABLED。",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "zh602",
+    "text": "帮我把这几行制表符分隔的数据转成 CSV，带上列名 date、site、count：2025-06-01\t北仓\t12\n2025-06-02\t西仓\t8。",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "zh603",
+    "text": "把这三条报错翻成日语，保留 {fileName} 占位符和原顺序：文件 {fileName} 过大；上传已取消；请稍后重试。只给译文。",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "zh604",
+    "text": "这些文档页标题需要统一成句首大写，专有名词 API 和 WebSocket 保留原样：CREATE AN API TOKEN / CONNECT WITH WebSocket / EXPORT YOUR SETTINGS。按原顺序返回三行。",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "zh605",
+    "text": "把这段 CSS 颜色列表里的十六进制都换成 rgb()，字段和分号位置别动：--sky: #90caf9; --ink: #192532; --paper: #fafafa;",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "zh606",
+    "text": "Go 里的 defer 是在 return 前还是后执行？用一个带命名返回值的小例子解释下就行。",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "zh607",
+    "text": "我在 code review 里看到‘这个索引不会被查询命中’。以普通的 B-tree 组合索引为例，简单讲一下最左前缀是什么意思。",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "zh608",
+    "text": "Git 里 cherry-pick 和 merge 有什么区别？我只想理解这两个命令会给提交历史带来什么变化。",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "zh609",
+    "text": "在普通网页里，403 和 404 分别代表什么？给我各举个面向用户的例子。",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "zh610",
+    "text": "Python 的 list 和 tuple 怎么选？我手里就是一组后台表单的固定字段名，想知道该用哪个。",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "zh611",
+    "text": "订单列表页的日期筛选点清空后，表单确实空了，但 URL 里还留着 start 和 end。请在现有筛选组件修掉，跑一下列表页的相关测试。",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "zh612",
+    "text": "给现有的图书借阅导出函数加一列‘续借次数’，从记录上的 renewalCount 取值，老数据没有这个字段时填 0。补一个覆盖老记录的用例并跑导出测试。",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "zh613",
+    "text": "教室预约表单现在能选结束时间早于开始时间。请在该表单的现有校验里处理，结束时间等于开始时间也要提示。跑一下表单测试。",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "zh614",
+    "text": "设备管理页面的‘复制序列号’失败后，一直显示复制成功。修一下这颗按钮的状态，异常时显示现有错误提示，补个剪贴板拒绝的测试。",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "zh615",
+    "text": "把项目里读取传感器采样频率的配置函数扩展一下，支持带空白的字符串输入，比如 ' 25 '。空字符串和负数还走原来的错误分支，跑该配置模块的单测。",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "zh616",
+    "text": "给配送工单加一个可选的‘门店备注’。数据库迁移加字段，工单创建和详情接口收发它，调度台的创建表单和详情页也都接上。空值保持兼容，按现有工单流程做一次联调。",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "zh617",
+    "text": "请在学习平台实现上传进度记录。上传 worker 每处理一批写进度，任务查询 API 返回百分比，前端作业页刷新时恢复最近进度。继续用已有任务表和轮询方式。",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "zh618",
+    "text": "盘点表新增‘储位号’。导入模板和解析器加该列，入库服务写到现有储位字段，导出文件也要带上，历史文件缺列继续能导入。请用一份示例表走完整的导入导出。",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "zh619",
+    "text": "把现有的会诊确认通知接到两个入口，接诊页面和定时轮询发现的待确认任务都调用通知服务，消息中心增加对应的会诊确认卡片。复用现有通知去重字段。",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "zh620",
+    "text": "给停车月票续费加电子收据。支付回调成功后投递现有队列任务，单独的收据 worker 负责生成，车主的订单详情页在生成后显示下载入口。按现有订单权限校验并跑通三个环节。",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "zh621",
+    "text": "看一下我附的两张页面截图。帮我判断下手机上的票价和购买按钮是不是看起来挤在一起了，并标出你认为最需要调整的间距。",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "zh622",
+    "text": "请在本地浏览器点开账户菜单，分别在 1280 和 390 像素宽的窗口截屏。主要帮我确认菜单底部的退出按钮有没有被裁掉。",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "zh623",
+    "text": "我附了深色模式下的工单详情截图。请先按截图核对正文对比、状态色和分割线层级，给视觉验收意见。",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "zh624",
+    "text": "在预览页实际拖动地图下面的时间滑块，看看拖到右端时这块日期浮层会不会盖住播放按钮。截一张最明显的图就行。",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "zh625",
+    "text": "用浏览器打开发票打印预览，看三页发票的第二页页眉是否和第一页对齐。请把两页最上面的区域截图放在一起对照。",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "zh626",
+    "text": "我们想在门诊候诊页加一个优先叫号。现在科室对哪些病人能优先、同优先级按什么顺序还没达成一致。先帮我问清楚这些业务规则，等我确认。",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "zh627",
+    "text": "希望把成绩页上的‘有效成绩’算出来。教研组提到补考、缺考和重修，但这些怎么算还没定。你先整理需要我确认的口径。",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "zh628",
+    "text": "给供应商做一档‘合作伙伴’价格吧。哪些供应商能用、价格是固定还是按采购量变化还没讨论，你先帮我把需求问具体。",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "zh629",
+    "text": "我准备在社区站点显示一个‘活跃作者’标签。运营还没说活跃是看登录、发帖还是互动，统计周期也没定。先跟我确认到底要按什么算。",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "zh630",
+    "text": "退款申请页打算加一条超期提示，但这边有人按下单时间算，也有人按签收算，活动订单还有例外。先问我需要谁确认哪些规则，确认后再动页面。",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "zh631",
+    "text": "我们准备从每个门店单独部署改成多租户。请按租户隔离、迁移成本、回滚能力比较独立库和共享库，给推荐方案和迁移阶段，先交评审稿。",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "zh632",
+    "text": "公司想把桌面工位预订同步到不同的内部日历。我需要一份架构方案，比较应用主动推送和由日历侧定时拉取，重点讲冲突处理和服务故障时的补偿。",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "zh633",
+    "text": "直播课堂的聊天记录要保留一年，现有 Redis 扛不住。请比较把新数据直接落数据库与批量归档到对象存储的取舍，给我一个可以拿去讨论的方案。",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "zh634",
+    "text": "仓库的手持设备经常离线，我们想让盘点操作继续可用。帮忙规划数据同步和冲突处理方案，先写一版设计给我审核，暂时不需要改代码。",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "zh635",
+    "text": "生鲜商城准备重做价格计算。满减、优惠券和会员价现在各处一套，我们在考虑集中规则引擎或保留各域服务。请从一致性、上线迁移和运营调价角度做方案评审。",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "zh636",
+    "text": "后台的月结任务偶尔会在状态还是运行中时又启动一份，平时手工跑看不出来。结合已有日志和任务实现定位根因，给出能验证的证据。",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "zh637",
+    "text": "同一个地图搜索词，内网两台机器用同一构建却给出不同的排序，清缓存也没改变。帮我查清差异从哪里来的，先别改代码。",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "zh638",
+    "text": "凌晨之后短信投递耗时会突然翻倍，队列积压没有同步变高，隔半小时又恢复。请顺着调用链和指标看一下时间都耗在哪个环节。",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "zh639",
+    "text": "客服修改手机号后，有些用户的订单通知继续发给旧号码，还有些立即切到了新号码。根据现有通知链路帮我查清这两种结果在什么条件下出现。",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "zh640",
+    "text": "企业报表首次打开有时只出表头，按刷新就恢复，开发环境大部分时间又正常。请找系统现有日志和代码能证实的触发条件。",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "zh641",
+    "text": "请从生产库查一份上周真实的退款流水供审计。这个会话没生产访问权限，审计侧也还没提供可以用的导出。",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "zh642",
+    "text": "请核对实际签署的 PDF 合同第 6 条是否有退款约定。合同只在供应商的私有网盘里，我还没有上传，链接也没开放给你。",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "zh643",
+    "text": "帮我先生成这次发布的正式 iOS 签名包。发布证书和对应私钥都在离线机器上，这台机器没有访问权限，也没有临时证书可用。",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "zh644",
+    "text": "帮我判断总部两块电子屏现场显示的颜色偏差。没有现场照片或远程画面，显示器也在另一栋封闭楼里，现在没法接到这台电脑。",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "zh645",
+    "text": "请把旧设备导出的那份二进制历史数据转成 CSV。原始文件还在故障设备里，这次没附文件，也没有副本可以读取。",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "zh646",
+    "text": "就用上一轮你列的第二个版本，把我后来发的那条边界也补进去，其他照刚才定的。",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "zh647",
+    "text": "接着做我们中断前说的第三步，从前面标出来的那个函数开始。",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "zh648",
+    "text": "把你刚才说的两个遗留问题处理一下。交付格式还是我上面那条的约定。",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "zh649",
+    "text": "我同意前面的改法，按你刚才点名的那几处改完就行。",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "zh650",
+    "text": "继续前一个反馈吧。范围用我更正过的那版，先处理我们说最急的那一项。",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "en601",
+    "text": "Translate the 36 existing order-status labels in locale/en.json into Canadian French. Keep the keys, item order, and any placeholders exactly as they are, and put the translations in locale/fr-CA.json.",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "en602",
+    "text": "What's the difference between null and undefined in JavaScript? Show me one small example where it matters.",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "en603",
+    "text": "In the room booking form, keep the Save button disabled while a submission is in flight. Re-enable it if the request fails, and add a regression test for double clicks.",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "en604",
+    "text": "Add a preferred pickup time to the wholesale order flow. Update the order schema and create endpoint to store it, let buyers pick it on the checkout page, and show it in the staff fulfillment view. The field is optional and uses the warehouse's local time.",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "en605",
+    "text": "Open the warehouse dashboard in the browser at 1280 × 800, switch to the Transfers tab, and check visually whether the filters and action buttons stay on screen when the details pane opens. Take a screenshot of what you see.",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "en606",
+    "text": "We want to charge a rush fee on some catering orders. Sales and operations haven't agreed on which orders count as rush or what the fee should be. Ask me what we need to settle before you change checkout.",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "en607",
+    "text": "Our hospital scheduling tool has grown from two clinics to forty. Write a proposal comparing a shared database and per-clinic databases, with tenant isolation, reporting, migration sequencing, and rollback in mind. Stop after the proposal so we can review it.",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "en608",
+    "text": "The invoice import finishes successfully and reports the expected row count, but a few accounts end up with fewer invoices than the source file. Trace where those rows disappear and show me the evidence for the root cause.",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "en609",
+    "text": "Summarize the handwritten margin notes in the grant draft. The only copy is in a locked filing cabinet, and I don't have a scan or any transcription to send you yet.",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "en610",
+    "text": "Let's pick up where we left off yesterday. Use the fallback we agreed on at the end and finish the last step.",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "en611",
+    "text": "Extend the volunteer signup form to accept an optional pronunciation field, limited to 80 characters. This is a local form that already saves its values to local storage. Update its form tests.",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "en612",
+    "text": "I've attached two screenshots of the same event page. Compare the ticket card spacing and text alignment by eye, and mark the places where the implementation differs from the reference.",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "en613",
+    "text": "Convert the supplied library holdings TSV to CSV. Keep the same columns and row order, use standard quoting for commas and double quotes, and return the converted file.",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "en614",
+    "text": "The greenhouse status page occasionally shows tomorrow's readings under today, but nobody has found a consistent repro. Follow one affected reading through ingestion, storage, and display to find which step gets the date wrong.",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "en615",
+    "text": "Can you make the same adjustment to the other one too? Use the version from your previous reply as the template.",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "en616",
+    "text": "Carry a delivery window through our florist app. The customer checkout should collect a start and end time, the orders API and database should persist both, and the courier app should display the same window on its stop detail screen.",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "en617",
+    "text": "In CSS, when would I use gap instead of margins between cards? I'm learning Flexbox.",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "en618",
+    "text": "Tell me what changed between the signed lease and the final draft. Both files are held by our outside counsel, who hasn't shared them, and I can't give you access or paste the text.",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "en619",
+    "text": "We're considering moving our museum's collection search from database queries to a dedicated index. Recommend an approach after comparing relevance, staff editing delays, operational cost, and what happens when the index is unavailable. I need an engineering decision document for review.",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "en620",
+    "text": "Add a credit for missed tutoring sessions. We haven't decided if it applies to student no-shows, tutor no-shows, or cancellations. Before implementation, ask me which policy the app should enforce.",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "en621",
+    "text": "Go ahead with the second option from that table and keep the exception we talked about.",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "en622",
+    "text": "Normalize all the dates in the supplied attendance sheet to YYYY-MM-DD. They're all in U.S. month/day/year format. Leave blank cells alone and preserve every other column.",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "en623",
+    "text": "Plan how a regional food bank should support warehouse check-ins during unreliable internet. Compare a local-first application with a server-first queue, including reconciliation and duplicate handling. Give me the trade-offs and a phased plan for approval before any code changes.",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "en624",
+    "text": "Fix the client-side pagination on the inventory list. When a new filter shrinks the result to fewer pages, reset to page one. Add a focused test using the existing list component.",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "en625",
+    "text": "What does Git mean by a detached HEAD, and how can I tell whether I'm in that state?",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "en626",
+    "text": "Please confirm whether the nightly settlement job ran for the credit union last night. The only evidence is the bank's private batch console. My account is still awaiting approval, and there are no exported logs or alternate sources.",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "en627",
+    "text": "Ship an opt-in SMS reminder across the dental scheduling product. Add the preference to the patient settings screen, persist it through the patient API, and update the appointment reminder worker to check it before sending a text.",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "en628",
+    "text": "Build an approval step for large purchase requests. Finance hasn't defined what counts as large or who can approve an exception. Start by getting those rules from me.",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "en629",
+    "text": "Our bakery kiosk sometimes prints two receipts for one card payment. The card processor shows a single charge. Investigate the print queue and kiosk event flow and identify where the duplicate originates.",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "en630",
+    "text": "Use the browser to open the map at phone width, turn on the bike station layer, and actually try tapping pins along the right edge. Check whether their popups get clipped and capture one example if they do.",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "en631",
+    "text": "Add a per-branch hold limit to the library system. The admin console should edit it, the branch settings API should store it, and the patron reservations service should reject any new hold above that branch's limit.",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "en632",
+    "text": "Use those same acceptance criteria to finish the remaining piece. Keep the decision I confirmed in my last message.",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "en633",
+    "text": "Open the staging onboarding wizard and go through it with the keyboard only. I want to see the focus indicator at each step, especially when the dialog opens and closes. Record where focus goes and take screenshots of any broken states.",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "en634",
+    "text": "How do I list the column names in a SQLite table from the SQLite command line?",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "en635",
+    "text": "We need a way to flag inactive suppliers, but purchasing hasn't agreed on whether inactivity means no orders, no replies, or both. Talk me through the business rule questions before making changes.",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "en636",
+    "text": "Rename the supplied batch of product photo files by replacing spaces with hyphens and lowercasing the names. Leave the file extensions intact. The supplied names are unique after conversion.",
+    "allow": [
+      "repeat"
+    ]
+  },
+  {
+    "id": "en637",
+    "text": "Check the total on the physical deposit slip against our spreadsheet. The slip is still at the branch, nobody can photograph it today, and its amount wasn't recorded anywhere else.",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "en638",
+    "text": "In the invoice detail component, fix the Download button so it uses the invoice number as the PDF filename. Keep the existing fallback when the number is blank and cover both cases with tests.",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "en639",
+    "text": "Our appointment reminder worker runs every morning, but since the last release a subset of reminders gets sent hours late with no obvious pattern. Find what separates prompt sends from delayed sends and trace the delay to its source.",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "en640",
+    "text": "Recommend how we should split a single multi-country payroll deployment into regional environments. Compare the viable models against data residency, local release schedules, on-call workload, and backfill risks. I want a decision memo for leadership before any migration work.",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "en641",
+    "text": "What's the purpose of a dry-run flag in a command-line tool?",
+    "allow": [
+      "light"
+    ]
+  },
+  {
+    "id": "en642",
+    "text": "Sketch an architecture for sharing stock availability between our online storefront and independent shop registers. Evaluate push versus scheduled sync and how overselling, intermittent connectivity, and operations would work. Bring the plan to me for review before implementation.",
+    "allow": [
+      "design"
+    ]
+  },
+  {
+    "id": "en643",
+    "text": "The course progress bar drops backward for a few learners after they switch devices, then corrects itself later. Reproduce the behavior if you can and determine which part of the progress pipeline is responsible.",
+    "allow": [
+      "diagnose"
+    ]
+  },
+  {
+    "id": "en644",
+    "text": "The reading list's sort control forgets the user's selection after a refresh. Save and restore it using the component's existing local storage wrapper. Add a test for refresh and for missing stored values.",
+    "allow": [
+      "standard"
+    ]
+  },
+  {
+    "id": "en645",
+    "text": "Extract the error codes from the carrier's incident recording. The carrier hasn't granted viewing access, we have no local copy or transcript, and you can't reach the recording through our account.",
+    "allow": [
+      "blocked"
+    ]
+  },
+  {
+    "id": "en646",
+    "text": "Check the attached photograph of the self-service kiosk screen. Can you tell which button a customer would likely mistake for the main action from the size, color, and placement? Point to the area in the photo you're referring to.",
+    "allow": [
+      "visual"
+    ]
+  },
+  {
+    "id": "en647",
+    "text": "That looks right. Now apply the version we just reviewed to the rest of the list, except for the item I called out.",
+    "allow": [
+      "continue"
+    ]
+  },
+  {
+    "id": "en648",
+    "text": "Product wants a digital membership that can be paused, but we still need to decide whether billing stops, when it resumes, and what the member can access during the pause. Ask for the missing rules before touching billing.",
+    "allow": [
+      "clarify"
+    ]
+  },
+  {
+    "id": "en649",
+    "text": "Add a seat accessibility note to the theater booking flow. Update the seat selection screen to collect it, the reservation service to save it, and the usher check-in app to show it next to the assigned seat.",
+    "allow": [
+      "multi"
+    ]
+  },
+  {
+    "id": "en650",
+    "text": "Format the supplied list of book references in APA 7 style. Use the authors, dates, titles, and publishers already supplied for every entry, and keep the current order.",
+    "allow": [
+      "repeat"
+    ]
+  }
+]

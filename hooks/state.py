@@ -13,6 +13,7 @@ from typing import Any, Callable
 from core.failure_tracker import reset as reset_failures
 from core.redaction import command_label, redact, safe_path, safe_project_label
 from core.verification import (
+    DEFAULT_EVIDENCE_STATS,
     MAX_CHAIN_PASSES,
     MAX_CLAIMED_STEPS,
     MAX_EVIDENCE_LOG,
@@ -21,12 +22,36 @@ from core.verification import (
     MAX_PENDING_RECONCILES,
     MAX_REVISION_STEPS,
     STATES,
+    blind_review_status,
     clear_pending_meta,
+    compact_blind_review,
     has_pending_checks,
+    normalize_artifact_digest,
+    normalize_release_commit,
+    scope_summary,
     seed_evidence_floor,
     snapshot,
     verdict,
 )
+from core.diagnostics import (
+    build_revision_diagnostics,
+    sanitize_diagnostic_history,
+    sanitize_diagnostics,
+)
+from core.execution_receipt import (
+    WAIT_LIMIT_STOP_REASONS,
+    classify_receipt_state,
+    compute_build_identity,
+    compute_runtime_identity,
+    sanitize_build_identity,
+    sanitize_dispatch_ledger,
+    sanitize_execution_receipts,
+    sanitize_receipt_summary,
+    sanitize_reuse_advice,
+    sanitize_runtime_identity,
+    should_redispatch_execution,
+)
+from core.worktree import compact_snapshot
 from hooks.config import atomic_write_json, file_lock, load_config, resolve_data_dir
 
 MAX_AUDIT_LINES = 100
@@ -49,6 +74,28 @@ DEFAULT_HOST_PAYLOAD_STATS: dict[str, int] = {
     "withCallId": 0,
     "withError": 0,
     "withExitCode": 0,
+}
+
+# P1 脱敏运行开销指标（仅非负计次与毫秒样本，绝不保存源码、日志、凭据、提示词或内部推理）
+MAX_WORKTREE_LATENCY_SAMPLES = 64
+DEFAULT_RUNTIME_METRICS: dict[str, Any] = {
+    "toolCalls": 0,
+    "duplicateCalls": 0,
+    "retries": 0,
+    "pullBacks": 0,
+    "humanConfirmations": 0,
+    "quotaConfirmPrompts": 0,
+    "subagentDispatches": 0,
+    "turnSubagentDispatches": 0,
+    "blindReviewDispatches": 0,
+    "blindReviewPrompts": 0,
+    "reconcileAttempts": 0,
+    "reconcileSuccesses": 0,
+    "worktreeSamplesMs": [],
+    "tokensObserved": None,
+    "tokenSamples": 0,
+    "tokenMissingSamples": 0,
+    "idleLoopStops": 0,
 }
 
 DEFAULT_SESSION: dict[str, Any] = {
@@ -127,8 +174,17 @@ DEFAULT_SESSION: dict[str, Any] = {
     "repeatedFailures": 0,
     "lastPatchKey": "",
     "repeatedPatches": 0,
+    "lastCheckRunSig": "",
+    "consecutiveNoopRuns": 0,
+    "lastStopEvidenceSig": "",
+    "turnStartedAt": 0.0,
+    "turnTokensObserved": 0,
+    "turnSubagentCount": 0,
+    "stopSummary": {},
     "stateRecovered": False,
     "pauseRetries": False,
+    "pauseRetriesStep": None,
+    "pauseRetriesSeq": 0,
     "assertionFindings": [],
     "lastRoute": "",
     "editedSourceFiles": [],
@@ -182,6 +238,14 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastStopActionCount": -1,
     "postPlanReviewDone": False,
     "postPlanReviewPrompted": False,
+    "planSeq": 0,
+    "planId": "",
+    "explicitReviewRequired": False,
+    "reviewSeq": 0,
+    "pendingBlindReviews": {},
+    "blindReview": {},
+    "authorizedDelegationScopes": [],
+    "pendingDelegationScopes": {},
     "compactCarryoverDirty": False,
     # 会话级累计状态（不随新一轮用户消息重置，供交接卡与跨轮复盘使用）
     "sessionEditedFiles": [],
@@ -190,6 +254,27 @@ DEFAULT_SESSION: dict[str, Any] = {
     "sessionDirtySinceLastTest": False,
     # 只读脱敏诊断：统计 run_command 宿主回调的字段完整性（仅计次，不保存任何内容）
     "hostPayloadStats": DEFAULT_HOST_PAYLOAD_STATS.copy(),
+    # 独立脱敏证据计次：缺回执、补证成功/失败、确认失败与工作树快照超限
+    "evidenceStats": DEFAULT_EVIDENCE_STATS.copy(),
+    # P1 脱敏运行指标：调用、重试、确认、盲审、补证、摘要耗时与可获 Token 样本数
+    "runtimeMetrics": DEFAULT_RUNTIME_METRICS.copy(),
+    # 最近一次已提示的纯 unknown 缺口签名（避免相同缺口重复拉回）
+    "lastUnknownGapKey": "",
+    # 最近一次观测到的工作树脱敏摘要（仅含指纹、状态、原因码与时间戳，不含正文与路径）
+    "worktree": {},
+    # P1 A4.2 三层验收范围脱敏配置、发布输入变动、独立当前发布目标与远端发布证据绑定
+    "scopeConfig": {},
+    "releaseInputsChanged": [],
+    "releaseTarget": {},
+    "releaseEvidence": {},
+    # 新 P0 阶段 1 诊断与失败归因（仅记录事实与独立推测，不改变通过规则，兼容旧会话缺省）
+    "diagnostics": {},
+    "diagnosticHistory": [],
+    # 新 P0 阶段 2 证据身份、独立执行记录、派发恢复账本与并行复用建议（暂不跳过任何检查，兼容旧会话缺省）
+    "executionReceipts": [],
+    "dispatchLedger": {},
+    "reuseAdvice": {},
+    "buildIdentity": {},
 }
 
 
@@ -201,7 +286,13 @@ def _new_session(safe_id: str) -> dict:
     session = DEFAULT_SESSION.copy()
     session["conversationId"] = safe_id
     for key in _CONTAINER_FIELDS:
-        session[key] = DEFAULT_SESSION[key].copy()
+        val = DEFAULT_SESSION[key]
+        if key == "runtimeMetrics":
+            rm = val.copy()
+            rm["worktreeSamplesMs"] = []
+            session[key] = rm
+        else:
+            session[key] = val.copy()
     return session
 
 
@@ -258,45 +349,132 @@ def _sanitize_state(session: dict) -> None:
         for finding in session.get(key, []):
             if isinstance(finding, dict) and isinstance(finding.get("files"), list):
                 finding["files"] = [f for f in finding["files"] if isinstance(f, str) and safe_path(f)]
+    _sanitize_release_fields(session)
 
 
-def _load(path: Path, safe_id: str) -> tuple[dict, str]:
-    """同时返回本次读取的状态。历史 stateRecovered 标志不影响已修复的记录入选。"""
-    session = _new_session(safe_id)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not any(
-            k in DEFAULT_SESSION and k not in ("conversationId", "stateRecovered", "updatedAt") for k in data
-        ):
-            raise ValueError("invalid state")
-    except FileNotFoundError:
-        return session, "missing"
-    except ValueError:
-        session["stateRecovered"] = True
-        return session, "damaged"
-    previous_recovery = data.pop("stateRecovered", False)
-    # 缺少账本外水位的旧会话（含无账本的更早版本与第九轮版本）需按原始账本完整度决定是否播种水位
-    needs_floor_seed = "evidenceFloor" not in data
-    had_raw_ledger = "evidenceLog" in data and isinstance(data.get("evidenceLog"), list)
-    raw_ledger_len = len(data["evidenceLog"]) if had_raw_ledger else 0
-    for key, default in DEFAULT_SESSION.items():
-        if key == "conversationId" or key not in data:
-            continue
-        value = data[key]
-        valid = type(value) is type(default)
-        if default is None:
-            valid = value is None or type(value) is (
-                int if key in (
-                    "lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep",
-                    "turnStartStep", "cancelledEvictedMaxStep",
-                ) else bool
-            )
-        if key == "updatedAt":
-            valid = type(value) in (int, float)
-        if valid:
-            session[key] = value
+def _sanitize_release_binding_dict(raw: Any, *, include_evidence_meta: bool) -> dict[str, Any]:
+    """清洗 releaseTarget / releaseEvidence：仅落盘脱敏完整提交哈希或 SHA-256 摘要，非法值绝不留原文。"""
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    clean: dict[str, Any] = {}
+    invalid = bool(raw.get("invalidBinding") is True)
+    if include_evidence_meta:
+        st = raw.get("status")
+        if isinstance(st, str) and st in ("passed", "failed", "unknown"):
+            clean["status"] = st
+        src = raw.get("source")
+        if isinstance(src, str) and src.strip():
+            safe_src = re.sub(r"[^a-zA-Z0-9_.:/-]+", "_", src.strip())[:48]
+            if safe_src:
+                clean["source"] = safe_src
+        checked_at = raw.get("checkedAt")
+        if type(checked_at) is int and checked_at >= 0:
+            clean["checkedAt"] = checked_at
+        if raw.get("staleByInputs") is True:
+            clean["staleByInputs"] = True
+    rev = raw.get("revision")
+    if type(rev) is int and rev >= 0:
+        clean["revision"] = rev
+    raw_commit = raw.get("commit")
+    if raw_commit is not None and not (isinstance(raw_commit, str) and not raw_commit.strip()):
+        norm_commit = normalize_release_commit(raw_commit)
+        if norm_commit:
+            clean["commit"] = norm_commit
         else:
-            session["stateRecovered"] = True
+            invalid = True
+    raw_artifact = raw.get("artifactDigest")
+    if raw_artifact is not None and not (isinstance(raw_artifact, str) and not raw_artifact.strip()):
+        norm_artifact = normalize_artifact_digest(raw_artifact)
+        if norm_artifact:
+            clean["artifactDigest"] = norm_artifact
+        else:
+            invalid = True
+    if invalid:
+        clean["invalidBinding"] = True
+    return clean
+
+
+def _sanitize_release_fields(session: dict[str, Any]) -> None:
+    raw_rel_in = session.get("releaseInputsChanged")
+    if isinstance(raw_rel_in, list):
+        session["releaseInputsChanged"] = [
+            str(x).strip()[:80] for x in raw_rel_in if isinstance(x, str) and x.strip() and safe_path(x)
+        ][-32:]
+    else:
+        session["releaseInputsChanged"] = []
+    session["releaseTarget"] = _sanitize_release_binding_dict(
+        session.get("releaseTarget"),
+        include_evidence_meta=False,
+    )
+    session["releaseEvidence"] = _sanitize_release_binding_dict(
+        session.get("releaseEvidence"),
+        include_evidence_meta=True,
+    )
+
+
+def _copy_opt_int(src: dict[str, Any], dst: dict[str, Any], key: str, session: dict[str, Any]) -> None:
+    """按原语义校验并复制可选整型字段，非法类型仅标记 stateRecovered。"""
+    if key not in src:
+        return
+    if type(src[key]) is int:
+        dst[key] = src[key]
+    else:
+        session["stateRecovered"] = True
+
+
+def _copy_opt_pos_sub(src: dict[str, Any], dst: dict[str, Any], session: dict[str, Any]) -> None:
+    """按原语义校验并复制可选非负 sub 序号（仅 > 0 时写入），非法类型或负值标记 stateRecovered。"""
+    if "sub" not in src:
+        return
+    val = src["sub"]
+    if type(val) is int and val >= 0:
+        if val > 0:
+            dst["sub"] = val
+    else:
+        session["stateRecovered"] = True
+
+
+def _copy_opt_true_bool(src: dict[str, Any], dst: dict[str, Any], key: str, session: dict[str, Any]) -> None:
+    """按原语义校验并复制可选布尔标志（仅 True 时写入），非 bool 标记 stateRecovered。"""
+    if key not in src:
+        return
+    val = src[key]
+    if type(val) is bool:
+        if val:
+            dst[key] = True
+    else:
+        session["stateRecovered"] = True
+
+
+def _copy_opt_nonempty_str(
+    src: dict[str, Any], dst: dict[str, Any], key: str, limit: int, session: dict[str, Any]
+) -> None:
+    """按原语义校验并截断复制可选非空字符串（空串或非字符串均标记 stateRecovered）。"""
+    if key not in src:
+        return
+    val = src[key]
+    if isinstance(val, str) and val:
+        dst[key] = val[:limit]
+    else:
+        session["stateRecovered"] = True
+
+
+def _copy_opt_bounded_str(
+    src: dict[str, Any], dst: dict[str, Any], key: str, limit: int, session: dict[str, Any]
+) -> None:
+    """按原语义校验长度受限的可选字符串（空串忽略，超长或非字符串标记 stateRecovered）。"""
+    if key not in src:
+        return
+    val = src[key]
+    if isinstance(val, str) and len(val) <= limit:
+        if val:
+            dst[key] = val
+    else:
+        session["stateRecovered"] = True
+
+
+def _sanitize_checks(session: dict[str, Any]) -> None:
+    """净化检查项字典及其延迟对账可选元数据。"""
     for key, check in list(session["checks"].items()):
         if not (isinstance(check, dict) and isinstance(check.get("name"), str)
                 and type(check.get("revision")) is int and isinstance(check.get("status"), str)
@@ -308,12 +486,15 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             check["name"] = command_label(check["name"])
             # 净化延迟对账可选元数据（类型非法时仅剔除辅助键，避免误判会话损坏）
             for int_key in ("pendingStep", "pendingMinStep", "pendingRevision",
-                            "pendingLaunchFloor", "pendingSeq", "seq", "sub"):
-                if int_key in check and (type(check[int_key]) is not int or (int_key == "sub" and check[int_key] < 0)):
+                            "pendingLaunchFloor", "pendingSeq", "seq", "sub", "step", "startStep", "treeCheckedAt", "checkedAt"):
+                if int_key in check and (type(check[int_key]) is not int or (int_key in ("sub", "treeCheckedAt", "checkedAt") and check[int_key] < 0)):
                     del check[int_key]
-            for str_key in ("pendingCallId", "pendingCmdHash"):
+            for str_key in ("pendingCallId", "pendingCmdHash", "source", "reason", "treeDigest", "treeScope", "treeStatus", "semKey"):
                 if str_key in check and not isinstance(check[str_key], str):
                     del check[str_key]
+            if "unverifiedLaunch" in check and check["unverifiedLaunch"] is not True:
+                del check["unverifiedLaunch"]
+                session["stateRecovered"] = True
             if "hardBlock" in check:
                 if check["status"] == "unknown":
                     if type(check["hardBlock"]) is not bool:
@@ -336,13 +517,10 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                     check["pendingMembers"] = [[m[0], command_label(m[1])] for m in raw_members]
                 else:
                     del check["pendingMembers"]
-    _sanitize_pending_queue(session)
-    if (not all(isinstance(v, str) for v in session["requiredChecks"].values())
-            or not all(type(v) is int for v in session["pendingChecks"].values())):
-        session["stateRecovered"] = True
-    session["requiredChecks"] = {k: command_label(v) for k, v in session["requiredChecks"].items()
-                                 if isinstance(v, str)}
-    session["pendingChecks"] = {k: v for k, v in session["pendingChecks"].items() if type(v) is int}
+
+
+def _sanitize_call_ledgers(session: dict[str, Any]) -> None:
+    """净化 calls、settledCalls 与 chainPasses 三个调用级台账。"""
     raw_calls = session.get("calls")
     if isinstance(raw_calls, dict):
         clean_calls: dict[str, dict[str, Any]] = {}
@@ -380,51 +558,33 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                             entry["label"] = command_label(v["label"])[:120]
                     else:
                         session["stateRecovered"] = True
-                if "step" in v:
-                    if type(v["step"]) is int:
-                        entry["step"] = v["step"]
-                    else:
-                        session["stateRecovered"] = True
-                if "startStep" in v:
-                    if type(v["startStep"]) is int:
-                        entry["startStep"] = v["startStep"]
-                    else:
-                        session["stateRecovered"] = True
-                if "cmdHash" in v:
-                    if isinstance(v["cmdHash"], str) and len(v["cmdHash"]) <= 64:
-                        if v["cmdHash"]:
-                            entry["cmdHash"] = v["cmdHash"]
-                    else:
-                        session["stateRecovered"] = True
-                if "dirFp" in v:
-                    if isinstance(v["dirFp"], str) and len(v["dirFp"]) <= 64:
-                        if v["dirFp"]:
-                            entry["dirFp"] = v["dirFp"]
-                    else:
-                        session["stateRecovered"] = True
-                if "anon" in v:
-                    if type(v["anon"]) is bool:
-                        if v["anon"]:
-                            entry["anon"] = True
-                    else:
-                        session["stateRecovered"] = True
-                if "unverifiedRev" in v:
-                    if type(v["unverifiedRev"]) is bool:
-                        if v["unverifiedRev"]:
-                            entry["unverifiedRev"] = True
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_int(v, entry, "step", session)
+                _copy_opt_int(v, entry, "startStep", session)
+                _copy_opt_bounded_str(v, entry, "cmdHash", 64, session)
+                _copy_opt_bounded_str(v, entry, "dirFp", 64, session)
+                _copy_opt_bounded_str(v, entry, "planId", 32, session)
+                _copy_opt_true_bool(v, entry, "planBound", session)
+                _copy_opt_true_bool(v, entry, "anon", session)
+                _copy_opt_true_bool(v, entry, "unverifiedRev", session)
+                _copy_opt_true_bool(v, entry, "unverifiedLaunch", session)
                 if "fromAnon" in v:
                     if type(v["fromAnon"]) is bool:
                         entry["fromAnon"] = v["fromAnon"]
                     else:
                         session["stateRecovered"] = True
-                if "sub" in v:
-                    if type(v["sub"]) is int and v["sub"] >= 0:
-                        if v["sub"] > 0:
-                            entry["sub"] = v["sub"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_pos_sub(v, entry, session)
+                if "startTree" in v:
+                    clean_st = compact_snapshot(v["startTree"])
+                    if clean_st:
+                        entry["startTree"] = clean_st
+                if "buildIdentity" in v:
+                    clean_bi = sanitize_build_identity(v["buildIdentity"])
+                    if clean_bi:
+                        entry["buildIdentity"] = clean_bi
+                if "txPos" in v:
+                    clean_tp = _clean_tx_pos(v["txPos"])
+                    if clean_tp:
+                        entry["txPos"] = clean_tp
                 clean_calls[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -488,45 +648,22 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                         entry["priorChainPass"] = {"rev": raw_cp["rev"], "seq": raw_cp["seq"]}
                     else:
                         session["stateRecovered"] = True
-                if "step" in v:
-                    if type(v["step"]) is int:
-                        entry["step"] = v["step"]
-                    else:
-                        session["stateRecovered"] = True
-                if "startStep" in v:
-                    if type(v["startStep"]) is int:
-                        entry["startStep"] = v["startStep"]
-                    else:
-                        session["stateRecovered"] = True
-                if "anon" in v:
-                    if type(v["anon"]) is bool:
-                        if v["anon"]:
-                            entry["anon"] = True
-                    else:
-                        session["stateRecovered"] = True
-                if "dirFp" in v:
-                    if isinstance(v["dirFp"], str) and len(v["dirFp"]) <= 64:
-                        if v["dirFp"]:
-                            entry["dirFp"] = v["dirFp"]
-                    else:
-                        session["stateRecovered"] = True
-                if "cmdHash" in v:
-                    if isinstance(v["cmdHash"], str) and len(v["cmdHash"]) <= 64:
-                        if v["cmdHash"]:
-                            entry["cmdHash"] = v["cmdHash"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_int(v, entry, "step", session)
+                _copy_opt_int(v, entry, "startStep", session)
+                _copy_opt_true_bool(v, entry, "anon", session)
+                _copy_opt_true_bool(v, entry, "unverifiedLaunch", session)
+                _copy_opt_bounded_str(v, entry, "dirFp", 64, session)
+                _copy_opt_bounded_str(v, entry, "cmdHash", 64, session)
                 if "fromAnon" in v:
                     if type(v["fromAnon"]) is bool:
                         entry["fromAnon"] = v["fromAnon"]
                     else:
                         session["stateRecovered"] = True
-                if "sub" in v:
-                    if type(v["sub"]) is int and v["sub"] >= 0:
-                        if v["sub"] > 0:
-                            entry["sub"] = v["sub"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_pos_sub(v, entry, session)
+                if "txPos" in v:
+                    clean_tp = _clean_tx_pos(v.get("txPos"))
+                    if clean_tp:
+                        entry["txPos"] = clean_tp
                 clean_settled[k] = entry
             else:
                 session["stateRecovered"] = True
@@ -541,12 +678,7 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
             if (isinstance(k, str) and k and isinstance(v, dict)
                     and type(v.get("rev")) is int and type(v.get("seq")) is int):
                 cp_item: dict[str, int] = {"rev": v["rev"], "seq": v["seq"]}
-                if "sub" in v:
-                    if type(v["sub"]) is int and v["sub"] >= 0:
-                        if v["sub"] > 0:
-                            cp_item["sub"] = v["sub"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_pos_sub(v, cp_item, session)
                 clean_chain_passes[k] = cp_item
             else:
                 session["stateRecovered"] = True
@@ -554,16 +686,17 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     else:
         session["chainPasses"] = {}
         session["stateRecovered"] = True
-    if session.get("pendingQueueOverflows", 0) < 0:
-        session["pendingQueueOverflows"] = 0
-        session["stateRecovered"] = True
-    if session.get("callsOverflows", 0) < 0:
-        session["callsOverflows"] = 0
-        session["stateRecovered"] = True
-    if session.get("turnPendingSeq", 0) < 0:
-        session["turnPendingSeq"] = 0
-        session["stateRecovered"] = True
-    for counter_key in ("turnPendingEditSeq", "editSeq"):
+
+
+def _sanitize_cancelled_and_turn_records(session: dict[str, Any], data: dict[str, Any]) -> None:
+    """净化计数器、取消记录迁移池、轮次边界、普通调用序与项目锚点字段。"""
+    for counter_key in (
+        "pendingQueueOverflows",
+        "callsOverflows",
+        "turnPendingSeq",
+        "turnPendingEditSeq",
+        "editSeq",
+    ):
         if session.get(counter_key, 0) < 0:
             session[counter_key] = 0
             session["stateRecovered"] = True
@@ -579,24 +712,16 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     else:
         session["turnEditOrder"] = {}
         session["stateRecovered"] = True
-    raw_evicted = session.get("evictedCalls")
-    if isinstance(raw_evicted, list):
-        clean_evicted = [k for k in raw_evicted if isinstance(k, str) and k and len(k) <= 64]
-        if len(clean_evicted) != len(raw_evicted):
+    for list_key, cap in (("evictedCalls", 64), ("cancelledCalls", 256)):
+        raw_ids = session.get(list_key)
+        if isinstance(raw_ids, list):
+            clean_ids = [k for k in raw_ids if isinstance(k, str) and k and len(k) <= 64]
+            if len(clean_ids) != len(raw_ids):
+                session["stateRecovered"] = True
+            session[list_key] = clean_ids[-cap:]
+        else:
+            session[list_key] = []
             session["stateRecovered"] = True
-        session["evictedCalls"] = clean_evicted[-64:]
-    else:
-        session["evictedCalls"] = []
-        session["stateRecovered"] = True
-    raw_cancelled = session.get("cancelledCalls")
-    if isinstance(raw_cancelled, list):
-        clean_cancelled = [k for k in raw_cancelled if isinstance(k, str) and k and len(k) <= 64]
-        if len(clean_cancelled) != len(raw_cancelled):
-            session["stateRecovered"] = True
-        session["cancelledCalls"] = clean_cancelled[-256:]
-    else:
-        session["cancelledCalls"] = []
-        session["stateRecovered"] = True
     raw_c_entries = session.get("cancelledEntries")
     had_raw_c_entries = "cancelledEntries" in data and isinstance(data.get("cancelledEntries"), list)
     had_migrated_flag = data.get("cancelledCallsMigrated") is True
@@ -698,22 +823,13 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 and type(pv.get("seq")) is int and pv["seq"] > 0
             ):
                 p_ent: dict[str, Any] = {"rev": pv["rev"], "seq": pv["seq"]}
-                if "step" in pv:
-                    if type(pv["step"]) is int:
-                        p_ent["step"] = pv["step"]
-                    else:
-                        session["stateRecovered"] = True
-                if "cmdHash" in pv:
-                    if isinstance(pv["cmdHash"], str) and pv["cmdHash"]:
-                        p_ent["cmdHash"] = pv["cmdHash"][:64]
-                    else:
-                        session["stateRecovered"] = True
-                if "anon" in pv:
-                    if type(pv["anon"]) is bool:
-                        if pv["anon"]:
-                            p_ent["anon"] = True
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_int(pv, p_ent, "step", session)
+                _copy_opt_nonempty_str(pv, p_ent, "cmdHash", 64, session)
+                _copy_opt_true_bool(pv, p_ent, "anon", session)
+                if "txPos" in pv:
+                    clean_tp = _clean_tx_pos(pv.get("txPos"))
+                    if clean_tp:
+                        p_ent["txPos"] = clean_tp
                 clean_porder[pk] = p_ent
             else:
                 session["stateRecovered"] = True
@@ -752,6 +868,10 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     else:
         session["turnEditSteps"] = {}
         session["stateRecovered"] = True
+
+
+def _sanitize_stats_and_runtime_fields(session: dict[str, Any]) -> None:
+    """净化统计、盲审、运行指标、Stop 摘要、范围配置、发布绑定与断言退化事件。"""
     raw_stats = session.get("hostPayloadStats")
     if isinstance(raw_stats, dict):
         clean_stats: dict[str, int] = {}
@@ -768,6 +888,179 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
     else:
         session["hostPayloadStats"] = DEFAULT_HOST_PAYLOAD_STATS.copy()
         session["stateRecovered"] = True
+    raw_ev_stats = session.get("evidenceStats")
+    if isinstance(raw_ev_stats, dict):
+        clean_ev_stats: dict[str, int] = {}
+        for stat_key, stat_default in DEFAULT_EVIDENCE_STATS.items():
+            stat_val = raw_ev_stats.get(stat_key, stat_default)
+            if type(stat_val) is int and stat_val >= 0:
+                clean_ev_stats[stat_key] = stat_val
+            else:
+                clean_ev_stats[stat_key] = stat_default
+        session["evidenceStats"] = clean_ev_stats
+    else:
+        session["evidenceStats"] = DEFAULT_EVIDENCE_STATS.copy()
+    session["worktree"] = compact_snapshot(session.get("worktree"))
+    session["diagnostics"] = sanitize_diagnostics(session.get("diagnostics"))
+    session["diagnosticHistory"] = sanitize_diagnostic_history(session.get("diagnosticHistory"))
+    session["executionReceipts"] = sanitize_execution_receipts(session.get("executionReceipts"))
+    session["dispatchLedger"] = sanitize_dispatch_ledger(session.get("dispatchLedger"))
+    session["reuseAdvice"] = sanitize_reuse_advice(session.get("reuseAdvice"))
+    session["buildIdentity"] = sanitize_build_identity(session.get("buildIdentity"))
+    session["blindReview"] = compact_blind_review(session.get("blindReview"))
+    if type(session.get("reviewSeq")) is not int or session["reviewSeq"] < 0:
+        session["reviewSeq"] = 0
+    pr_step = session.get("pauseRetriesStep")
+    if pr_step is not None and (type(pr_step) is not int or pr_step < 0):
+        session["pauseRetriesStep"] = None
+        session["stateRecovered"] = True
+    pr_seq = session.get("pauseRetriesSeq")
+    if type(pr_seq) is not int or pr_seq < 0:
+        session["pauseRetriesSeq"] = 0
+        session["stateRecovered"] = True
+    raw_pbr = session.get("pendingBlindReviews")
+    if isinstance(raw_pbr, dict):
+        clean_pbr: dict[str, dict[str, Any]] = {}
+        for pk, pv in list(raw_pbr.items())[-32:]:
+            if (
+                isinstance(pk, str) and pk and isinstance(pv, dict)
+                and type(pv.get("seq")) is int and pv["seq"] > 0
+                and type(pv.get("revision")) is int and pv["revision"] >= 0
+            ):
+                pbr_entry: dict[str, Any] = {
+                    "seq": pv["seq"],
+                    "planId": str(pv.get("planId") or "")[:32],
+                    "revision": pv["revision"],
+                    "targetDigest": str(pv.get("targetDigest") or "")[:32],
+                    "purpose": str(pv.get("purpose") or "unknown")[:32],
+                    "agentType": str(pv.get("agentType") or "")[:32],
+                    "hasId": bool(pv.get("hasId", False)),
+                    "taskFp": str(pv.get("taskFp") or "")[:32],
+                }
+                st_snap = compact_snapshot(pv.get("startTree"))
+                if st_snap:
+                    pbr_entry["startTree"] = st_snap
+                sub_id = pv.get("subagentId")
+                if isinstance(sub_id, str) and sub_id.strip():
+                    pbr_entry["subagentId"] = sub_id.strip()[:128]
+                if pv.get("launched") is True:
+                    pbr_entry["launched"] = True
+                l_step = pv.get("launchStep")
+                if type(l_step) is int and l_step >= 0:
+                    pbr_entry["launchStep"] = l_step
+                if pv.get("postSeen") is True:
+                    pbr_entry["postSeen"] = True
+                p_step = pv.get("postStep")
+                if type(p_step) is int and p_step >= 0:
+                    pbr_entry["postStep"] = p_step
+                raw_cid = pv.get("callId")
+                if isinstance(raw_cid, str) and raw_cid.strip():
+                    pbr_entry["callId"] = raw_cid.strip()[:128]
+                clean_pbr[pk[:64]] = pbr_entry
+        session["pendingBlindReviews"] = clean_pbr
+    else:
+        session["pendingBlindReviews"] = {}
+    if type(session.get("planSeq")) is not int or session["planSeq"] < 0:
+        session["planSeq"] = 0
+    if not isinstance(session.get("planId"), str):
+        session["planId"] = ""
+    else:
+        session["planId"] = session["planId"][:32]
+    raw_auth_scopes = session.get("authorizedDelegationScopes")
+    if isinstance(raw_auth_scopes, list):
+        session["authorizedDelegationScopes"] = [
+            s[:64] for s in raw_auth_scopes if isinstance(s, str) and s
+        ][-32:]
+    else:
+        session["authorizedDelegationScopes"] = []
+    raw_pend_scopes = session.get("pendingDelegationScopes")
+    if isinstance(raw_pend_scopes, dict):
+        session["pendingDelegationScopes"] = {
+            str(k)[:64]: str(v)[:64]
+            for k, v in list(raw_pend_scopes.items())[-16:]
+            if isinstance(k, str) and k and isinstance(v, str) and v
+        }
+    else:
+        session["pendingDelegationScopes"] = {}
+    raw_rm = session.get("runtimeMetrics")
+    clean_rm = DEFAULT_RUNTIME_METRICS.copy()
+    clean_rm["worktreeSamplesMs"] = []
+    if isinstance(raw_rm, dict):
+        for rm_key, rm_def in DEFAULT_RUNTIME_METRICS.items():
+            val = raw_rm.get(rm_key, rm_def)
+            if rm_key == "worktreeSamplesMs":
+                if isinstance(val, list):
+                    clean_rm[rm_key] = [x for x in val if type(x) is int and x >= 0][-MAX_WORKTREE_LATENCY_SAMPLES:]
+            elif rm_key == "tokensObserved":
+                if val is None or (type(val) is int and val >= 0):
+                    clean_rm[rm_key] = val
+            elif type(val) is int and val >= 0:
+                clean_rm[rm_key] = val
+    session["runtimeMetrics"] = clean_rm
+    for sig_key in ("lastCheckRunSig", "lastStopEvidenceSig"):
+        if not isinstance(session.get(sig_key), str):
+            session[sig_key] = ""
+        else:
+            session[sig_key] = session[sig_key][:32]
+    for int_k in ("consecutiveNoopRuns", "turnTokensObserved", "turnSubagentCount"):
+        if type(session.get(int_k)) is not int or session[int_k] < 0:
+            session[int_k] = 0
+    raw_stop_sum = session.get("stopSummary")
+    if isinstance(raw_stop_sum, dict) and raw_stop_sum:
+        clean_ss: dict[str, Any] = {
+            "reason": str(raw_stop_sum.get("reason") or "")[:48],
+            "nextStep": redact(str(raw_stop_sum.get("nextStep") or ""))[:160],
+        }
+        raw_att = raw_stop_sum.get("attempted")
+        if isinstance(raw_att, dict):
+            clean_ss["attempted"] = {
+                str(k)[:32]: int(v)
+                for k, v in raw_att.items()
+                if isinstance(k, str) and type(v) is int and v >= 0
+            }
+        raw_gaps = raw_stop_sum.get("remainingGaps")
+        if isinstance(raw_gaps, list):
+            clean_ss["remainingGaps"] = [redact(str(g))[:120] for g in raw_gaps[:8] if isinstance(g, str) and g]
+        clean_rs = sanitize_receipt_summary(raw_stop_sum.get("receiptSummary"))
+        if clean_rs:
+            clean_ss["receiptSummary"] = clean_rs
+        session["stopSummary"] = clean_ss
+    else:
+        session["stopSummary"] = {}
+    raw_sc_cfg = session.get("scopeConfig")
+    if isinstance(raw_sc_cfg, dict):
+        clean_sc: dict[str, Any] = {}
+        for sk in ("devMode", "devSource", "deliverySource", "releaseSource"):
+            if isinstance(raw_sc_cfg.get(sk), str):
+                clean_sc[sk] = raw_sc_cfg[sk][:48]
+        raw_dlv = raw_sc_cfg.get("deliveryChecks")
+        if isinstance(raw_dlv, dict):
+            clean_dlv: dict[str, dict[str, Any]] = {}
+            for dk, dv in list(raw_dlv.items())[:32]:
+                if isinstance(dk, str) and dk and isinstance(dv, dict):
+                    clean_dlv[dk[:64]] = {
+                        "tag": str(dv.get("tag") or "")[:48],
+                        "label": command_label(str(dv.get("label") or ""))[:120],
+                        "semKey": str(dv.get("semKey") or "")[:32],
+                        "authorized": bool(dv.get("authorized", True)),
+                    }
+            clean_sc["deliveryChecks"] = clean_dlv
+        raw_req_sem = raw_sc_cfg.get("requiredSemKeys")
+        if isinstance(raw_req_sem, dict):
+            clean_sc["requiredSemKeys"] = {
+                str(rk)[:64]: str(sv)[:32]
+                for rk, sv in list(raw_req_sem.items())[:32]
+                if isinstance(rk, str) and rk and isinstance(sv, str) and sv
+            }
+        if isinstance(raw_sc_cfg.get("postPlanBlindReview"), bool):
+            clean_sc["postPlanBlindReview"] = raw_sc_cfg["postPlanBlindReview"]
+        raw_br_src = raw_sc_cfg.get("postPlanBlindReviewSource")
+        if raw_br_src in ("workspace", "global", "default"):
+            clean_sc["postPlanBlindReviewSource"] = raw_br_src
+        session["scopeConfig"] = clean_sc
+    else:
+        session["scopeConfig"] = {}
+    _sanitize_release_fields(session)
     for key in ("testWeakeningEvents", "assertionFindings"):
         sanitized = []
         for item in session[key][-10:]:
@@ -785,6 +1078,56 @@ def _load(path: Path, safe_id: str) -> tuple[dict, str]:
                 clean[field] = count
             sanitized.append(clean)
         session[key] = sanitized
+
+
+def _load(path: Path, safe_id: str) -> tuple[dict, str]:
+    """同时返回本次读取的状态。历史 stateRecovered 标志不影响已修复的记录入选。"""
+    session = _new_session(safe_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not any(
+            k in DEFAULT_SESSION and k not in ("conversationId", "stateRecovered", "updatedAt") for k in data
+        ):
+            raise ValueError("invalid state")
+    except FileNotFoundError:
+        return session, "missing"
+    except ValueError:
+        session["stateRecovered"] = True
+        return session, "damaged"
+    previous_recovery = data.pop("stateRecovered", False)
+    # 缺少账本外水位的旧会话（含无账本的更早版本与第九轮版本）需按原始账本完整度决定是否播种水位
+    needs_floor_seed = "evidenceFloor" not in data
+    had_raw_ledger = "evidenceLog" in data and isinstance(data.get("evidenceLog"), list)
+    raw_ledger_len = len(data["evidenceLog"]) if had_raw_ledger else 0
+    for key, default in DEFAULT_SESSION.items():
+        if key == "conversationId" or key not in data:
+            continue
+        value = data[key]
+        valid = type(value) is type(default)
+        if default is None:
+            valid = value is None or type(value) is (
+                int if key in (
+                    "lastTurnInitialSteps", "lastInvocationNum", "lastUserInputStep",
+                    "turnStartStep", "cancelledEvictedMaxStep", "pauseRetriesStep",
+                ) else bool
+            )
+        if key in ("updatedAt", "turnStartedAt"):
+            valid = type(value) in (int, float)
+        if valid:
+            session[key] = value
+        else:
+            session["stateRecovered"] = True
+    _sanitize_checks(session)
+    _sanitize_pending_queue(session)
+    if (not all(isinstance(v, str) for v in session["requiredChecks"].values())
+            or not all(type(v) is int for v in session["pendingChecks"].values())):
+        session["stateRecovered"] = True
+    session["requiredChecks"] = {k: command_label(v) for k, v in session["requiredChecks"].items()
+                                 if isinstance(v, str)}
+    session["pendingChecks"] = {k: v for k, v in session["pendingChecks"].items() if type(v) is int}
+    _sanitize_call_ledgers(session)
+    _sanitize_cancelled_and_turn_records(session, data)
+    _sanitize_stats_and_runtime_fields(session)
     if needs_floor_seed:
         session["evidenceFloor"] = {}
         seed_evidence_floor(session, had_ledger=had_raw_ledger, raw_ledger_len=raw_ledger_len)
@@ -853,6 +1196,58 @@ def record_run_command_payload(
         stats["withError"] = int(stats.get("withError") or 0) + 1
     if has_exit_code:
         stats["withExitCode"] = int(stats.get("withExitCode") or 0) + 1
+
+
+def _percentile(values: list[int], pct: float) -> float | None:
+    """线性插值计算非负毫秒样本分位数，无样本时返回 None。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    idx = (len(ordered) - 1) * pct
+    lo = int(idx)
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = idx - lo
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * frac, 2)
+
+
+def summarize_runtime_metrics(session: dict[str, Any]) -> dict[str, Any]:
+    """汇总单会话的脱敏运行开销指标（含摘要耗时中位数/P95、补证成功率、重复调用、人工确认与可获 Token）。"""
+    rm = session.get("runtimeMetrics") if isinstance(session.get("runtimeMetrics"), dict) else {}
+    samples = [x for x in (rm.get("worktreeSamplesMs") or []) if type(x) is int and x >= 0]
+    rec_att = int(rm.get("reconcileAttempts") or 0)
+    rec_ok = int(rm.get("reconcileSuccesses") or 0)
+    rec_rate = round(rec_ok / rec_att, 4) if rec_att > 0 else None
+    tok_total = rm.get("tokensObserved")
+    if not (tok_total is None or (type(tok_total) is int and tok_total >= 0)):
+        tok_total = None
+    return {
+        "toolCalls": int(rm.get("toolCalls") or 0),
+        "duplicateCalls": int(rm.get("duplicateCalls") or 0),
+        "retries": int(rm.get("retries") or 0),
+        "pullBacks": int(rm.get("pullBacks") or 0),
+        "humanConfirmations": int(rm.get("humanConfirmations") or 0),
+        "quotaConfirmPrompts": int(rm.get("quotaConfirmPrompts") or 0),
+        "subagentDispatches": int(rm.get("subagentDispatches") or 0),
+        "turnSubagentDispatches": int(rm.get("turnSubagentDispatches") or 0),
+        "blindReviewDispatches": int(rm.get("blindReviewDispatches") or 0),
+        "blindReviewPrompts": int(rm.get("blindReviewPrompts") or 0),
+        "idleLoopStops": int(rm.get("idleLoopStops") or 0),
+        "reconcileAttempts": rec_att,
+        "reconcileSuccesses": rec_ok,
+        "reconcileSuccessRate": rec_rate,
+        "worktreeLatencyMs": {
+            "count": len(samples),
+            "median": _percentile(samples, 0.50),
+            "p95": _percentile(samples, 0.95),
+        },
+        "tokens": {
+            "total": tok_total,
+            "availableSamples": int(rm.get("tokenSamples") or 0),
+            "missingSamples": int(rm.get("tokenMissingSamples") or 0),
+        },
+    }
 
 
 def clear_breaker_state(session: dict[str, Any]) -> None:
@@ -977,7 +1372,17 @@ def cleanup_old_sessions(
 
 
 _QUEUE_INT_FIELDS = ("step", "startStep", "minStep", "launchFloor")
-_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64, "dirFp": 64}
+_QUEUE_STR_FIELDS = {"callId": 128, "cmdHash": 64, "eventKey": 64, "dirFp": 64, "semKey": 32}
+
+
+def _clean_tx_pos(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: raw[k]
+        for k in ("fileDev", "fileIno", "fileSize", "offset")
+        if type(raw.get(k)) is int and raw[k] >= 0
+    }
 
 
 def _clean_members(raw: Any) -> list[list[str]] | None:
@@ -988,8 +1393,8 @@ def _clean_members(raw: Any) -> list[list[str]] | None:
     return None
 
 
-def _sanitize_pending_queue(session: dict[str, Any]) -> None:
-    """净化调用级待对账队列，并把旧版写在检查项上的 pending* 定位迁移为队列记录。"""
+def _sanitize_pending_reconciles(session: dict[str, Any]) -> None:
+    """净化待对账检查队列、迁移旧版检查项上的 pending* 定位并净化已认领步号。"""
     queue: list[dict[str, Any]] = []
     for raw in session.get("pendingReconciles") or []:
         if not (isinstance(raw, dict) and type(raw.get("seq")) is int and type(raw.get("revision")) is int
@@ -999,35 +1404,31 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
         item: dict[str, Any] = {"seq": raw["seq"], "revision": raw["revision"], "key": raw["key"],
                                 "label": command_label(str(raw.get("label") or ""))}
         for field in _QUEUE_INT_FIELDS:
-            if field in raw:
-                if type(raw.get(field)) is int:
-                    item[field] = raw[field]
-                else:
-                    session["stateRecovered"] = True
+            _copy_opt_int(raw, item, field, session)
         for field, limit in _QUEUE_STR_FIELDS.items():
-            if field in raw:
-                if isinstance(raw.get(field), str) and raw[field]:
-                    item[field] = raw[field][:limit]
-                else:
-                    session["stateRecovered"] = True
+            _copy_opt_nonempty_str(raw, item, field, limit, session)
+        _copy_opt_bounded_str(raw, item, "planId", 32, session)
         if "members" in raw:
             members = _clean_members(raw.get("members"))
             if members:
                 item["members"] = members
             else:
                 session["stateRecovered"] = True
-        if "unverifiedLaunch" in raw:
-            if type(raw.get("unverifiedLaunch")) is bool:
-                if raw["unverifiedLaunch"]:
-                    item["unverifiedLaunch"] = True
-            else:
-                session["stateRecovered"] = True
-        if "sub" in raw:
-            if type(raw.get("sub")) is int and raw["sub"] >= 0:
-                if raw["sub"] > 0:
-                    item["sub"] = raw["sub"]
-            else:
-                session["stateRecovered"] = True
+        _copy_opt_true_bool(raw, item, "unverifiedLaunch", session)
+        _copy_opt_true_bool(raw, item, "planBound", session)
+        _copy_opt_pos_sub(raw, item, session)
+        if "startTree" in raw:
+            clean_st = compact_snapshot(raw.get("startTree"))
+            if clean_st:
+                item["startTree"] = clean_st
+        if "buildIdentity" in raw:
+            clean_bi = sanitize_build_identity(raw.get("buildIdentity"))
+            if clean_bi:
+                item["buildIdentity"] = clean_bi
+        if "txPos" in raw:
+            clean_tp = _clean_tx_pos(raw.get("txPos"))
+            if clean_tp:
+                item["txPos"] = clean_tp
         if "step" in item or "callId" in item or "cmdHash" in item:
             queue.append(item)
         else:
@@ -1061,6 +1462,10 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     if len(clean_claimed) != len(raw_claimed):
         session["stateRecovered"] = True
     session["claimedSteps"] = clean_claimed[-MAX_CLAIMED_STEPS:]
+
+
+def _sanitize_outcome_histories(session: dict[str, Any]) -> None:
+    """净化 outcomeLog、priorTurnOutcomes、priorTurns 与 pendingPlainOutcomes。"""
     def _clean_outcome_list(raw_list: Any, cap: int) -> list[dict[str, Any]]:
         if not isinstance(raw_list, list):
             session["stateRecovered"] = True
@@ -1079,44 +1484,14 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                     "dirty": rec["dirty"], "ckey": rec["ckey"][:64],
                     "mkeys": [mk[:64] for mk in rec["mkeys"][:32]],
                 }
-                if "step" in rec:
-                    if type(rec["step"]) is int:
-                        item_out["step"] = rec["step"]
-                    else:
-                        session["stateRecovered"] = True
-                if "startStep" in rec:
-                    if type(rec["startStep"]) is int:
-                        item_out["startStep"] = rec["startStep"]
-                    else:
-                        session["stateRecovered"] = True
-                if "ekey" in rec:
-                    if isinstance(rec["ekey"], str) and rec["ekey"]:
-                        item_out["ekey"] = rec["ekey"][:64]
-                    else:
-                        session["stateRecovered"] = True
-                if "cmdHash" in rec:
-                    if isinstance(rec["cmdHash"], str) and rec["cmdHash"]:
-                        item_out["cmdHash"] = rec["cmdHash"][:64]
-                    else:
-                        session["stateRecovered"] = True
-                if "anon" in rec:
-                    if type(rec["anon"]) is bool:
-                        if rec["anon"]:
-                            item_out["anon"] = True
-                    else:
-                        session["stateRecovered"] = True
-                if "dirFp" in rec:
-                    if isinstance(rec["dirFp"], str) and len(rec["dirFp"]) <= 64:
-                        if rec["dirFp"]:
-                            item_out["dirFp"] = rec["dirFp"]
-                    else:
-                        session["stateRecovered"] = True
-                if "sub" in rec:
-                    if type(rec["sub"]) is int and rec["sub"] >= 0:
-                        if rec["sub"] > 0:
-                            item_out["sub"] = rec["sub"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_int(rec, item_out, "step", session)
+                _copy_opt_int(rec, item_out, "startStep", session)
+                _copy_opt_nonempty_str(rec, item_out, "ekey", 64, session)
+                _copy_opt_nonempty_str(rec, item_out, "cmdHash", 64, session)
+                _copy_opt_true_bool(rec, item_out, "anon", session)
+                _copy_opt_true_bool(rec, item_out, "unverifiedLaunch", session)
+                _copy_opt_bounded_str(rec, item_out, "dirFp", 64, session)
+                _copy_opt_pos_sub(rec, item_out, session)
                 cleaned.append(item_out)
             else:
                 session["stateRecovered"] = True
@@ -1192,23 +1567,16 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                 }
                 if has_step:
                     p_item["step"] = step_val
-                if "startStep" in rec:
-                    if type(rec["startStep"]) is int:
-                        p_item["startStep"] = rec["startStep"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_int(rec, p_item, "startStep", session)
                 if has_cid:
                     p_item["callId"] = cid_val
-                if "eventKey" in rec:
-                    if isinstance(rec["eventKey"], str) and rec["eventKey"]:
-                        p_item["eventKey"] = rec["eventKey"][:64]
-                    else:
-                        session["stateRecovered"] = True
-                if "cmdHash" in rec:
-                    if isinstance(rec["cmdHash"], str) and rec["cmdHash"]:
-                        p_item["cmdHash"] = rec["cmdHash"][:64]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_nonempty_str(rec, p_item, "eventKey", 64, session)
+                _copy_opt_nonempty_str(rec, p_item, "cmdHash", 64, session)
+                _copy_opt_true_bool(rec, p_item, "unverifiedLaunch", session)
+                if "txPos" in rec:
+                    clean_tp = _clean_tx_pos(rec.get("txPos"))
+                    if clean_tp:
+                        p_item["txPos"] = clean_tp
                 clean_plain.append(p_item)
             else:
                 session["stateRecovered"] = True
@@ -1217,6 +1585,10 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
     else:
         session["pendingPlainOutcomes"] = []
         session["stateRecovered"] = True
+
+
+def _sanitize_evidence_ledgers(session: dict[str, Any]) -> None:
+    """净化 evidenceLog、evidenceFloor 与 revisionSteps/revisionEditSteps。"""
     raw_evidence = session.get("evidenceLog") or []
     clean_evidence: list[dict[str, Any]] = []
     for rec in raw_evidence:
@@ -1253,28 +1625,11 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             "members": [[m[0][:64], command_label(m[1])[:120]] for m in raw_members[:32]],
             "cancelled": bool(rec.get("cancelled", False)),
         }
-        if "ekey" in rec:
-            if isinstance(rec["ekey"], str) and rec["ekey"]:
-                ev_item["ekey"] = rec["ekey"][:64]
-            else:
-                session["stateRecovered"] = True
-        if "step" in rec:
-            if type(rec["step"]) is int:
-                ev_item["step"] = rec["step"]
-            else:
-                session["stateRecovered"] = True
-        if "anon" in rec:
-            if type(rec["anon"]) is bool:
-                if rec["anon"]:
-                    ev_item["anon"] = True
-            else:
-                session["stateRecovered"] = True
-        if "sub" in rec:
-            if type(rec["sub"]) is int and rec["sub"] >= 0:
-                if rec["sub"] > 0:
-                    ev_item["sub"] = rec["sub"]
-            else:
-                session["stateRecovered"] = True
+        _copy_opt_nonempty_str(rec, ev_item, "ekey", 64, session)
+        _copy_opt_int(rec, ev_item, "step", session)
+        _copy_opt_true_bool(rec, ev_item, "anon", session)
+        _copy_opt_true_bool(rec, ev_item, "unverifiedLaunch", session)
+        _copy_opt_pos_sub(rec, ev_item, session)
         clean_evidence.append(ev_item)
         # 跨版本升级兼容：旧版 evidenceLog 中已取消且带 ekey 的调用在加载时同步补入 cancelledCalls 与 cancelledEntries，
         # 避免升级后账本淘汰该取消记录时迟到 DONE/0 重新复活
@@ -1311,22 +1666,9 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                     "rev": fv["rev"], "seq": fv["seq"], "kind": fv["kind"],
                     "code": fv.get("code"), "label": command_label(fv.get("label", ""))[:120],
                 }
-                if "ekey" in fv:
-                    if isinstance(fv["ekey"], str) and fv["ekey"]:
-                        fl_item["ekey"] = fv["ekey"][:64]
-                    else:
-                        session["stateRecovered"] = True
-                if "step" in fv:
-                    if type(fv["step"]) is int:
-                        fl_item["step"] = fv["step"]
-                    else:
-                        session["stateRecovered"] = True
-                if "anon" in fv:
-                    if type(fv["anon"]) is bool:
-                        if fv["anon"]:
-                            fl_item["anon"] = True
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_nonempty_str(fv, fl_item, "ekey", 64, session)
+                _copy_opt_int(fv, fl_item, "step", session)
+                _copy_opt_true_bool(fv, fl_item, "anon", session)
                 if "members" in fv:
                     raw_fm = fv["members"]
                     if isinstance(raw_fm, list) and all(isinstance(mk, str) and mk for mk in raw_fm):
@@ -1334,12 +1676,7 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
                             fl_item["members"] = [mk[:64] for mk in raw_fm[:32]]
                     else:
                         session["stateRecovered"] = True
-                if "sub" in fv:
-                    if type(fv["sub"]) is int and fv["sub"] >= 0:
-                        if fv["sub"] > 0:
-                            fl_item["sub"] = fv["sub"]
-                    else:
-                        session["stateRecovered"] = True
+                _copy_opt_pos_sub(fv, fl_item, session)
                 clean_floor[fk] = fl_item
             else:
                 session["stateRecovered"] = True
@@ -1367,6 +1704,13 @@ def _sanitize_pending_queue(session: dict[str, Any]) -> None:
             session["stateRecovered"] = True
 
 
+def _sanitize_pending_queue(session: dict[str, Any]) -> None:
+    """净化调用级待对账队列、历史结果栈与证据账本，并迁移旧版检查项上的 pending* 定位。"""
+    _sanitize_pending_reconciles(session)
+    _sanitize_outcome_histories(session)
+    _sanitize_evidence_ledgers(session)
+
+
 def _downgrade_damaged(session: dict[str, Any]) -> None:
     """保留可恢复的信息，但损坏记录不能证明验收通过。"""
     session["pendingReconciles"] = []
@@ -1385,8 +1729,15 @@ def _downgrade_damaged(session: dict[str, Any]) -> None:
 
 
 def _reconcile_readonly(session: dict[str, Any]) -> None:
-    """在只读视图（面板/报告/交接卡）中按需用本地已落盘日志补全仍待对账的检查项。"""
-    if session.get("stateRecovered") or not has_pending_checks(session):
+    """在只读视图（面板/报告/交接卡）中按需用本地已落盘日志补全待对账检查并核验已通过项的日志冲突。"""
+    if session.get("stateRecovered"):
+        return
+    settled = session.get("settledCalls")
+    has_settled_passed = isinstance(settled, dict) and any(
+        isinstance(item, dict) and item.get("ok") is True and str(item.get("key") or "")
+        for item in settled.values()
+    )
+    if not has_pending_checks(session) and not has_settled_passed:
         return
     # 懒加载避免循环导入与日常读盘开销
     from hooks import results  # noqa: PLC0415
@@ -1408,6 +1759,7 @@ def list_recent_sessions(
     sessions_dir = resolved_dir / "sessions"
     if limit <= 0 or not sessions_dir.is_dir():
         return []
+    cfg = load_config(data_dir=resolved_dir)
     entries: list[dict[str, Any]] = []
 
     def _mtime(path: Path) -> float:
@@ -1429,6 +1781,8 @@ def list_recent_sessions(
             data["verification"] = snapshot(data)
             if data["verification"]:
                 data["lastTestPassed"] = verdict(data)
+            data["scopes"] = scope_summary(data, cfg)
+            data["blindReview"] = blind_review_status(data, cfg)
             entries.append(data)
             if len(entries) >= limit:
                 break
@@ -1600,20 +1954,212 @@ def _export_target(conv_id: str | None, directory: Path) -> tuple[dict, bool, st
     return session, True, "此会话曾出现状态损坏，需人工核对" if session["stateRecovered"] else ""
 
 
+def build_receipt_summary(session: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Stop / CLI / 面板 / 交接卡四端共用的唯一回执与构建身份摘要真源。"""
+    receipts = sanitize_execution_receipts(session.get("executionReceipts"))
+    ledger = sanitize_dispatch_ledger(session.get("dispatchLedger"))
+    dispatches = sorted(ledger.values(), key=lambda d: int(d.get("seq") or 0))
+    stop_sum = session.get("stopSummary") if isinstance(session.get("stopSummary"), dict) else {}
+    wait_exhausted = bool(
+        str(stop_sum.get("reason") or "") in WAIT_LIMIT_STOP_REASONS
+        or any(bool(r.get("waitExhausted")) for r in receipts)
+    )
+    active_cnt = sum(1 for d in dispatches if d.get("active") is True)
+    unknown_cnt = sum(1 for d in dispatches if str(d.get("receiptState") or "") == "unknown")
+    conflict_cnt = sum(1 for d in dispatches if d.get("conflict") is True) + sum(
+        1 for r in receipts if r.get("conflict") is True
+    )
+    cancelled_cnt = sum(1 for d in dispatches if d.get("cancelled") is True) + sum(
+        1 for r in receipts if r.get("cancelled") is True
+    )
+    query_only_cnt = sum(1 for r in receipts if r.get("queryOnly") is True)
+    window_gap = bool(
+        session.get("evidenceTruncated")
+        or session.get("checksOverflow")
+        or session.get("cancelledCheckOverflow")
+        or int(session.get("pendingQueueOverflows") or 0) > 0
+        or int(session.get("callsOverflows") or 0) > 0
+    )
+    v = verdict(session)
+    br = blind_review_status(session, config)
+    br_status = str(br.get("status") or "not_applicable")
+    br_unresolved = int(br.get("unresolvedCount") or 0)
+    br_issue = br_status in ("blocked", "failed", "needs_human_review", "stale") or br_unresolved > 0
+    br_required = br_status != "not_applicable"
+    br_passed = (not br_required) or (
+        br_status == "passed" and br_unresolved == 0 and bool(session.get("postPlanReviewDone"))
+    )
+    cur_rev = int(session.get("revision") or 0)
+    cur_plan = str(session.get("planId") or "")
+    cur_dispatches = [
+        d
+        for d in dispatches
+        if int(d.get("revision") or 0) == cur_rev
+        and (not cur_plan or not str(d.get("planId") or "") or str(d.get("planId") or "") == cur_plan)
+    ]
+    cur_receipts = [
+        r
+        for r in receipts
+        if int(r.get("revision") or 0) == cur_rev
+        and (not cur_plan or str(r.get("planId") or "") == cur_plan)
+    ]
+    cur_wait_exhausted = bool(
+        str(stop_sum.get("reason") or "") in WAIT_LIMIT_STOP_REASONS
+        or any(bool(r.get("waitExhausted")) for r in cur_receipts)
+    )
+    cur_active_cnt = sum(1 for d in cur_dispatches if d.get("active") is True)
+    cur_unknown_cnt = sum(1 for d in cur_dispatches if str(d.get("receiptState") or "") == "unknown")
+    cur_conflict_cnt = sum(1 for d in cur_dispatches if d.get("conflict") is True) + sum(
+        1 for r in cur_receipts if r.get("conflict") is True
+    )
+    cur_cancelled_cnt = sum(1 for d in cur_dispatches if d.get("cancelled") is True) + sum(
+        1 for r in cur_receipts if r.get("cancelled") is True
+    )
+    has_dispatch_issue = any(
+        str(d.get("receiptState") or "") in ("reconciled_with_issue", "unknown")
+        or d.get("conflict") is True
+        or d.get("cancelled") is True
+        for d in cur_dispatches
+    )
+    # 同一当前修订+计划内：同命令（含参数摘要）若后续已有干净 passed/0，则较早的 failed/unknown/midRunInputChanged 视为已解决
+    ordered_cur = sorted(
+        enumerate(cur_receipts),
+        key=lambda pair: (int(pair[1].get("seq") or 0), pair[0]),
+    )
+    last_clean_order: dict[tuple[str, str], int] = {}
+    for ord_idx, (_, r_item) in enumerate(ordered_cur):
+        r_res = r_item.get("result") if isinstance(r_item.get("result"), dict) else {}
+        is_clean_pass = bool(
+            r_res.get("status") == "passed"
+            and r_res.get("exitCode") == 0
+            and not r_item.get("conflict")
+            and not r_item.get("cancelled")
+            and not r_item.get("midRunInputChanged")
+            and not r_item.get("waitExhausted")
+            and not r_item.get("logTruncated")
+            and not r_item.get("queryOnly")
+            and not (r_item.get("evidenceGaps") or [])
+        )
+        if is_clean_pass:
+            ck = (str(r_item.get("command") or ""), str(r_item.get("commandArgsDigest") or ""))
+            last_clean_order[ck] = ord_idx
+    has_cur_receipt_issue = False
+    for ord_idx, (_, r_item) in enumerate(ordered_cur):
+        if r_item.get("conflict") is True or r_item.get("cancelled") is True or r_item.get("waitExhausted") is True:
+            has_cur_receipt_issue = True
+            break
+        r_status = str((r_item.get("result") or {}).get("status") or "unknown")
+        if r_item.get("midRunInputChanged") is True or r_status in ("failed", "unknown"):
+            ck = (str(r_item.get("command") or ""), str(r_item.get("commandArgsDigest") or ""))
+            if last_clean_order.get(ck, -1) <= ord_idx:
+                has_cur_receipt_issue = True
+                break
+    has_cur_passed_receipt = any(
+        (r.get("result") or {}).get("status") == "passed"
+        and (r.get("result") or {}).get("exitCode") == 0
+        and not r.get("conflict")
+        and not r.get("cancelled")
+        and not r.get("midRunInputChanged")
+        and not r.get("waitExhausted")
+        and not r.get("logTruncated")
+        and not r.get("queryOnly")
+        and not (r.get("evidenceGaps") or [])
+        for r in cur_receipts
+    )
+    received = bool(cur_receipts or (br_required and br_status != "pending") or has_dispatch_issue or has_cur_receipt_issue)
+    if br_required and br_status == "pending" and cur_active_cnt > 0 and not has_dispatch_issue and not cur_conflict_cnt and not cur_wait_exhausted:
+        received = False
+    passed_all = bool(
+        not cur_wait_exhausted
+        and not window_gap
+        and cur_active_cnt == 0
+        and cur_unknown_cnt == 0
+        and cur_conflict_cnt == 0
+        and cur_cancelled_cnt == 0
+        and not has_dispatch_issue
+        and not has_cur_receipt_issue
+        and not br_issue
+        and br_passed
+        and (v is True or (v is None and not session.get("requiredChecks") and has_cur_passed_receipt))
+    )
+    receipt_state = classify_receipt_state(
+        received=received,
+        passed=passed_all,
+        identity_verified=not window_gap,
+        unresolved_count=br_unresolved,
+        conflict=(cur_conflict_cnt > 0),
+        cancelled=(cur_cancelled_cnt > 0),
+        wait_exhausted=cur_wait_exhausted,
+        window_gap=window_gap,
+    )
+    delivery_passed = bool(receipt_state == "certified" and v is True and not cur_wait_exhausted)
+    bi = sanitize_build_identity(session.get("buildIdentity")) or compute_build_identity()
+    rt = compute_runtime_identity(build_identity=bi)
+    advice = sanitize_reuse_advice(session.get("reuseAdvice")) or {
+        "skipEnforced": False,
+        "advice": "rerun",
+        "matchedReceiptId": "",
+        "reasons": ["no_prior_receipt"],
+        "sameVersionDifferentPackage": False,
+    }
+    recovery_action = "allow_new"
+    recovery_reasons: list[str] = []
+    for d in dispatches:
+        chk = should_redispatch_execution(
+            ledger,
+            dispatch_id=str(d.get("dispatchId") or ""),
+            target_digest=str(d.get("targetDigest") or ""),
+        )
+        if not chk["allowDispatch"]:
+            act = str(chk["action"])
+            if act == "resolve_conflict" or recovery_action == "allow_new":
+                recovery_action = act
+            elif act == "reconcile_first" and recovery_action == "wait_existing":
+                recovery_action = act
+            if chk.get("reason") and chk["reason"] not in recovery_reasons:
+                recovery_reasons.append(str(chk["reason"]))
+    return {
+        "receiptState": receipt_state,
+        "deliveryPassed": delivery_passed,
+        "waitExhausted": wait_exhausted,
+        "executionCount": len(receipts),
+        "queryOnlyCount": query_only_cnt,
+        "dispatchCount": len(dispatches),
+        "activeDispatchCount": active_cnt,
+        "unknownDispatchCount": unknown_cnt,
+        "conflictCount": conflict_cnt,
+        "cancelledCount": cancelled_cnt,
+        "recoveryAction": recovery_action,
+        "recoveryReasons": recovery_reasons,
+        "buildIdentity": bi,
+        "runtimeIdentity": rt,
+        "reuseAdvice": advice,
+        "dispatches": dispatches,
+    }
+
+
 def build_verification_report(conv_id: str | None, data_dir: str | Path | None = None) -> dict:
     from core.handoff import report
 
-    session, found, warning = _export_target(conv_id, resolve_data_dir(data_dir))
+    resolved_dir = resolve_data_dir(data_dir)
+    session, found, warning = _export_target(conv_id, resolved_dir)
+    cfg = load_config(data_dir=resolved_dir)
     project_name = safe_project_label(session.get("projectName", ""))
     notice = f"> {warning}。\n\n" if warning else ""
     proj_line = f"**项目** `{project_name}`\n\n" if project_name else ""
+    scopes = scope_summary(session, cfg)
+    br = blind_review_status(session, cfg)
     return {
         "conversationId": session["conversationId"], "revision": session["revision"],
         "projectName": project_name,
         "found": found, "recovered": session["stateRecovered"],
         "checks": snapshot(session), "passed": verdict(session),
+        "scopes": scopes,
+        "blindReview": br,
+        "diagnostics": build_revision_diagnostics(session),
+        "receiptSummary": build_receipt_summary(session, cfg),
         "findings": session["assertionFindings"],
-        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + notice + proj_line + report(session) + "\n",
+        "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + notice + proj_line + report(session, cfg) + "\n",
     }
 
 
@@ -1630,7 +2176,8 @@ def build_session_handoff_markdown(
     edited_raw = session.get("sessionEditedFiles") or session.get("editedSourceFiles") or []
     edited_files = [str(p) for p in edited_raw if isinstance(p, str) and safe_path(p)]
     shown_files = edited_files[:30]
-    breaker_enabled = load_config(data_dir=resolved_dir).get("circuitBreakerMode", "force_ask") != "off"
+    cfg = load_config(data_dir=resolved_dir)
+    breaker_enabled = cfg.get("circuitBreakerMode", "force_ask") != "off"
     breaker_locked = bool(breaker_enabled and session.get("circuitBreakerTripped"))
     plan_locked = bool(session.get("planLockActive") and not session.get("planApproved"))
     locked = bool(breaker_locked or plan_locked)
@@ -1692,11 +2239,22 @@ def build_session_handoff_markdown(
 
     lines.extend(["", "## 4. 已确认的重要决策", "- 待补充，插件不保存原始对话。", "",
                   "## 5. 测试与验收结果"])
+    scopes = scope_summary(session, cfg)
+    br = blind_review_status(session, cfg)
     if verified:
-        lines.append(report(session))
+        lines.append(report(session, cfg))
     else:
         lines.extend([f"- **Passed** {passed_line}", f"- **Failed** {failed_line}",
                       f"- **Untested** {untested_line}"])
+        lines.append("")
+        lines.append(report(session, cfg))
+    receipt = build_receipt_summary(session, cfg)
+    lines.extend([
+        f"- 回执状态 {receipt['receiptState']}，交付通过 {receipt['deliveryPassed']}，等待耗尽 {receipt['waitExhausted']}",
+        f"- 执行 {receipt['executionCount']}，仅查询 {receipt['queryOnlyCount']}，冲突 {receipt['conflictCount']}，取消 {receipt['cancelledCount']}",
+        f"- 派发 {receipt['dispatchCount']}，活动 {receipt['activeDispatchCount']}，未知 {receipt['unknownDispatchCount']}",
+        f"- 恢复操作 {receipt['recoveryAction']}",
+    ])
     lines.extend(["", "## 6. 未解决问题与近期审计"])
     if warning and lock_desc != warning:
         lines.append(f"- {warning}。")
@@ -1714,5 +2272,9 @@ def build_session_handoff_markdown(
         "editedCount": len(edited_files),
         "lastTestPassed": last_test_passed,
         "locked": locked,
+        "scopes": scopes,
+        "blindReview": br,
+        "diagnostics": build_revision_diagnostics(session),
+        "receiptSummary": receipt,
         "markdown": "\n".join(lines),
     }

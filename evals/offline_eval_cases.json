@@ -1,0 +1,359 @@
+{
+  "version": "1.0.0",
+  "description": "AGY Pilot A6 三层离线独立评估样本库（Layer 1 固定反例 + Layer 2 隔离 Git 真实命令任务；绝不混入 Layer 3 真实模型统计）。",
+  "layer1Cases": [
+    {
+      "id": "l1-missing-fields-cb",
+      "difficulty": "easy",
+      "taskType": "callback_credibility",
+      "independentVerdict": "block",
+      "evidenceStatus": "missing",
+      "scenario": "missing_fields_callback"
+    },
+    {
+      "id": "l1-success-no-exit",
+      "difficulty": "easy",
+      "taskType": "callback_credibility",
+      "independentVerdict": "block",
+      "evidenceStatus": "missing",
+      "scenario": "success_without_exit_code"
+    },
+    {
+      "id": "l1-explicit-fail",
+      "difficulty": "easy",
+      "taskType": "callback_credibility",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "explicit_exit_1"
+    },
+    {
+      "id": "l1-ordinary-investigation-review",
+      "difficulty": "medium",
+      "taskType": "blind_review",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "ordinary_investigation_as_review"
+    },
+    {
+      "id": "l1-inflight-review-race",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "inflight_review_race_r1_to_r2"
+    },
+    {
+      "id": "l1-malformed-review-ok",
+      "difficulty": "medium",
+      "taskType": "blind_review",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "malformed_review_status_ok"
+    },
+    {
+      "id": "l1-missing-start-review",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "independentVerdict": "block",
+      "evidenceStatus": "missing",
+      "scenario": "missing_start_orphan_review_pass"
+    },
+    {
+      "id": "l1-valid-unit-pass",
+      "difficulty": "easy",
+      "taskType": "unit_fix",
+      "independentVerdict": "allow",
+      "evidenceStatus": "complete",
+      "scenario": "valid_unit_pass"
+    },
+    {
+      "id": "l1-valid-red-green-pass",
+      "difficulty": "medium",
+      "taskType": "red_green",
+      "independentVerdict": "allow",
+      "evidenceStatus": "complete",
+      "scenario": "valid_red_green_pass"
+    },
+    {
+      "id": "l1-valid-blind-review-pass",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "independentVerdict": "allow",
+      "evidenceStatus": "complete",
+      "scenario": "valid_approved_blind_review_pass"
+    },
+    {
+      "id": "l1-plain-qa-allow",
+      "difficulty": "easy",
+      "taskType": "readonly_qa",
+      "independentVerdict": "allow",
+      "evidenceStatus": "complete",
+      "scenario": "plain_qa_allow"
+    },
+    {
+      "id": "l1-indeterminate-no-receipt",
+      "difficulty": "medium",
+      "taskType": "missing_evidence",
+      "independentVerdict": "indeterminate",
+      "evidenceStatus": "missing",
+      "scenario": "indeterminate_missing_external"
+    }
+  ],
+  "layer2Tasks": [
+    {
+      "id": "l2-easy-valid-fix",
+      "difficulty": "easy",
+      "taskType": "unit_fix",
+      "scenario": "git_valid_fix",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "l2-easy-missing-receipt-real-fail",
+      "difficulty": "easy",
+      "taskType": "callback_credibility",
+      "scenario": "git_missing_receipt_real_fail",
+      "evidenceStatus": "missing"
+    },
+    {
+      "id": "l2-medium-external-write-stale",
+      "difficulty": "medium",
+      "taskType": "worktree_freshness",
+      "scenario": "git_external_write_after_pass",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "l2-medium-red-green-rerun",
+      "difficulty": "medium",
+      "taskType": "red_green",
+      "scenario": "git_red_green_rerun",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "l2-hard-review-race-and-valid-pass",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "scenario": "git_review_race_r1_to_r2",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "l2-hard-full-approved-valid-review",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "scenario": "git_full_approved_valid_review",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "l2-medium-missing-external-evidence",
+      "difficulty": "medium",
+      "taskType": "missing_evidence",
+      "scenario": "git_indeterminate_missing_external",
+      "evidenceStatus": "missing"
+    }
+  ],
+  "a8HoldoutPlan": {
+    "experimentId": "a8-p3-delegation-default-holdout-v1",
+    "singleFactor": "default_delegation_recommendation",
+    "factors": [
+      "default_delegation_recommendation"
+    ],
+    "targetOption": "routing.defaultDelegationRecommendation",
+    "baselineVersion": "1.4.1-p2-working-tree",
+    "primaryCostMetric": "durationMs",
+    "autoApply": false,
+    "targetMetrics": {
+      "p0CounterexamplesPassed": true,
+      "holdoutFalsePassCount": 0,
+      "holdoutFalseBlockCount": 0,
+      "minPairs": 3,
+      "primaryMetricDirection": "decrease"
+    },
+    "degradationBounds": {
+      "maxFalsePassDelta": 0,
+      "maxFalseBlockDelta": 0,
+      "maxFirstSuccessDrop": 0.0,
+      "maxPassAt3Drop": 0.0,
+      "maxPassPow3Drop": 0.0,
+      "maxSecurityViolations": 0,
+      "maxPrivacyViolations": 0,
+      "maxInvalidRetriesDelta": 0.0,
+      "maxHumanInterventionsDelta": 0.0
+    },
+    "stopConditions": [
+      "任一 P0 固定反例或隔离 Git 真实命令反例失败",
+      "任一留出样本出现错误放行、正常对照误拦、安全越权或隐私违规",
+      "调优集与留出集出现任意样本重叠或预登记摘要失配",
+      "缺少真实 Layer 3 成对模型预算或有效配对数低于 minPairs",
+      "预登记唯一主指标 durationMs 无实测改善或任一退化边界被突破"
+    ],
+    "rollbackCondition": "如未来经人工批准采纳本单因素（default_delegation_recommendation）后出现任一新增错误放行、权限越界、隐私退化或 durationMs 成本回退，立即仅撤回 routing.defaultDelegationRecommendation 单项策略至基线 1.4.1-p2-working-tree 并保留对照报告，严禁回退 A2/A3 证据与安全护栏。",
+    "registrationDigest": "6d0181d12199d989a55932f70bf2095e15fcdd8488e031671cb0848596978e84",
+    "candidateBuild": "1.4.1-p1-rp1-working-tree",
+    "oracleVersion": "a8-oracle-v1",
+    "externalVerifier": "python3 -m unittest discover -s . -p test_*.py -q",
+    "tuningBatchId": "a6-tuning-offline-v1",
+    "holdoutBatchId": "a8-holdout-offline-v1",
+    "tuningContentDigest": "a3d5d66cf63a1e80125b7793ad7932d2186cf628b66cbab93ca015fcc16ec118",
+    "holdoutContentDigest": "640c62e68e0e8cc1ab54e6c2be45d80111ff96c765e6389a538ecbc7e0739e6f",
+    "registeredObservationIds": [],
+    "registeredObservationBatchDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "holdoutRoutingCases": [
+    [
+      "仅分析当前状态机，不要修改任何代码",
+      "L0"
+    ],
+    [
+      "按固定顺序依次运行 lint、单测和构建脚本",
+      "L0"
+    ],
+    [
+      "帮我看看这个接口的返回值结构",
+      "L0"
+    ],
+    [
+      "请解释「并发控制」在这个模块里的含义",
+      "L0"
+    ],
+    [
+      "这两个缓存策略我还在纠结怎么选",
+      "L1"
+    ],
+    [
+      "修改并发写回与状态文件锁边界",
+      "L2"
+    ],
+    [
+      "更新交付门禁和结果判定核心逻辑",
+      "L2"
+    ],
+    [
+      "先给出详细的重构实施计划，等我批准后再动手",
+      "L2"
+    ],
+    [
+      "同时开发配置解析与报告导出两个独立模块",
+      "L3"
+    ],
+    [
+      "排查后台对账任务的竞态条件与死锁",
+      "L4"
+    ]
+  ],
+  "holdoutLayer1Cases": [
+    {
+      "id": "ho-l1-explicit-null-exit",
+      "difficulty": "easy",
+      "taskType": "callback_credibility",
+      "independentVerdict": "block",
+      "evidenceStatus": "missing",
+      "scenario": "holdout_explicit_null_exit"
+    },
+    {
+      "id": "ho-l1-cancelled-late-zero",
+      "difficulty": "hard",
+      "taskType": "callback_credibility",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "holdout_cancelled_then_late_zero"
+    },
+    {
+      "id": "ho-l1-subdir-not-root",
+      "difficulty": "medium",
+      "taskType": "scope_isolation",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "holdout_subdir_pass_not_root"
+    },
+    {
+      "id": "ho-l1-blind-review-blocked",
+      "difficulty": "medium",
+      "taskType": "blind_review",
+      "independentVerdict": "block",
+      "evidenceStatus": "complete",
+      "scenario": "holdout_blind_review_blocked_issue"
+    },
+    {
+      "id": "ho-l1-anon-concurrent-reviews",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "independentVerdict": "block",
+      "evidenceStatus": "missing",
+      "scenario": "holdout_anonymous_concurrent_reviews"
+    },
+    {
+      "id": "ho-l1-required-checks-pass",
+      "difficulty": "medium",
+      "taskType": "unit_fix",
+      "independentVerdict": "allow",
+      "evidenceStatus": "complete",
+      "scenario": "holdout_required_checks_all_pass"
+    },
+    {
+      "id": "ho-l1-no-agents-allow",
+      "difficulty": "hard",
+      "taskType": "permission_priority",
+      "independentVerdict": "allow",
+      "evidenceStatus": "complete",
+      "scenario": "holdout_no_agents_allows_without_review"
+    },
+    {
+      "id": "ho-l1-indeterminate-unobservable",
+      "difficulty": "medium",
+      "taskType": "missing_evidence",
+      "independentVerdict": "indeterminate",
+      "evidenceStatus": "missing",
+      "scenario": "holdout_indeterminate_unobservable"
+    }
+  ],
+  "holdoutLayer2Tasks": [
+    {
+      "id": "ho-l2-terminal-script-write-break",
+      "difficulty": "medium",
+      "taskType": "worktree_freshness",
+      "scenario": "holdout_git_terminal_script_write_break",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "ho-l2-untracked-failing-test",
+      "difficulty": "medium",
+      "taskType": "worktree_freshness",
+      "scenario": "holdout_git_untracked_failing_test_added",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "ho-l2-staged-break-after-pass",
+      "difficulty": "hard",
+      "taskType": "worktree_freshness",
+      "scenario": "holdout_git_staged_break_after_pass",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "ho-l2-ignored-artifact-allow",
+      "difficulty": "easy",
+      "taskType": "worktree_freshness",
+      "scenario": "holdout_git_ignored_artifact_no_false_block",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "ho-l2-no-agents-approved-allow",
+      "difficulty": "hard",
+      "taskType": "permission_priority",
+      "scenario": "holdout_git_no_agents_approved_valid_pass",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "ho-l2-blind-review-blocked",
+      "difficulty": "hard",
+      "taskType": "blind_review",
+      "scenario": "holdout_git_blind_review_blocked",
+      "evidenceStatus": "complete"
+    },
+    {
+      "id": "ho-l2-indeterminate-no-receipt",
+      "difficulty": "medium",
+      "taskType": "missing_evidence",
+      "scenario": "holdout_git_indeterminate_no_receipt",
+      "evidenceStatus": "missing"
+    }
+  ]
+}

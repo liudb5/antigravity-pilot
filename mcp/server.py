@@ -13,6 +13,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from core.diagnostics import build_revision_diagnostics  # noqa: E402
 from core.redaction import public_config  # noqa: E402
 from hooks.config import (  # noqa: E402
     LIST_OP_ACTIONS,
@@ -29,6 +30,7 @@ from hooks.privacy_scanner import read_plugin_version, run_privacy_audit  # noqa
 from hooks.session_meta import resolve_sessions_meta  # noqa: E402
 from hooks.state import (  # noqa: E402
     MAX_AUDIT_LINES,
+    build_receipt_summary,
     build_session_handoff_markdown,
     build_verification_report,
     clear_session_history,
@@ -120,6 +122,10 @@ class PilotMcpServer:
                     "updatedAt": s.get("updatedAt"),
                     "editedCount": len(s.get("sessionEditedFiles") or s.get("editedSourceFiles") or []),
                     "verification": s["verification"],
+                    "scopes": s["scopes"],
+                    "blindReview": s["blindReview"],
+                    "diagnostics": build_revision_diagnostics(s),
+                    "receiptSummary": build_receipt_summary(s, config),
                     "findings": s["assertionFindings"],
                     "revision": s["revision"],
                     "route": s["lastRoute"],

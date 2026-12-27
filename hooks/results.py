@@ -5,6 +5,7 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +19,13 @@ from hooks.transcript_tail import (
     has_failure_after_step,
     inspect_call_in_transcript,
     inspect_step_results_window,
+    is_safe_official_transcript_path,
+    is_trusted_transcript_against_anchors,
     lookup_evidence,
+    lookup_orphan_command_cancellation,
     lookup_planner_step_bounds,
     lookup_result,
+    lookup_settled_call_conflicts,
     lookup_step_call_id,
 )
 
@@ -98,6 +103,50 @@ def _has_check_evidence(session: dict[str, Any]) -> bool:
     return False
 
 
+def resolve_scope_anchor(session: dict[str, Any] | None, payload: dict[str, Any] | None) -> tuple[str, str]:
+    """无副作用推算会话执行目录锚点指纹与来源（供锁外预览与锁内落盘共享同一升格与锁定规则）。"""
+    existing = str(session.get("scopeAnchor") or "") if isinstance(session, dict) else ""
+    source = str(session.get("scopeAnchorSource") or "") if isinstance(session, dict) else ""
+    if not isinstance(payload, dict):
+        return existing, source
+    ws_paths = payload.get("workspacePaths")
+    ws_root = ""
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                ws_root = _norm_abs_dir(item)
+                if ws_root:
+                    break
+    if existing:
+        has_evidence = _has_check_evidence(session) if isinstance(session, dict) else False
+        if source == "cwd" and ws_root and not has_evidence:
+            return fingerprint(ws_root), "ws"
+        if source == "" and ws_root and not has_evidence:
+            # 旧版本会话只保存锚点指纹、未记录来源（可能来自首次子目录 cwd，也可能本来就是某工作区根）。
+            # 若旧指纹匹配任一当前根，保持原根并锁定为 "ws"；否则旧指纹只是子目录，尚无检查证据前统一升格为工作区根。
+            distinct_roots = (
+                {
+                    _norm_abs_dir(item)
+                    for item in ws_paths
+                    if isinstance(item, str) and item.strip() and _norm_abs_dir(item)
+                }
+                if isinstance(ws_paths, list)
+                else set()
+            )
+            root_fps = {fingerprint(r) for r in distinct_roots}
+            if existing in root_fps:
+                return existing, "ws"
+            if distinct_roots:
+                return fingerprint(ws_root), "ws"
+        return existing, source
+    if ws_root:
+        return fingerprint(ws_root), "ws"
+    cwd_norm = _norm_abs_dir(payload.get("cwd"))
+    if cwd_norm:
+        return fingerprint(cwd_norm), "cwd"
+    return "", ""
+
+
 def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None) -> bool:
     """初始化或按来源分级升级会话执行目录锚点指纹（仅存单向指纹，不存原始路径）。
 
@@ -108,46 +157,12 @@ def ensure_scope_anchor(session: dict[str, Any], payload: dict[str, Any] | None)
         return False
     existing = str(session.get("scopeAnchor") or "")
     source = str(session.get("scopeAnchorSource") or "")
-    ws_paths = payload.get("workspacePaths")
-    ws_root = ""
-    if isinstance(ws_paths, list):
-        for item in ws_paths:
-            if isinstance(item, str) and item.strip():
-                ws_root = _norm_abs_dir(item)
-                if ws_root:
-                    break
-    if existing:
-        has_evidence = _has_check_evidence(session)
-        if source == "cwd" and ws_root and not has_evidence:
-            session["scopeAnchor"] = fingerprint(ws_root)
-            session["scopeAnchorSource"] = "ws"
-            return True
-        if source == "" and ws_root and not has_evidence:
-            # 旧版本会话只保存锚点指纹、未记录来源（可能来自首次子目录 cwd，也可能本来就是某工作区根）。
-            # 若旧指纹匹配任一当前根，保持原根并锁定为 "ws"；否则旧指纹只是子目录，尚无检查证据前统一升格为工作区根。
-            distinct_roots = {
-                _norm_abs_dir(item) for item in ws_paths
-                if isinstance(item, str) and item.strip() and _norm_abs_dir(item)
-            } if isinstance(ws_paths, list) else set()
-            root_fps = {fingerprint(r) for r in distinct_roots}
-            if existing in root_fps:
-                session["scopeAnchorSource"] = "ws"
-                return True
-            if distinct_roots:
-                session["scopeAnchor"] = fingerprint(ws_root)
-                session["scopeAnchorSource"] = "ws"
-                return True
+    next_anchor, next_source = resolve_scope_anchor(session, payload)
+    if not next_anchor or (next_anchor == existing and next_source == source):
         return False
-    if ws_root:
-        session["scopeAnchor"] = fingerprint(ws_root)
-        session["scopeAnchorSource"] = "ws"
-        return True
-    cwd_norm = _norm_abs_dir(payload.get("cwd"))
-    if cwd_norm:
-        session["scopeAnchor"] = fingerprint(cwd_norm)
-        session["scopeAnchorSource"] = "cwd"
-        return True
-    return False
+    session["scopeAnchor"] = next_anchor
+    session["scopeAnchorSource"] = next_source
+    return True
 
 
 def _project_name_from_dir(norm_dir: str) -> str:
@@ -439,6 +454,37 @@ def resolve_command_targets(
         if joined and joined in required:
             open_key, open_label = _scoped(joined, init_tok)
             return open_key, open_label, [], all_parts, [joined], True
+        # 仅在项目根（无子目录切换且未偏离工作区锚点）被动识别与本地清单精确匹配的检查命令；
+        # 绝不拆链、绝不跨目录、绝不放宽 is_lock_safe_command 或任何执行权限。
+        final_tok = _dir_scope_token(cur_dir, cur_rel, opaque_dir, anchor_fp)
+        in_project_root = (
+            bool(anchor_fp)
+            and not init_tok
+            and not final_tok
+            and (not init_dir or fingerprint(init_dir) == anchor_fp)
+        )
+        if in_project_root:
+            exact_cmd = joined if len(all_parts) > 1 else all_parts[0]
+            exact_sem = verification.semantic_identity(exact_cmd) if len(all_parts) == 1 else ""
+            manifest_cmds = verification.delivery_manifest_commands(config)
+            matched_manifest = ""
+            for m_cmd in manifest_cmds:
+                if has_masked_exit_code(m_cmd):
+                    continue
+                if exact_cmd == m_cmd:
+                    matched_manifest = m_cmd
+                    break
+                if (
+                    exact_sem
+                    and len(all_parts) == 1
+                    and len(verification.split_chain(m_cmd)) == 1
+                    and verification.semantic_identity(m_cmd) == exact_sem
+                ):
+                    matched_manifest = m_cmd
+                    break
+            if matched_manifest:
+                open_key, open_label = _scoped(matched_manifest, "")
+                return open_key, open_label, [], all_parts, [matched_manifest], True
         return "", command_label(cmd), [], [], [], True
     if len(all_parts) > 1:
         open_cmd = " && ".join(all_parts)
@@ -448,14 +494,28 @@ def resolve_command_targets(
     return open_key, open_label, [], all_parts, members, True
 
 
-def command_scope(cmd: str, config: dict) -> tuple[list[str], list[str], bool]:
+def command_scope(
+    cmd: str,
+    config: dict,
+    *,
+    exec_dir: str = "",
+    anchor_fp: str = "",
+) -> tuple[list[str], list[str], bool]:
     """拆分命令的完整规范化执行范围（保留 cd 等前置/后置子命令）与其中可识别的检查成员。"""
-    _, _, _, scope, members, reliable = resolve_command_targets(cmd, config)
+    _, _, _, scope, members, reliable = resolve_command_targets(
+        cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
+    )
     return scope, members, reliable
 
 
-def check_parts(cmd: str, config: dict) -> tuple[list[str], bool]:
-    _, members, reliable = command_scope(cmd, config)
+def check_parts(
+    cmd: str,
+    config: dict,
+    *,
+    exec_dir: str = "",
+    anchor_fp: str = "",
+) -> tuple[list[str], bool]:
+    _, members, reliable = command_scope(cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp)
     return members, reliable
 
 
@@ -467,8 +527,31 @@ def host_status(payload: dict) -> str:
     return str(payload.get("status") or "").strip().upper()
 
 
+def _is_untrusted_tx_for_outcome(
+    path: Path | None,
+    tx_pos: dict[str, Any] | None,
+    *,
+    max_bytes: int = TAIL_READ_BYTES,
+) -> bool:
+    """在 outcome_with_step 读取日志证据前校验双官方名、symlink、替换 inode/缩小与读窗缺口。"""
+    if path is None:
+        return True
+    _, untrusted, _ = _check_tx_pos_integrity(
+        path,
+        tx_pos,
+        used_fallback=False,
+        base_max_bytes=max_bytes,
+    )
+    return untrusted
+
+
 def outcome_with_step(
-    payload: dict, path: Path | None, call_id: str, cmd: str = ""
+    payload: dict,
+    path: Path | None,
+    call_id: str,
+    cmd: str = "",
+    *,
+    tx_pos: dict[str, Any] | None = None,
 ) -> tuple[str, int | None, str, int | None]:
     """解析宿主回调结果，同时返回本次实际消耗的结果行步号供即时认领。"""
     state = host_status(payload)
@@ -482,7 +565,8 @@ def outcome_with_step(
         code = None
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     matched_step = step_int
-    if not error and code is None and path:
+    tx_trusted = bool(path and not _is_untrusted_tx_for_outcome(path, tx_pos))
+    if not error and code is None and tx_trusted and path is not None:
         # 仅在传入 stepIdx 时尝试用命令指纹对齐 PLANNER_RESPONSE 步号，避免未落盘时误中历史步骤
         lookup_hash = cmd_hash if step_int is not None else ""
         error, code, found_step = lookup_evidence(path, step_int, call_id, cmd_hash=lookup_hash)
@@ -501,19 +585,37 @@ def outcome_with_step(
         if code is None and match:
             code = int(match[1])
         return error, code, "failed", matched_step
+    if code is None:
+        return "", None, "unknown", matched_step
     if state in IN_PROGRESS or state in NOT_EXECUTED or (
-        state not in ("", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE") and code is None
-    ) or (
-        code is None and ((path and not payload.get("error")) or "exitCode" in payload or "exit_code" in payload)
+        state not in ("", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE")
     ):
         return "", None, "unknown", matched_step
+    # 直接回调声明通过（exitCode=0）时，若可定位可信同调用日志，必须核查日志是否已落盘矛盾失败或取消终态（明确失败优先）
+    if code == 0 and tx_trusted and path is not None and (call_id or step_int is not None):
+        lookup_hash = cmd_hash if step_int is not None else ""
+        tx_err, tx_code, tx_step = lookup_evidence(path, step_int, call_id, cmd_hash=lookup_hash)
+        if type(tx_step) is int and matched_step is None:
+            matched_step = tx_step
+        if failure_tracker.cancelled(tx_err) or (
+            tx_err and tx_err.startswith("Tool not executed")
+        ):
+            return tx_err, None, "unknown", matched_step
+        if tx_err or (tx_code is not None and tx_code != 0):
+            fail_err = tx_err or f"exit status {tx_code}"
+            fail_code = tx_code
+            if fail_code is None:
+                m_tx = re.search(r"(?:exit status|exited with code|exit code)\s+(-?\d+)", fail_err, re.I)
+                if m_tx:
+                    fail_code = int(m_tx[1])
+            return fail_err, fail_code, "failed", matched_step
     return "", code, "passed", matched_step
 
 
 def outcome(
     payload: dict, path: Path | None, call_id: str, cmd: str = ""
 ) -> tuple[str, int | None, str]:
-    """Host success without a log is valid for legacy synchronous PostToolUse."""
+    """解析宿主回调结果：缺少明确退出码 0 时一律返回 unknown，不再默认通过。"""
     error, code, status, _ = outcome_with_step(payload, path, call_id, cmd)
     return error, code, status
 
@@ -577,6 +679,17 @@ def _find_pending_identity(
     return None
 
 
+def _pending_identity_unverified(session: dict, key: str, call_id: str = "") -> bool:
+    """检查待对账队列中匹配调用身份的条目是否带有 unverifiedLaunch 标记（任一命中即保守返回 True）。"""
+    for it in session.get("pendingReconciles") or []:
+        if not isinstance(it, dict):
+            continue
+        if (key and _item_event_key(it) == key) or (call_id and str(it.get("callId") or "") == call_id):
+            if it.get("unverifiedLaunch") is True:
+                return True
+    return False
+
+
 def has_open_call(session: dict, event_key: str, call_id: str = "") -> bool:
     """判断给定调用是否已在开放检查身份表、待对账队列或溢出淘汰记录中。"""
     if not event_key and not call_id:
@@ -587,6 +700,33 @@ def has_open_call(session: dict, event_key: str, call_id: str = "") -> bool:
         if event_key in (session.get("evictedCalls") or []):
             return True
     return _find_pending_identity(session, event_key, call_id) is not None
+
+
+def has_preregistered_open_call(session: dict, event_key: str, call_id: str = "") -> bool:
+    """判断给定检查调用是否具备来自 PreToolUse（非 unverifiedRev/unverifiedLaunch）的真实预登记启动序号。"""
+    if not event_key and not call_id:
+        return False
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict):
+            if info.get("unverifiedRev") is True or info.get("unverifiedLaunch") is True:
+                return False
+            for it in session.get("pendingReconciles") or ():
+                if not isinstance(it, dict):
+                    continue
+                if (_item_event_key(it) == event_key) or (call_id and str(it.get("callId") or "") == call_id):
+                    if it.get("unverifiedLaunch") is True:
+                        return False
+            return True
+    matched_pending = False
+    for it in session.get("pendingReconciles") or ():
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (call_id and str(it.get("callId") or "") == call_id):
+            if it.get("unverifiedLaunch") is True:
+                return False
+            matched_pending = True
+    return matched_pending
 
 
 def has_plain_call(session: dict, event_key: str, *, call_id: str = "") -> bool:
@@ -701,6 +841,159 @@ def lookup_open_from_anon(session: dict, event_key: str, call_id: str = "") -> b
         if isinstance(info, dict) and (info.get("fromAnon") is True or info.get("anon") is True):
             return True
     return False
+
+
+def lookup_open_start_tree(session: dict, event_key: str, call_id: str = "") -> dict[str, Any] | None:
+    """还原已登记在途检查调用启动时记录的工作树脱敏摘要。"""
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict) and isinstance(info.get("startTree"), dict) and info["startTree"]:
+            return dict(info["startTree"])
+    for it in session.get("pendingReconciles") or ():
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            if isinstance(it.get("startTree"), dict) and it["startTree"]:
+                return dict(it["startTree"])
+    return None
+
+
+def lookup_open_plan_binding(session: dict, event_key: str, call_id: str = "") -> tuple[bool, str]:
+    """区分「启动时已显式绑定（含空串无计划）」与「未知未记录」的 planId。"""
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict) and (info.get("planBound") is True or (isinstance(info.get("planId"), str) and info["planId"].strip())):
+            return True, str(info.get("planId") or "").strip()[:32]
+    for it in session.get("pendingReconciles") or ():
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            if it.get("planBound") is True or (isinstance(it.get("planId"), str) and it["planId"].strip()):
+                return True, str(it.get("planId") or "").strip()[:32]
+    return False, ""
+
+
+def lookup_open_plan_id(session: dict, event_key: str, call_id: str = "") -> str:
+    """还原已登记在途检查调用启动时绑定的 planId（避免运行中切换计划污染旧执行归属）。"""
+    bound, plan_id = lookup_open_plan_binding(session, event_key, call_id)
+    return plan_id if bound else ""
+
+
+def lookup_open_build_identity(session: dict, event_key: str, call_id: str = "") -> dict[str, Any] | None:
+    """还原已登记在途检查调用启动时绑定的 buildIdentity（避免跨同版本升级误归因给新构建）。"""
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict) and isinstance(info.get("buildIdentity"), dict) and info["buildIdentity"]:
+            return dict(info["buildIdentity"])
+    for it in session.get("pendingReconciles") or ():
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            if isinstance(it.get("buildIdentity"), dict) and it["buildIdentity"]:
+                return dict(it["buildIdentity"])
+    return None
+
+
+def lookup_open_tx_pos(session: dict, event_key: str, call_id: str = "") -> dict[str, int] | None:
+    """还原已登记在途调用（检查或普通命令）启动时记录的 transcript 位置快照。"""
+    if event_key:
+        info = _calls(session).get(event_key)
+        if isinstance(info, dict) and isinstance(info.get("txPos"), dict) and info["txPos"]:
+            return dict(info["txPos"])
+        p_info = _plain_order(session).get(event_key)
+        if isinstance(p_info, dict) and isinstance(p_info.get("txPos"), dict) and p_info["txPos"]:
+            return dict(p_info["txPos"])
+    for it in session.get("pendingReconciles") or ():
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            if isinstance(it.get("txPos"), dict) and it["txPos"]:
+                return dict(it["txPos"])
+    for it in _plain_queue(session):
+        if not isinstance(it, dict):
+            continue
+        if (event_key and _item_event_key(it) == event_key) or (
+            call_id and str(it.get("callId") or "") == call_id
+        ):
+            if isinstance(it.get("txPos"), dict) and it["txPos"]:
+                return dict(it["txPos"])
+    return None
+
+
+def lookup_settled_tx_pos(session: dict | None, event_key: str) -> dict[str, int] | None:
+    """读取已结算调用记录中保留的启动 transcript 位置快照。"""
+    if not isinstance(session, dict) or not event_key:
+        return None
+    hit = (session.get("settledCalls") or {}).get(event_key)
+    if isinstance(hit, dict) and isinstance(hit.get("txPos"), dict):
+        clean = _clean_local_tx_pos(hit["txPos"])
+        return clean or None
+    return None
+
+
+def collect_tx_anchors(
+    session: dict | None,
+    *,
+    steps: set[int] | tuple[int, ...] = (),
+    cmd_hash: str = "",
+    check_key: str = "",
+    event_key: str = "",
+    current_rev_only: bool = False,
+) -> list[dict[str, int]]:
+    """收集会话中匹配的可用本地 transcript 位置锚点（去重且仅保留合法非负整型字段）。"""
+    if not isinstance(session, dict):
+        return []
+    cur_rev = session.get("revision")
+    step_set = {s for s in steps if type(s) is int}
+    has_filter = bool(step_set or cmd_hash or check_key or event_key)
+    out: list[dict[str, int]] = []
+    seen: set[tuple[tuple[str, int], ...]] = set()
+
+    def _add(raw_pos: Any) -> None:
+        clean = _clean_local_tx_pos(raw_pos)
+        if not clean:
+            return
+        sig = tuple(sorted(clean.items()))
+        if sig not in seen:
+            seen.add(sig)
+            out.append(clean)
+
+    def _match(rec: dict[str, Any], rec_ek: str = "", key_field: str = "key", rev_field: str = "rev") -> bool:
+        if current_rev_only and type(cur_rev) is int and rec.get(rev_field) != cur_rev:
+            return False
+        if not has_filter:
+            return True
+        if event_key and rec_ek == event_key:
+            return True
+        if check_key and str(rec.get(key_field) or "") == check_key:
+            return True
+        if cmd_hash and str(rec.get("cmdHash") or "") == cmd_hash:
+            return True
+        if step_set and type(rec.get("step")) is int and rec["step"] in step_set:
+            return True
+        return False
+
+    for ek, info in _calls(session).items():
+        if isinstance(info, dict) and _match(info, rec_ek=str(ek), key_field="ckey", rev_field="rev"):
+            _add(info.get("txPos"))
+    for it in session.get("pendingReconciles") or ():
+        if isinstance(it, dict) and _match(it, rec_ek=_item_event_key(it), key_field="key", rev_field="revision"):
+            _add(it.get("txPos"))
+    for it in _plain_queue(session):
+        if isinstance(it, dict) and _match(it, rec_ek=_item_event_key(it), key_field="key", rev_field="rev"):
+            _add(it.get("txPos"))
+    for ek, info in (session.get("settledCalls") or {}).items():
+        if isinstance(info, dict) and _match(info, rec_ek=str(ek), key_field="key", rev_field="rev"):
+            _add(info.get("txPos"))
+    return out
 
 
 def lookup_open_start_step(session: dict, event_key: str, call_id: str = "") -> int | None:
@@ -1332,6 +1625,15 @@ def mark_open_call_unverified_rev(session: dict, event_key: str) -> None:
         info["unverifiedRev"] = True
 
 
+def mark_open_call_unverified_launch(session: dict, event_key: str) -> None:
+    """将缺少 PreToolUse 启动记录的在途检查在 calls 台账中持久化标记为 unverifiedLaunch，防队列淘汰后丢失。"""
+    if not event_key:
+        return
+    info = _calls(session).get(event_key)
+    if isinstance(info, dict):
+        info["unverifiedLaunch"] = True
+
+
 def _consume_matching_anonymous_open_call(
     session: dict,
     *,
@@ -1468,6 +1770,11 @@ def begin_key(
     cmd_hash: str = "",
     dir_fp: str = "",
     has_id: bool = True,
+    start_tree: dict[str, Any] | None = None,
+    plan_id: str = "",
+    plan_bound: bool = False,
+    build_identity: dict[str, Any] | None = None,
+    tx_pos: dict[str, Any] | None = None,
 ) -> bool:
     """以脱敏事件键登记启动中检查调用的源码版本、执行序号与启动锁定的脱敏检查目标。"""
     if not key:
@@ -1491,6 +1798,25 @@ def begin_key(
             entry["dirFp"] = str(dir_fp)[:64]
         if not has_id:
             entry["anon"] = True
+        if isinstance(start_tree, dict) and start_tree:
+            entry["startTree"] = dict(start_tree)
+        if plan_bound or plan_id:
+            entry["planId"] = str(plan_id)[:32]
+            entry["planBound"] = True
+        if isinstance(build_identity, dict) and build_identity:
+            from core.execution_receipt import sanitize_build_identity  # noqa: PLC0415
+
+            clean_bi = sanitize_build_identity(build_identity)
+            if clean_bi:
+                entry["buildIdentity"] = clean_bi
+        if isinstance(tx_pos, dict) and tx_pos:
+            clean_tp = {
+                k: int(tx_pos[k])
+                for k in ("fileDev", "fileIno", "fileSize", "offset")
+                if type(tx_pos.get(k)) is int and tx_pos[k] >= 0
+            }
+            if clean_tp:
+                entry["txPos"] = clean_tp
         calls[key] = entry
     else:
         _attach_call_target(calls[key], check_key, member_keys, label, member_pairs)
@@ -1500,6 +1826,25 @@ def begin_key(
             calls[key]["cmdHash"] = str(cmd_hash)[:64]
         if dir_fp and not calls[key].get("dirFp"):
             calls[key]["dirFp"] = str(dir_fp)[:64]
+        if isinstance(start_tree, dict) and start_tree and not calls[key].get("startTree"):
+            calls[key]["startTree"] = dict(start_tree)
+        if (plan_bound or plan_id) and calls[key].get("planBound") is not True and not calls[key].get("planId"):
+            calls[key]["planId"] = str(plan_id)[:32]
+            calls[key]["planBound"] = True
+        if isinstance(build_identity, dict) and build_identity and not calls[key].get("buildIdentity"):
+            from core.execution_receipt import sanitize_build_identity  # noqa: PLC0415
+
+            clean_bi = sanitize_build_identity(build_identity)
+            if clean_bi:
+                calls[key]["buildIdentity"] = clean_bi
+        if isinstance(tx_pos, dict) and tx_pos and not calls[key].get("txPos"):
+            clean_tp = {
+                k: int(tx_pos[k])
+                for k in ("fileDev", "fileIno", "fileSize", "offset")
+                if type(tx_pos.get(k)) is int and tx_pos[k] >= 0
+            }
+            if clean_tp:
+                calls[key]["txPos"] = clean_tp
     return True
 
 
@@ -1743,6 +2088,8 @@ def call_identity(
 
     info = calls.get(key)
     if isinstance(info, dict) and type(info.get("rev")) is int and type(info.get("seq")) is int:
+        if _pending_identity_unverified(session, key, call_id):
+            info["unverifiedLaunch"] = True
         _attach_call_target(info, check_key, member_keys, label, member_pairs)
         _fill_meta(info)
         return info["rev"], info["seq"]
@@ -1755,6 +2102,8 @@ def call_identity(
             pending[key] = rev
         _evict_call_slot(session, calls, track_eviction=True)
         entry: dict[str, Any] = {"rev": rev, "seq": seq}
+        if _pending_identity_unverified(session, key, call_id):
+            entry["unverifiedLaunch"] = True
         _attach_call_target(entry, check_key, member_keys, label, member_pairs)
         _fill_meta(entry)
         calls[key] = entry
@@ -2293,6 +2642,114 @@ def _settled_victim(session: dict, settled: dict[str, Any]) -> str:
     return next(iter(settled))
 
 
+def _tag_settled_unverified_and_step(
+    session: dict,
+    *,
+    seq: int,
+    sub: int = 0,
+    event_key: str = "",
+    check_keys: list[str] | tuple[str, ...] = (),
+    step: int | None = None,
+    start_step: int | None = None,
+    unverified_launch: bool = False,
+) -> None:
+    """将启动归属标记（unverifiedLaunch）与步号元数据同步写入刚落盘的 checks 与 evidenceLog，防伪到达序抑制取消暂停。"""
+    if type(seq) is not int or seq <= 0:
+        return
+    eff_sub = sub if (type(sub) is int and sub > 0) else 0
+    ord_key = verification.seq_key(seq, eff_sub)
+    if check_keys:
+        checks = session.get("checks")
+        if isinstance(checks, dict):
+            seen: set[str] = set()
+            for ck in check_keys:
+                if not ck or ck in seen:
+                    continue
+                seen.add(ck)
+                entry = checks.get(ck)
+                if not isinstance(entry, dict) or verification.rec_seq_key(entry) != ord_key:
+                    continue
+                if unverified_launch:
+                    entry["unverifiedLaunch"] = True
+                else:
+                    entry.pop("unverifiedLaunch", None)
+                if type(step) is int:
+                    entry["step"] = step
+                else:
+                    entry.pop("step", None)
+                if type(start_step) is int:
+                    entry["startStep"] = start_step
+                else:
+                    entry.pop("startStep", None)
+    if unverified_launch:
+        ev_log = session.get("evidenceLog")
+        if isinstance(ev_log, list):
+            for rec in reversed(ev_log):
+                if not isinstance(rec, dict) or verification.rec_seq_key(rec) != ord_key:
+                    continue
+                if event_key and rec.get("ekey") and rec.get("ekey") != event_key:
+                    continue
+                rec["unverifiedLaunch"] = True
+
+
+def _clean_local_tx_pos(raw: Any) -> dict[str, int]:
+    """仅保留合法非负整数 transcript 位置基线字段，供逐项完整性校验使用。"""
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        k: raw[k]
+        for k in ("fileDev", "fileIno", "fileSize", "offset")
+        if type(raw.get(k)) is int and raw[k] >= 0
+    }
+
+
+_UNTRUSTED_TX_REASONS = frozenset(
+    {
+        "missing_path",
+        "unofficial_name",
+        "symlink_rejected",
+        "not_regular_file",
+        "missing_file",
+        "io_error",
+        "transcript_replaced",
+        "transcript_window_gap",
+    }
+)
+
+
+def _check_tx_pos_integrity(
+    path: Path,
+    raw_tx_pos: Any,
+    *,
+    used_fallback: bool = False,
+    base_max_bytes: int,
+) -> tuple[dict[str, Any], bool, str]:
+    """按单条记录启动 txPos 及本次真实读取窗口核验 transcript 完整性（绝不凭允许上限放宽）。"""
+    from hooks.transcript_tail import inspect_transcript_integrity as _inspect_tx  # noqa: PLC0415
+
+    tx_pos = raw_tx_pos if isinstance(raw_tx_pos, dict) else {}
+    prev_dev = tx_pos.get("fileDev") if type(tx_pos.get("fileDev")) is int else None
+    prev_ino = tx_pos.get("fileIno") if type(tx_pos.get("fileIno")) is int else None
+    prev_size = tx_pos.get("fileSize") if type(tx_pos.get("fileSize")) is int else None
+    prev_off = tx_pos.get("offset") if type(tx_pos.get("offset")) is int else None
+    eff_limit = FALLBACK_TAIL_READ_BYTES if used_fallback else base_max_bytes
+    integ = _inspect_tx(
+        path,
+        prev_dev=prev_dev,
+        prev_ino=prev_ino,
+        prev_size=prev_size,
+        prev_offset=prev_off,
+        max_bytes=eff_limit,
+    )
+    reason = str(integ.get("reason") or "")
+    untrusted = bool(
+        integ.get("replaced") is True
+        or integ.get("gap") is True
+        or reason in _UNTRUSTED_TX_REASONS
+    )
+    return integ, untrusted, reason
+
+
 def remember_settled(
     session: dict,
     event_key: str,
@@ -2310,6 +2767,8 @@ def remember_settled(
     from_anon: bool | None = False,
     dir_fp: str = "",
     cmd_hash: str = "",
+    unverified_launch: bool = False,
+    tx_pos: dict[str, Any] | None = None,
 ) -> None:
     """登记已结算检查调用的脱敏结论摘要与检查键，供跨回合冲突终态回调撤销或改判（普通非检查命令不占用摘要表）。"""
     if not event_key or not check_key:
@@ -2339,6 +2798,11 @@ def remember_settled(
         item["dirFp"] = str(dir_fp)[:64]
     if cmd_hash:
         item["cmdHash"] = str(cmd_hash)[:64]
+    if unverified_launch:
+        item["unverifiedLaunch"] = True
+    clean_tp = _clean_local_tx_pos(tx_pos)
+    if clean_tp:
+        item["txPos"] = clean_tp
     settled[event_key] = item
 
 
@@ -2413,6 +2877,13 @@ def _classify_later_check_failures(
     - 返回 None：日志缺失、窗口未覆盖到 step，或前后均存在无法归属的未知失败行（真歧义，调用方须保守降级）。
     """
     if not transcript_path or type(step) is not int or not check_key:
+        return None
+    fb_anchors = collect_tx_anchors(session, check_key=check_key, steps={step}) or collect_tx_anchors(
+        session, current_rev_only=True
+    )
+    if not is_trusted_transcript_against_anchors(
+        transcript_path, fb_anchors, require_window_coverage=True
+    ):
         return None
     saw_anchor, truncated_head, rows = inspect_step_results_window(transcript_path, step)
     if not saw_anchor:
@@ -2589,7 +3060,16 @@ def lookup_conflict_target(
         return None
     # 2. 省略 callId 时先从 transcript 对应步号结果行精确还原 tool_call_id，彻底避免旧会话升级受无关失败干扰
     if not has_call_id and type(step) is int and transcript_path:
-        row_cid = lookup_step_call_id(transcript_path, step)
+        cf_anchors = collect_tx_anchors(session, steps={step}, check_key=check_key) or collect_tx_anchors(
+            session, current_rev_only=True
+        )
+        row_cid = (
+            lookup_step_call_id(transcript_path, step)
+            if is_trusted_transcript_against_anchors(
+                transcript_path, cf_anchors, require_window_coverage=True
+            )
+            else ""
+        )
         if row_cid:
             row_ekey = fingerprint(row_cid)
             hit = lookup_settled_call(session, row_ekey)
@@ -2768,7 +3248,16 @@ def lookup_plain_by_step(
                 out["anon"] = True
             return out
     if not has_call_id and not anon_only and transcript_path:
-        row_cid = lookup_step_call_id(transcript_path, step)
+        pl_anchors = collect_tx_anchors(session, steps={step}, cmd_hash=cmd_hash) or collect_tx_anchors(
+            session, current_rev_only=True
+        )
+        row_cid = (
+            lookup_step_call_id(transcript_path, step)
+            if is_trusted_transcript_against_anchors(
+                transcript_path, pl_anchors, require_window_coverage=True
+            )
+            else ""
+        )
         if row_cid:
             row_ekey = fingerprint(row_cid)
             hit = lookup_settled_call(session, row_ekey)
@@ -2923,6 +3412,7 @@ def override_settled_failure(
     has_call_id: bool = True,
     exec_dir: str = "",
     anchor_fp: str = "",
+    update_failures: bool = True,
 ) -> None:
     """已认证通过的调用收到冲突明确失败回调时，在证据账本改写为失败并重算组合键、成员键及所属回合熔断。"""
     revision, seq = settled["rev"], settled["seq"]
@@ -2938,12 +3428,13 @@ def override_settled_failure(
         s for s in (start_step, settled.get("startStep"), planner_step) if type(s) is int
     ]
     eff_start_step = min(start_cands) if start_cands else None
-    cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
+    cmd_hash = (fingerprint(cmd.strip()) if cmd and cmd.strip() else "") or str(settled.get("cmdHash") or "")
     dir_fp = dir_fingerprint(exec_dir) or str(settled.get("dirFp") or "")
     raw_from_anon = settled.get("fromAnon")
     from_anon: bool | None = raw_from_anon if type(raw_from_anon) is bool else None
     if type(eff_step) is int:
         verification.remember_claim(session, eff_step)
+    settled_unverified = bool(settled.get("unverifiedLaunch") or settled.get("unverifiedRev"))
     remember_settled(
         session,
         event_key,
@@ -2960,6 +3451,8 @@ def override_settled_failure(
         from_anon=from_anon,
         dir_fp=dir_fp,
         cmd_hash=cmd_hash,
+        unverified_launch=settled_unverified,
+        tx_pos=settled.get("txPos"),
     )
     touch_recent_call(session, event_key)
     remember_cancelled_call(
@@ -3001,6 +3494,8 @@ def override_settled_failure(
             from_anon=from_anon,
             dir_fp=dir_fp,
             cmd_hash=cmd_hash,
+            unverified_launch=settled_unverified,
+            tx_pos=settled.get("txPos"),
         )
     if check_key:
         verification.apply_settled_failure(
@@ -3018,7 +3513,17 @@ def override_settled_failure(
             config=config,
             anon=not has_call_id,
         )
-    if check_key or not readonly:
+        _tag_settled_unverified_and_step(
+            session,
+            seq=seq,
+            sub=sub,
+            event_key=event_key,
+            check_keys=[check_key, *member_keys],
+            step=eff_step,
+            start_step=eff_start_step,
+            unverified_launch=settled_unverified,
+        )
+    if update_failures and (check_key or not readonly):
         dirty = bool(
             session.get("dirtySinceLastTest")
             or session.get("turnSourceEdited")
@@ -3044,6 +3549,7 @@ def override_settled_failure(
             anon=not has_call_id,
             dir_fp=dir_fp,
             verified_start_step=eff_start_step,
+            unverified_launch=settled_unverified,
         )
 
 
@@ -3066,10 +3572,12 @@ def register_plain_call(
     step: int | None = None,
     cmd_hash: str = "",
     has_id: bool = True,
+    tx_pos: dict[str, Any] | None = None,
 ) -> bool:
     """在 PreToolUse 阶段为非只读普通命令提前分配执行序号 seq，独立于 calls 与检查表防同批乱序误熔断。"""
     if not event_key:
         return False
+    clean_tp = _clean_local_tx_pos(tx_pos)
     order = _plain_order(session)
     if event_key in order:
         changed = False
@@ -3078,6 +3586,10 @@ def register_plain_call(
             changed = True
         if cmd_hash and not order[event_key].get("cmdHash"):
             order[event_key]["cmdHash"] = str(cmd_hash)[:64]
+            changed = True
+        # 重复 PreToolUse 绝不覆盖或 rebase 已记录的启动 txPos
+        if clean_tp and not order[event_key].get("txPos"):
+            order[event_key]["txPos"] = clean_tp
             changed = True
         return changed
     if len(order) >= MAX_PLAIN_CALL_ORDER:
@@ -3093,6 +3605,8 @@ def register_plain_call(
         ent["cmdHash"] = str(cmd_hash)[:64]
     if not has_id:
         ent["anon"] = True
+    if clean_tp:
+        ent["txPos"] = clean_tp
     order[event_key] = ent
     return True
 
@@ -3174,10 +3688,13 @@ def enqueue_plain_pending(
     event_key: str = "",
     dirty: bool = False,
     cmd_hash: str = "",
+    unverified_launch: bool = False,
+    tx_pos: dict[str, Any] | None = None,
 ) -> None:
     """登记结果未确认的非只读普通命令（须具备精确 step 或 callId），独立于检查队列静默 FIFO 淘汰。"""
     if type(step) is not int and not call_id:
         return
+    clean_tp = _clean_local_tx_pos(tx_pos)
     eff_start = start_step if type(start_step) is int else (step if type(step) is int else None)
     queue = _plain_queue(session)
     for item in queue:
@@ -3190,6 +3707,10 @@ def enqueue_plain_pending(
                 item["eventKey"] = str(event_key)[:64]
             if cmd_hash and not item.get("cmdHash"):
                 item["cmdHash"] = str(cmd_hash)[:64]
+            if unverified_launch and item.get("unverifiedLaunch") is not True:
+                item["unverifiedLaunch"] = True
+            if clean_tp and not item.get("txPos"):
+                item["txPos"] = clean_tp
             return
     entry: dict[str, Any] = {
         "seq": seq,
@@ -3207,6 +3728,10 @@ def enqueue_plain_pending(
         entry["eventKey"] = str(event_key)[:64]
     if cmd_hash:
         entry["cmdHash"] = str(cmd_hash)[:64]
+    if unverified_launch:
+        entry["unverifiedLaunch"] = True
+    if clean_tp:
+        entry["txPos"] = clean_tp
     queue.append(entry)
     if len(queue) > MAX_PENDING_PLAIN:
         del queue[:-MAX_PENDING_PLAIN]
@@ -3227,6 +3752,15 @@ def _item_event_key(item: dict[str, Any]) -> str:
             return fingerprint(f"{step}:run_command:{cmd_hash}")
         return fingerprint(f"{step}:run_command")
     return ""
+
+
+def _is_session_dirty(session: dict) -> bool:
+    """判断会话当前是否存在未验证的源码改动脏标记。"""
+    return bool(
+        session.get("dirtySinceLastTest")
+        or session.get("turnSourceEdited")
+        or session.get("editedSourceFiles")
+    )
 
 
 def finish_command(
@@ -3257,6 +3791,15 @@ def finish_command(
     fallback_label: str = "",
     fallback_member_pairs: list[list[str]] | None = None,
     unverified_launch: bool = False,
+    evidence_source: str = "",
+    is_in_progress: bool = False,
+    start_tree: dict[str, Any] | None = None,
+    tree: dict[str, Any] | None = None,
+    reason: str = "",
+    plan_id: str = "",
+    plan_bound: bool = False,
+    build_identity: dict[str, Any] | None = None,
+    tx_pos: dict[str, Any] | None = None,
 ) -> None:
     open_key, open_label, member_pairs, scope, parts, reliable = resolve_command_targets(
         cmd, config, exec_dir=exec_dir, anchor_fp=anchor_fp
@@ -3286,6 +3829,9 @@ def finish_command(
         if type(used_step) is int:
             verification.remember_claim(session, used_step)
     effective_status = status if reliable or error else "unknown"
+    # 防御性兜底：任何绕过 outcome_with_step 的调用若无明确退出码 0，绝不得记为 passed
+    if effective_status == "passed" and code != 0:
+        effective_status = "unknown"
     open_members = [m[0] for m in member_pairs]
     # 无命令参数的明确失败终态：按登记的检查目标直接结算并清理待对账队列，防止迟到成功日志翻盘；
     # 无参数的成功终态绝不直接认证通过，保持保守。
@@ -3315,6 +3861,8 @@ def finish_command(
                 anon=is_anon,
                 from_anon=from_anon,
                 dir_fp=dir_fp,
+                unverified_launch=unverified_launch,
+                tx_pos=tx_pos,
             )
         verification.apply_settled_failure(
             session,
@@ -3328,6 +3876,16 @@ def finish_command(
             result_step=used_step,
             config=config,
             anon=is_anon,
+        )
+        _tag_settled_unverified_and_step(
+            session,
+            seq=seq,
+            sub=eff_sub,
+            event_key=event_key,
+            check_keys=[open_key, *open_members],
+            step=used_step,
+            start_step=start_step,
+            unverified_launch=unverified_launch,
         )
     else:
         if effective_status in ("passed", "failed") and event_key:
@@ -3347,6 +3905,8 @@ def finish_command(
                 from_anon=from_anon,
                 dir_fp=dir_fp,
                 cmd_hash=cmd_hash,
+                unverified_launch=unverified_launch,
+                tx_pos=tx_pos,
             )
         if parts:
             verification.record(
@@ -3373,15 +3933,34 @@ def finish_command(
                 anon=is_anon,
                 dir_fp=dir_fp,
                 unverified_launch=unverified_launch,
+                source=evidence_source,
+                start_tree=start_tree,
+                tree=tree,
+                reason=reason,
+                plan_id=plan_id,
+                plan_bound=plan_bound,
+                build_identity=build_identity,
+                tx_pos=tx_pos,
+            )
+            _tag_settled_unverified_and_step(
+                session,
+                seq=seq,
+                sub=eff_sub,
+                event_key=event_key,
+                check_keys=[open_key, *open_members],
+                step=used_step,
+                start_step=start_step,
+                unverified_launch=unverified_launch,
             )
     is_test_outcome = bool(parts) or settled_via_fallback
+    if is_test_outcome:
+        if effective_status == "failed" or bool(error):
+            verification.bump_evidence_stat(session, "confirmedFail")
+        elif effective_status == "unknown" and reliable and not is_in_progress:
+            verification.bump_evidence_stat(session, "missingReceipt")
     if error and (is_test_outcome or not readonly):
         label = open_label if is_test_outcome else command_label(cmd)
-        dirty = bool(
-            session.get("dirtySinceLastTest")
-            or session.get("turnSourceEdited")
-            or session.get("editedSourceFiles")
-        )
+        dirty = _is_session_dirty(session)
         account_outcome(
             session,
             config,
@@ -3401,8 +3980,9 @@ def finish_command(
             cmd_hash=cmd_hash,
             anon=is_anon,
             dir_fp=dir_fp,
+            unverified_launch=unverified_launch,
         )
-    elif not error and reliable and status == "passed" and not readonly:
+    elif not error and reliable and effective_status == "passed" and not readonly:
         label = open_label if parts else command_label(cmd)
         account_outcome(
             session,
@@ -3422,6 +4002,7 @@ def finish_command(
             cmd_hash=cmd_hash,
             anon=is_anon,
             dir_fp=dir_fp,
+            unverified_launch=unverified_launch,
         )
     elif (
         not parts
@@ -3432,11 +4013,7 @@ def finish_command(
         and status == "unknown"
         and (type(used_step) is int or bool(call_id))
     ):
-        dirty = bool(
-            session.get("dirtySinceLastTest")
-            or session.get("turnSourceEdited")
-            or session.get("editedSourceFiles")
-        )
+        dirty = _is_session_dirty(session)
         enqueue_plain_pending(
             session,
             seq=seq,
@@ -3448,6 +4025,8 @@ def finish_command(
             event_key=event_key,
             dirty=dirty,
             cmd_hash=cmd_hash,
+            unverified_launch=unverified_launch,
+            tx_pos=tx_pos,
         )
 
 
@@ -3971,6 +4550,7 @@ def account_outcome(
     anon: bool = False,
     dir_fp: str = "",
     verified_start_step: int | None = None,
+    unverified_launch: bool = False,
 ) -> None:
     """即时结果与延迟回填共用的失败/通过统计入口。
 
@@ -4007,6 +4587,8 @@ def account_outcome(
         entry["anon"] = True
     if dir_fp:
         entry["dirFp"] = str(dir_fp)[:64]
+    if unverified_launch:
+        entry["unverifiedLaunch"] = True
 
     # 跨回合分账：凡已在历史桶中存在原记录，或严格早于已确认边界（turnStartStep / turnStartSeq）的结果，
     # 均精准归属原历史桶独立计算，绝不跨轮混账或一单两记。
@@ -4114,202 +4696,716 @@ def is_prior_turn_activity(
     return False
 
 
-def reconcile_pending(
+def _lookup_evidence_with_fallback(
+    path: Path,
+    own_step: int | None,
+    call_id: str,
+    *,
+    allow_fallback_tail: bool,
+    lookup_kw: dict[str, Any],
+) -> tuple[str, int | None, int | None, bool]:
+    """按默认 256KB 尾窗查找证据；未命中或仅命中 code=0 且大日志允许时再以 1MB 尾窗排查更早失败/取消。"""
+    err, code, matched = lookup_evidence(path, own_step, call_id, **lookup_kw)
+    used_fallback = False
+    if allow_fallback_tail and (not err and code is None):
+        fb_err, fb_code, fb_matched = lookup_evidence(
+            path, own_step, call_id, max_bytes=FALLBACK_TAIL_READ_BYTES, **lookup_kw
+        )
+        if fb_err or fb_code is not None or (matched is None and type(fb_matched) is int):
+            err, code, matched = fb_err, fb_code, fb_matched
+            used_fallback = True
+    elif allow_fallback_tail and not err and code == 0:
+        # 256KiB 主窗仅命中成功退出码时仍扫 1MiB 兜底窗，防止更早的明确失败或取消终态被遮蔽
+        fb_err, fb_code, fb_matched = lookup_evidence(
+            path, own_step, call_id, max_bytes=FALLBACK_TAIL_READ_BYTES, **lookup_kw
+        )
+        if fb_err or (fb_code is not None and fb_code != 0):
+            err, code, matched = fb_err, fb_code, fb_matched
+            used_fallback = True
+    return err, code, matched, used_fallback
+
+
+def _lookup_call_planner_step(
+    path: Path,
+    call_id: str,
+    *,
+    used_fallback: bool,
+    allow_fallback_tail: bool,
+    tail_cache: dict[int, tuple[str, bool] | None],
+    tx_pos: dict[str, Any] | None = None,
+) -> int | None:
+    """按精确 call_id 反查其规划步号（必要时校验 1MB 兜底窗完整性后再扩窗）。"""
+    if not call_id:
+        return None
+    inspect_bytes = FALLBACK_TAIL_READ_BYTES if used_fallback else TAIL_READ_BYTES
+    c_info = inspect_call_in_transcript(path, call_id, max_bytes=inspect_bytes, tail_cache=tail_cache)
+    if c_info.get("plannerStep") is None and allow_fallback_tail and inspect_bytes < FALLBACK_TAIL_READ_BYTES:
+        _, fb_untrusted, _ = _check_tx_pos_integrity(
+            path,
+            tx_pos,
+            used_fallback=True,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        if not fb_untrusted:
+            c_info = inspect_call_in_transcript(
+                path, call_id, max_bytes=FALLBACK_TAIL_READ_BYTES, tail_cache=tail_cache
+            )
+    pstep = c_info.get("plannerStep")
+    return pstep if type(pstep) is int else None
+
+
+def _has_newer_active_check_in_queue(session: dict, queue: list[dict[str, Any]], cancel_seq: int | None) -> bool:
+    """判断待对账检查队列中是否已有严格晚于当前取消项发起的当轮在途检查（排除 unverifiedLaunch 伪序号）。"""
+    if type(cancel_seq) is not int or cancel_seq <= 0:
+        return False
+    for other in queue:
+        if not isinstance(other, dict):
+            continue
+        if other.get("unverifiedLaunch") is True:
+            continue
+        other_seq = other.get("seq")
+        if type(other_seq) is not int or other_seq <= cancel_seq:
+            continue
+        other_step = other.get("step") if type(other.get("step")) is int else None
+        other_start = other.get("startStep") if type(other.get("startStep")) is int else other_step
+        if not is_prior_turn_activity(session, step=other_step, start_step=other_start, seq=other_seq):
+            return True
+    return False
+
+
+def _has_newer_active_check_in_session(
+    session: dict,
+    queue: list[dict[str, Any]],
+    cancel_seq: int | None,
+    *,
+    exclude_ekey: str = "",
+) -> bool:
+    """判断会话中是否存在严格晚于当前取消项发起的当轮在途或已结算检查（防止旧取消误暂停更晚重试）。"""
+    if type(cancel_seq) is not int or cancel_seq <= 0:
+        return False
+    if _has_newer_active_check_in_queue(session, queue, cancel_seq):
+        return True
+    cancelled_set = {str(x) for x in (session.get("cancelledCalls") or ()) if isinstance(x, str) and x}
+    unverified_ekeys: set[str] = set()
+    unverified_ords: set[tuple[int, int]] = set()
+    for other in queue:
+        if isinstance(other, dict) and other.get("unverifiedLaunch") is True:
+            o_ek = _item_event_key(other)
+            if o_ek:
+                unverified_ekeys.add(o_ek)
+            if type(other.get("seq")) is int and other["seq"] > 0:
+                unverified_ords.add(verification.rec_seq_key(other))
+    for ek, info in _calls(session).items():
+        if not isinstance(info, dict):
+            continue
+        if info.get("unverifiedLaunch") is True or info.get("unverifiedRev") is True:
+            unverified_ekeys.add(ek)
+            if type(info.get("seq")) is int and info["seq"] > 0:
+                unverified_ords.add(verification.rec_seq_key(info))
+            continue
+        if ek == exclude_ekey or ek in cancelled_set:
+            continue
+        other_seq = info.get("seq")
+        if type(other_seq) is not int or other_seq <= cancel_seq:
+            continue
+        other_step = info.get("step") if type(info.get("step")) is int else None
+        other_start = info.get("startStep") if type(info.get("startStep")) is int else other_step
+        if not is_prior_turn_activity(session, step=other_step, start_step=other_start, seq=other_seq):
+            return True
+    settled = session.get("settledCalls")
+    if isinstance(settled, dict):
+        for ek, info in settled.items():
+            if not isinstance(info, dict):
+                continue
+            if info.get("unverifiedLaunch") is True or info.get("unverifiedRev") is True:
+                unverified_ekeys.add(ek)
+                if type(info.get("seq")) is int and info["seq"] > 0:
+                    unverified_ords.add(verification.rec_seq_key(info))
+                continue
+            if ek == exclude_ekey or ek in cancelled_set:
+                continue
+            other_seq = info.get("seq")
+            if type(other_seq) is not int or other_seq <= cancel_seq:
+                continue
+            other_step = info.get("step") if type(info.get("step")) is int else None
+            other_start = info.get("startStep") if type(info.get("startStep")) is int else other_step
+            if not is_prior_turn_activity(session, step=other_step, start_step=other_start, seq=other_seq):
+                return True
+    for rec in session.get("evidenceLog") or ():
+        if not isinstance(rec, dict) or rec.get("cancelled") is True or rec.get("unverifiedLaunch") is True:
+            continue
+        r_ek = str(rec.get("ekey") or "")
+        if r_ek and (r_ek == exclude_ekey or r_ek in cancelled_set or r_ek in unverified_ekeys):
+            continue
+        if verification.rec_seq_key(rec) in unverified_ords:
+            continue
+        other_seq = rec.get("seq")
+        if type(other_seq) is not int or other_seq <= cancel_seq:
+            continue
+        other_step = rec.get("step") if type(rec.get("step")) is int else None
+        if not is_prior_turn_activity(session, step=other_step, start_step=other_step, seq=other_seq):
+            return True
+    for rec in session.get("outcomeLog") or ():
+        if not isinstance(rec, dict) or rec.get("test") is not True or rec.get("unverifiedLaunch") is True:
+            continue
+        r_ek = str(rec.get("ekey") or "")
+        if r_ek and (r_ek == exclude_ekey or r_ek in cancelled_set or r_ek in unverified_ekeys):
+            continue
+        if verification.rec_seq_key(rec) in unverified_ords:
+            continue
+        other_seq = rec.get("seq")
+        if type(other_seq) is not int or other_seq <= cancel_seq:
+            continue
+        other_step = rec.get("step") if type(rec.get("step")) is int else None
+        other_start = rec.get("startStep") if type(rec.get("startStep")) is int else other_step
+        if not is_prior_turn_activity(session, step=other_step, start_step=other_start, seq=other_seq):
+            return True
+    checks = session.get("checks")
+    if isinstance(checks, dict):
+        for entry in checks.values():
+            if not isinstance(entry, dict) or entry.get("status") not in ("passed", "failed"):
+                continue
+            if entry.get("unverifiedLaunch") is True or verification.rec_seq_key(entry) in unverified_ords:
+                continue
+            other_seq = entry.get("seq")
+            if type(other_seq) is not int or other_seq <= cancel_seq:
+                continue
+            other_step = entry.get("step") if type(entry.get("step")) is int else None
+            other_start = entry.get("startStep") if type(entry.get("startStep")) is int else other_step
+            if not is_prior_turn_activity(session, step=other_step, start_step=other_start, seq=other_seq):
+                return True
+    return False
+
+
+def _orphan_open_check_keys(session: dict) -> list[str]:
+    """返回仅 PreToolUse 登记（在 calls 中且不在 pendingReconciles 中）且具备严格步号与命令指纹的孤立检查键列表。"""
+    calls = _calls(session)
+    if not calls:
+        return []
+    queued_ekeys = {
+        _item_event_key(it)
+        for it in (session.get("pendingReconciles") or ())
+        if isinstance(it, dict)
+    }
+    candidates: list[tuple[tuple[int, int], str]] = []
+    for ek, info in calls.items():
+        if not isinstance(ek, str) or not ek or ek in queued_ekeys or not isinstance(info, dict):
+            continue
+        if info.get("unverifiedRev") is True or info.get("unverifiedLaunch") is True:
+            continue
+        rev, seq, step = info.get("rev"), info.get("seq"), info.get("step")
+        cmd_hash = info.get("cmdHash")
+        if (
+            type(rev) is not int or rev < 0
+            or type(seq) is not int or seq <= 0
+            or type(step) is not int or step < 0
+            or not isinstance(cmd_hash, str) or not cmd_hash
+        ):
+            continue
+        sub = int(info.get("sub") or 0)
+        candidates.append(((seq, sub), ek))
+    candidates.sort(key=lambda pair: pair[0])
+    return [ek for _, ek in candidates]
+
+
+def _reconcile_orphan_cancelled_calls(
     session: dict,
     config: dict | None,
-    path: Path | None,
+    path: Path,
     *,
-    update_failures: bool = True,
+    orphan_keys: list[str],
+    allow_fallback_tail: bool,
+    tail_cache: dict[int, tuple[str, bool] | None],
+    update_failures: bool,
 ) -> bool:
-    """按调用执行顺序逐条用已落盘的 transcript.jsonl 结算待对账调用。
-
-    每条结算出的结果都按即时路径的语义更新失败计数并判定熔断，
-    使集中回填与逐次回填得到相同的计数与熔断结论。
-    """
-    has_checks = verification.has_pending_checks(session)
-    has_plain = bool(update_failures and session.get("pendingPlainOutcomes"))
-    if not path or (not has_checks and not has_plain):
+    """精确退休已收到权威取消回执的 PreToolUse-only 孤立检查调用（零 pass/fail 记账、幂等、跨修订且不误伤在途重试）。"""
+    if not orphan_keys:
         return False
-    try:
-        allow_fallback_tail = path.is_file() and path.stat().st_size > TAIL_READ_BYTES
-    except OSError:
-        allow_fallback_tail = False
-    # 单次对账周期内按窗口字节数缓存尾块，兼顾大日志 1MB 兜底一致性与 I/O 性能
-    tail_cache: dict[int, tuple[str, bool] | None] = {}
+    calls = _calls(session)
+    step_counts: dict[int, int] = {}
+    for info in calls.values():
+        if isinstance(info, dict) and type(info.get("step")) is int:
+            step_counts[info["step"]] = step_counts.get(info["step"], 0) + 1
+    claimed = verification.claimed_steps(session)
+    queued_steps = {
+        it["step"]
+        for it in (session.get("pendingReconciles") or ())
+        if isinstance(it, dict) and type(it.get("step")) is int
+    }
     changed = False
-    if has_checks:
-        queue = session["pendingReconciles"]
-        # 已认领的结果行：历史已结算调用的步号 + 仍在队列中绑定了步号的调用
-        claimed = verification.claimed_steps(session)
-        for item in sorted(list(queue), key=verification.rec_seq_key):
-            if item not in queue:
-                continue
-            own_step = item.get("step")
-            orig_start_step = (
-                item.get("startStep")
-                if type(item.get("startStep")) is int
-                else (own_step if type(own_step) is int else None)
-            )
-            item_cid = str(item.get("callId") or "").strip()
-            lookup_kw = dict(
-                cmd_hash=str(item.get("cmdHash") or ""),
-                min_step=item.get("minStep"),
-                launch_floor=item.get("launchFloor"),
-                max_planner_step=verification.planner_ceiling(
-                    session, item["revision"], item.get("launchFloor")
-                ),
-                exclude_steps=claimed - {own_step},
+    for ek in orphan_keys:
+        info = calls.get(ek)
+        if not isinstance(info, dict):
+            continue
+        step = info.get("step")
+        rev = info.get("rev")
+        seq = info.get("seq")
+        cmd_hash = str(info.get("cmdHash") or "")
+        if type(step) is not int or step < 0 or type(rev) is not int or type(seq) is not int or not cmd_hash:
+            continue
+        if step_counts.get(step, 0) > 1 or step in claimed or step in queued_steps:
+            continue
+        is_anon = info.get("anon") is True
+        dir_fp = str(info.get("dirFp") or "")
+        tx_pos = info.get("txPos") if isinstance(info.get("txPos"), dict) else {}
+        prev_dev = tx_pos.get("fileDev") if type(tx_pos.get("fileDev")) is int else None
+        prev_ino = tx_pos.get("fileIno") if type(tx_pos.get("fileIno")) is int else None
+        prev_size = tx_pos.get("fileSize") if type(tx_pos.get("fileSize")) is int else None
+        prev_off = tx_pos.get("offset") if type(tx_pos.get("offset")) is int else None
+        _, prim_untrusted, _ = _check_tx_pos_integrity(
+            path,
+            tx_pos,
+            used_fallback=False,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        cancelled, p_step, matched_target = (
+            (False, None, False)
+            if prim_untrusted
+            else lookup_orphan_command_cancellation(
+                path,
+                event_key=ek,
+                step=step,
+                cmd_hash=cmd_hash,
+                is_anon=is_anon,
+                dir_fp=dir_fp,
+                dir_fp_resolver=dir_fingerprint,
+                max_bytes=TAIL_READ_BYTES,
                 tail_cache=tail_cache,
+                prev_dev=prev_dev,
+                prev_ino=prev_ino,
+                prev_size=prev_size,
+                prev_offset=prev_off,
             )
-            err, code, matched = lookup_evidence(path, own_step, item_cid, **lookup_kw)
-            used_fallback = False
-            # 长会话中在途调用结果行滚出 256KB 默认尾读窗时，按需以 1MB 兜底尾读一次
-            if not err and code is None and allow_fallback_tail:
-                fb_err, fb_code, fb_matched = lookup_evidence(
-                    path, own_step, item_cid, max_bytes=FALLBACK_TAIL_READ_BYTES, **lookup_kw
+        )
+        # 大日志即使末尾 256KB 已命中取消，仍须扩窗至 1MB 排查同 step DONE/冲突回执（且先校验 1MB 窗口完整性）
+        if (cancelled or not matched_target) and allow_fallback_tail:
+            _, fb_untrusted, _ = _check_tx_pos_integrity(
+                path,
+                tx_pos,
+                used_fallback=True,
+                base_max_bytes=TAIL_READ_BYTES,
+            )
+            if fb_untrusted:
+                cancelled = False
+            else:
+                cancelled, p_step, _ = lookup_orphan_command_cancellation(
+                    path,
+                    event_key=ek,
+                    step=step,
+                    cmd_hash=cmd_hash,
+                    is_anon=is_anon,
+                    dir_fp=dir_fp,
+                    dir_fp_resolver=dir_fingerprint,
+                    max_bytes=FALLBACK_TAIL_READ_BYTES,
+                    tail_cache=tail_cache,
+                    prev_dev=prev_dev,
+                    prev_ino=prev_ino,
+                    prev_size=prev_size,
+                    prev_offset=prev_off,
                 )
-                if fb_err or fb_code is not None or (matched is None and type(fb_matched) is int):
-                    err, code, matched = fb_err, fb_code, fb_matched
-                    used_fallback = True
-            if type(matched) is int:
-                # 命中结果行（哪怕仍在 RUNNING）即绑定并认领，同时保留原始启动步号防跨轮越界误判
-                if orig_start_step is not None and type(item.get("startStep")) is not int:
-                    item["startStep"] = orig_start_step
-                    changed = True
-                if matched != own_step:
-                    item["step"] = matched
-                    changed = True
-                claimed.add(matched)
-            item_pstep: int | None = None
-            if item_cid:
-                inspect_bytes = FALLBACK_TAIL_READ_BYTES if used_fallback else TAIL_READ_BYTES
-                c_info = inspect_call_in_transcript(
-                    path, item_cid, max_bytes=inspect_bytes, tail_cache=tail_cache
+        if not cancelled:
+            continue
+        # PreToolUse-only 孤立调用从未产生 PostToolUse unknown 占位或证据记录，
+        # 仅精准移出 calls/pendingChecks 并登记取消指纹，绝不调用 cancel_pending_call 重算或剥离既有/更晚成功证据元数据。
+        verification.remember_claim(session, step)
+        claimed.add(step)
+        close_call(session, ek)
+        remember_cancelled_call(
+            session,
+            ek,
+            has_id=not is_anon,
+            is_check=True,
+            step=step,
+            planner_step=p_step,
+            cmd_hash=cmd_hash,
+            dir_fp=dir_fp,
+        )
+        eff_start = p_step if type(p_step) is int else step
+        if (
+            update_failures
+            and not is_prior_turn_activity(session, step=step, start_step=eff_start, seq=seq)
+            and not _has_newer_active_check_in_session(
+                session, session.get("pendingReconciles") or [], seq, exclude_ekey=ek
+            )
+        ):
+            mark_pause_retries(session, step=step, planner_step=p_step, seq=seq)
+        changed = True
+    return changed
+
+
+def has_newer_cancel_than(session: dict, *, step: int | None = None) -> bool:
+    """判断会话取消记录中是否存在步号严格晚于当前新执行命令的取消项，防止迟到回调误清更晚无关取消。"""
+    if type(step) is not int:
+        return False
+    for ce in session.get("cancelledEntries") or ():
+        if not isinstance(ce, dict):
+            continue
+        ce_step = ce.get("step")
+        ce_pstep = ce.get("plannerStep")
+        if (type(ce_step) is int and ce_step > step) or (type(ce_pstep) is int and ce_pstep > step):
+            return True
+    return False
+
+
+def mark_pause_retries(
+    session: dict,
+    *,
+    step: int | None = None,
+    planner_step: int | None = None,
+    seq: int | None = None,
+) -> None:
+    """置位 pauseRetries 并同步记录取消水位（步号与调用序号），防止更早命令迟到终态误清暂停。"""
+    session["pauseRetries"] = True
+    step_cands = [s for s in (step, planner_step) if type(s) is int and s >= 0]
+    if step_cands:
+        max_step = max(step_cands)
+        cur_step = session.get("pauseRetriesStep")
+        session["pauseRetriesStep"] = max(cur_step, max_step) if type(cur_step) is int else max_step
+    cur_seq = int(session.get("pauseRetriesSeq") or 0)
+    cand_seq = seq if (type(seq) is int and seq > 0) else int(session.get("checkSeq") or 0)
+    if cand_seq > cur_seq:
+        session["pauseRetriesSeq"] = cand_seq
+
+
+def clear_pause_retries(session: dict) -> None:
+    """清除 pauseRetries 及其取消水位。"""
+    session["pauseRetries"] = False
+    session["pauseRetriesStep"] = None
+    session["pauseRetriesSeq"] = 0
+
+
+def should_clear_pause_retries(
+    session: dict,
+    *,
+    tool_name: str,
+    step: int | None = None,
+    start_step: int | None = None,
+    seq: int | None = None,
+) -> bool:
+    """判断本次工具活动是否属于取消之后新启动的当轮动作，仅在确认新启动时才允许解除 pauseRetries。"""
+    if not session.get("pauseRetries"):
+        return False
+    if is_prior_turn_activity(session, step=step, start_step=start_step, seq=seq):
+        return False
+    pause_seq = int(session.get("pauseRetriesSeq") or 0)
+    if tool_name == "run_command" and pause_seq > 0 and type(seq) is int and seq > 0:
+        # 具备来自 PreToolUse/预登记记录的单调调用序号时以真实事件序为准：取消前发起的迟到命令必满足 seq <= pause_seq，
+        # 取消后新启动的命令必满足 seq > pause_seq（避免被无 Pre 乱序高步号如 stepIdx=99 永久锁住暂停）。
+        return seq > pause_seq
+    anchor_step = start_step if type(start_step) is int else (step if type(step) is int else None)
+    if type(anchor_step) is int and has_newer_cancel_than(session, step=anchor_step):
+        return False
+    if type(step) is int and has_newer_cancel_than(session, step=step):
+        return False
+    pause_step = session.get("pauseRetriesStep")
+    if tool_name == "run_command" and not (type(seq) is int and seq > 0):
+        # 无有效预登记启动序号（含 None/0/负数/布尔）的 run_command 回落严格步号校验：
+        # 仅当取消水位步号与当前启动步号均为整数且严格晚于取消水位时才允许解除暂停。
+        return type(pause_step) is int and type(anchor_step) is int and anchor_step > pause_step
+    if type(pause_step) is int and type(anchor_step) is int and anchor_step <= pause_step:
+        return False
+    return True
+
+
+def _cancel_pending_check_item(
+    session: dict,
+    config: dict | None,
+    queue: list[dict[str, Any]],
+    item: dict[str, Any],
+    *,
+    ev_key: str,
+    has_id: bool,
+    step: int | None,
+    planner_step: int | None,
+    eff_start_step: int | None,
+    update_failures: bool,
+) -> None:
+    """将已取消/被拦截的待对账检查项统一移出队列、登记取消记录并撤销占位。"""
+    queue.remove(item)
+    verification.remember_claim(session, step)
+    close_call(session, ev_key)
+    remember_cancelled_call(
+        session,
+        ev_key,
+        has_id=has_id,
+        is_check=True,
+        step=step,
+        planner_step=planner_step,
+        cmd_hash=str(item.get("cmdHash") or ""),
+        dir_fp=str(item.get("dirFp") or ""),
+    )
+    verification.cancel_pending_call(
+        session,
+        check_key=str(item.get("key") or ""),
+        member_keys=[m[0] for m in (item.get("members") or [])],
+        revision=item["revision"],
+        seq=item["seq"],
+        sub=int(item.get("sub") or 0),
+        config=config,
+    )
+    if (
+        update_failures
+        and not is_prior_turn_activity(
+            session, step=step, start_step=eff_start_step, seq=item.get("seq")
+        )
+        and not _has_newer_active_check_in_session(session, queue, item.get("seq"), exclude_ekey=ev_key)
+    ):
+        mark_pause_retries(session, step=step, planner_step=planner_step, seq=item.get("seq"))
+
+
+def _cancel_pending_plain_item(
+    session: dict,
+    plain_queue: list[dict[str, Any]],
+    item: dict[str, Any],
+    *,
+    ev_key: str,
+    has_id: bool,
+    step: int | None,
+    planner_step: int | None,
+    eff_start_step: int | None,
+) -> None:
+    """将已取消的普通待对账命令统一移出队列、登记取消记录并按当轮归属暂停重试。"""
+    plain_queue.remove(item)
+    if ev_key:
+        touch_recent_call(session, ev_key)
+        remember_cancelled_call(
+            session,
+            ev_key,
+            has_id=has_id,
+            is_check=False,
+            step=step,
+            planner_step=planner_step,
+            cmd_hash=str(item.get("cmdHash") or ""),
+        )
+    if (
+        not is_prior_turn_activity(session, step=step, start_step=eff_start_step, seq=item.get("seq"))
+        and not _has_newer_active_check_in_session(
+            session, session.get("pendingReconciles") or [], item.get("seq"), exclude_ekey=ev_key
+        )
+    ):
+        mark_pause_retries(session, step=step, planner_step=planner_step, seq=item.get("seq"))
+
+
+def _reconcile_check_queue(
+    session: dict,
+    config: dict | None,
+    path: Path,
+    *,
+    allow_fallback_tail: bool,
+    tail_cache: dict[int, tuple[str, bool] | None],
+    update_failures: bool,
+    workspace_dir: str | Path | None = None,
+    plugin_root: Path | None = None,
+) -> bool:
+    """按执行序逐条结算待对账检查项（含无起点版本回溯、取消阻断与结果记账）。"""
+    changed = False
+    queue = session["pendingReconciles"]
+    # 跟踪本次对账中由旧项取消新置位的 pauseRetries 最高序号，防止同轮更晚的真实重跑被旧取消误放行
+    paused_by_cancel_seq: int | None = None
+    # 已认领的结果行：历史已结算调用的步号 + 仍在队列中绑定了步号的调用
+    claimed = verification.claimed_steps(session)
+    for item in sorted(list(queue), key=verification.rec_seq_key):
+        if item not in queue:
+            continue
+        own_step = item.get("step")
+        orig_start_step = (
+            item.get("startStep")
+            if type(item.get("startStep")) is int
+            else (own_step if type(own_step) is int else None)
+        )
+        item_cid = str(item.get("callId") or "").strip()
+        lookup_kw = dict(
+            cmd_hash=str(item.get("cmdHash") or ""),
+            min_step=item.get("minStep"),
+            launch_floor=item.get("launchFloor"),
+            max_planner_step=verification.planner_ceiling(
+                session, item["revision"], item.get("launchFloor")
+            ),
+            exclude_steps=claimed - {own_step},
+            tail_cache=tail_cache,
+        )
+        _tx_pos = item.get("txPos") if isinstance(item.get("txPos"), dict) else {}
+        _prev_dev = _tx_pos.get("fileDev") if type(_tx_pos.get("fileDev")) is int else None
+        _prev_ino = _tx_pos.get("fileIno") if type(_tx_pos.get("fileIno")) is int else None
+        _prev_size = _tx_pos.get("fileSize") if type(_tx_pos.get("fileSize")) is int else None
+        _prev_off = _tx_pos.get("offset") if type(_tx_pos.get("offset")) is int else None
+        # 在执行任何证据读取、步号认领、rebind_pending_revision、取消退休或 pauseRetries 置位之前，
+        # 先按本项启动 txPos 核验主读窗完整性（纯 window_gap 且可安全扩窗时再按 1MiB 兜底窗复核）
+        _tx_integ_pre, _tx_untrusted_pre, _tx_reason_pre = _check_tx_pos_integrity(
+            path,
+            _tx_pos,
+            used_fallback=False,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        _item_allow_fb = bool(allow_fallback_tail)
+        _pre_fb_ok = False
+        if _tx_untrusted_pre:
+            _can_fb_pre = (
+                _item_allow_fb
+                and _tx_reason_pre == "transcript_window_gap"
+                and _tx_integ_pre.get("replaced") is not True
+            )
+            if _can_fb_pre:
+                _, _tx_untrusted_fb, _ = _check_tx_pos_integrity(
+                    path,
+                    _tx_pos,
+                    used_fallback=True,
+                    base_max_bytes=TAIL_READ_BYTES,
                 )
-                if c_info.get("plannerStep") is None and allow_fallback_tail and inspect_bytes < FALLBACK_TAIL_READ_BYTES:
-                    c_info = inspect_call_in_transcript(
-                        path, item_cid, max_bytes=FALLBACK_TAIL_READ_BYTES, tail_cache=tail_cache
-                    )
-                if type(c_info.get("plannerStep")) is int:
-                    item_pstep = c_info["plannerStep"]
-            start_cands = [s for s in (orig_start_step, item_pstep) if type(s) is int]
-            eff_start_step = min(start_cands) if start_cands else None
-            # 若入队时缺乏 PreToolUse 启动记录且原本无步号，找回真实规划/结果步号后向下修正所属源码版本并从账本恢复原版本状态
-            rebound_from_anon = False
-            if item.get("unverifiedLaunch") and own_step is None:
-                rev_cands = [s for s in (eff_start_step, matched) if type(s) is int]
-                if rev_cands:
-                    old_item_rev = item["revision"]
-                    old_item_seq = item["seq"]
-                    old_item_sub = int(item.get("sub") or 0)
-                    matched_anon = _consume_matching_anonymous_open_call(
-                        session,
-                        steps=set(rev_cands),
-                        cmd_hash=str(item.get("cmdHash") or ""),
-                        dir_fp=str(item.get("dirFp") or ""),
-                        exclude_ekey=_item_event_key(item),
-                    )
-                    inferred_rev = verification.revision_for_step(session, min(rev_cands))
-                    new_item_seq = old_item_seq
-                    new_item_sub = old_item_sub
-                    if isinstance(matched_anon, dict) and type(matched_anon.get("rev")) is int:
-                        if matched_anon["rev"] < inferred_rev:
-                            inferred_rev = matched_anon["rev"]
-                        if matched_anon["rev"] < old_item_rev and type(matched_anon.get("seq")) is int:
-                            new_item_seq = matched_anon["seq"]
-                            new_item_sub = int(matched_anon.get("sub") or 0)
-                        rebound_from_anon = True
-                    if inferred_rev < old_item_rev:
-                        item["revision"] = inferred_rev
-                        item["seq"] = new_item_seq
-                        if new_item_sub > 0:
-                            item["sub"] = new_item_sub
-                        else:
-                            item.pop("sub", None)
-                        ev_rebind = _item_event_key(item)
-                        if ev_rebind:
-                            c_ent = _calls(session).get(ev_rebind)
-                            if isinstance(c_ent, dict):
-                                c_ent["rev"] = inferred_rev
-                                c_ent["seq"] = new_item_seq
-                                if new_item_sub > 0:
-                                    c_ent["sub"] = new_item_sub
-                                else:
-                                    c_ent.pop("sub", None)
-                                if rebound_from_anon:
-                                    c_ent["fromAnon"] = True
-                            if ev_rebind in (session.get("pendingChecks") or {}):
-                                session["pendingChecks"][ev_rebind] = inferred_rev
-                        verification.rebind_pending_revision(
-                            session,
-                            check_key=str(item.get("key") or ""),
-                            member_keys=[m[0] for m in (item.get("members") or [])],
-                            old_rev=old_item_rev,
-                            old_seq=old_item_seq,
-                            old_sub=old_item_sub,
-                            new_rev=inferred_rev,
-                            new_seq=new_item_seq,
-                            new_sub=new_item_sub,
-                            event_key=ev_rebind,
-                            call_id=item_cid,
-                            config=config,
-                        )
-                        changed = True
-            if failure_tracker.cancelled(err):
-                queue.remove(item)
-                verification.remember_claim(session, item.get("step"))
-                ev_key = _item_event_key(item)
-                close_call(session, ev_key)
-                remember_cancelled_call(
+                _pre_fb_ok = not _tx_untrusted_fb
+            if not _pre_fb_ok:
+                # 不可信日志（非官方名/symlink/替换 inode/缩小/无法覆盖缺口）：
+                # 绝对禁止打开或解析该文件，也不得修改 step/startStep/revision、写入 claimedSteps、
+                # 退休 pendingReconciles/calls 或触碰 pauseRetries。
+                # Stop 路径的 unknown 诊断与 queryOnly 独立回执由 record_untrusted_pending_check_diagnostics
+                # 仅基于可信启动元数据落盘。
+                continue
+        err, code, matched, used_fallback = _lookup_evidence_with_fallback(
+            path, own_step, item_cid, allow_fallback_tail=_item_allow_fb, lookup_kw=lookup_kw
+        )
+        # 若实际动用了 1MiB 兜底窗，再次核验兜底窗完整性（杜绝主窗放行但扩窗读入未覆盖/已替换内容）
+        if used_fallback:
+            _, _tx_untrusted_used_fb, _ = _check_tx_pos_integrity(
+                path,
+                _tx_pos,
+                used_fallback=True,
+                base_max_bytes=TAIL_READ_BYTES,
+            )
+            if _tx_untrusted_used_fb:
+                continue
+        if type(matched) is int:
+            # 命中结果行（哪怕仍在 RUNNING）即绑定并认领，同时保留原始启动步号防跨轮越界误判
+            if orig_start_step is not None and type(item.get("startStep")) is not int:
+                item["startStep"] = orig_start_step
+                changed = True
+            if matched != own_step:
+                item["step"] = matched
+                changed = True
+            claimed.add(matched)
+        item_pstep = _lookup_call_planner_step(
+            path,
+            item_cid,
+            used_fallback=used_fallback,
+            allow_fallback_tail=allow_fallback_tail,
+            tail_cache=tail_cache,
+            tx_pos=_tx_pos,
+        )
+        start_cands = [s for s in (orig_start_step, item_pstep) if type(s) is int]
+        eff_start_step = min(start_cands) if start_cands else None
+        # 若入队时缺乏 PreToolUse 启动记录且原本无步号，找回真实规划/结果步号后向下修正所属源码版本并从账本恢复原版本状态
+        rebound_from_anon = False
+        if item.get("unverifiedLaunch") and own_step is None:
+            rev_cands = [s for s in (eff_start_step, matched) if type(s) is int]
+            if rev_cands:
+                old_item_rev = item["revision"]
+                old_item_seq = item["seq"]
+                old_item_sub = int(item.get("sub") or 0)
+                matched_anon = _consume_matching_anonymous_open_call(
                     session,
-                    ev_key,
-                    has_id=bool(item_cid),
-                    is_check=True,
-                    step=item.get("step") if type(item.get("step")) is int else None,
-                    planner_step=item_pstep,
+                    steps=set(rev_cands),
                     cmd_hash=str(item.get("cmdHash") or ""),
                     dir_fp=str(item.get("dirFp") or ""),
+                    exclude_ekey=_item_event_key(item),
                 )
-                verification.cancel_pending_call(
-                    session,
-                    check_key=str(item.get("key") or ""),
-                    member_keys=[m[0] for m in (item.get("members") or [])],
-                    revision=item["revision"],
-                    seq=item["seq"],
-                    sub=int(item.get("sub") or 0),
-                    config=config,
-                )
-                if update_failures and not is_prior_turn_activity(
-                    session, step=item.get("step"), start_step=eff_start_step, seq=item.get("seq")
-                ):
-                    session["pauseRetries"] = True
-                changed = True
-                continue
-            if err or (code is not None and code != 0):
-                status = "failed"
-            elif code == 0:
-                status = "passed"
-            else:
-                continue
-            item_step = item.get("step") if type(item.get("step")) is int else None
-            item_anon = not bool(item_cid)
-            item_dir_fp = str(item.get("dirFp") or "")
-            item_cmd_hash = str(item.get("cmdHash") or "")
-            ev_key = _item_event_key(item)
-            eff_pstep: int | None = item_pstep if type(item_pstep) is int else (
-                orig_start_step if (type(orig_start_step) is int and orig_start_step != item_step) else None
+                inferred_rev = verification.revision_for_step(session, min(rev_cands))
+                new_item_seq = old_item_seq
+                new_item_sub = old_item_sub
+                if isinstance(matched_anon, dict) and type(matched_anon.get("rev")) is int:
+                    if matched_anon["rev"] < inferred_rev:
+                        inferred_rev = matched_anon["rev"]
+                    if matched_anon["rev"] < old_item_rev and type(matched_anon.get("seq")) is int:
+                        new_item_seq = matched_anon["seq"]
+                        new_item_sub = int(matched_anon.get("sub") or 0)
+                    rebound_from_anon = True
+                if inferred_rev < old_item_rev:
+                    item["revision"] = inferred_rev
+                    item["seq"] = new_item_seq
+                    if new_item_sub > 0:
+                        item["sub"] = new_item_sub
+                    else:
+                        item.pop("sub", None)
+                    ev_rebind = _item_event_key(item)
+                    if ev_rebind:
+                        c_ent = _calls(session).get(ev_rebind)
+                        if isinstance(c_ent, dict):
+                            c_ent["rev"] = inferred_rev
+                            c_ent["seq"] = new_item_seq
+                            if new_item_sub > 0:
+                                c_ent["sub"] = new_item_sub
+                            else:
+                                c_ent.pop("sub", None)
+                            if rebound_from_anon:
+                                c_ent["fromAnon"] = True
+                        if ev_rebind in (session.get("pendingChecks") or {}):
+                            session["pendingChecks"][ev_rebind] = inferred_rev
+                    verification.rebind_pending_revision(
+                        session,
+                        check_key=str(item.get("key") or ""),
+                        member_keys=[m[0] for m in (item.get("members") or [])],
+                        old_rev=old_item_rev,
+                        old_seq=old_item_seq,
+                        old_sub=old_item_sub,
+                        new_rev=inferred_rev,
+                        new_seq=new_item_seq,
+                        new_sub=new_item_sub,
+                        event_key=ev_rebind,
+                        call_id=item_cid,
+                        config=config,
+                    )
+                    changed = True
+        if failure_tracker.cancelled(err):
+            step_now = item.get("step") if type(item.get("step")) is int else None
+            was_paused = bool(session.get("pauseRetries"))
+            _cancel_pending_check_item(
+                session,
+                config,
+                queue,
+                item,
+                ev_key=_item_event_key(item),
+                has_id=bool(item_cid),
+                step=step_now,
+                planner_step=item_pstep,
+                eff_start_step=eff_start_step,
+                update_failures=update_failures,
             )
-            if eff_pstep is None and (type(item_step) is int or item_cid):
-                bounds_bytes = FALLBACK_TAIL_READ_BYTES if used_fallback else TAIL_READ_BYTES
-                eff_pstep, _ = lookup_planner_step_bounds(
+            if not was_paused and session.get("pauseRetries"):
+                item_seq = int(item.get("seq") or 0)
+                if paused_by_cancel_seq is None or item_seq > paused_by_cancel_seq:
+                    paused_by_cancel_seq = item_seq
+            changed = True
+            continue
+        if err or (code is not None and code != 0):
+            status = "failed"
+        elif code == 0:
+            status = "passed"
+        else:
+            continue
+        item_step = item.get("step") if type(item.get("step")) is int else None
+        item_anon = not bool(item_cid)
+        item_dir_fp = str(item.get("dirFp") or "")
+        item_cmd_hash = str(item.get("cmdHash") or "")
+        ev_key = _item_event_key(item)
+        eff_pstep: int | None = item_pstep if type(item_pstep) is int else (
+            orig_start_step if (type(orig_start_step) is int and orig_start_step != item_step) else None
+        )
+        if eff_pstep is None and (type(item_step) is int or item_cid):
+            bounds_bytes = FALLBACK_TAIL_READ_BYTES if used_fallback else TAIL_READ_BYTES
+            eff_pstep, _ = lookup_planner_step_bounds(
+                path,
+                item_step,
+                call_id=item_cid,
+                cmd_hash=item_cmd_hash,
+                max_bytes=bounds_bytes,
+                tail_cache=tail_cache,
+            )
+            if eff_pstep is None and allow_fallback_tail and bounds_bytes < FALLBACK_TAIL_READ_BYTES:
+                _, _pb_fb_untrusted, _ = _check_tx_pos_integrity(
                     path,
-                    item_step,
-                    call_id=item_cid,
-                    cmd_hash=item_cmd_hash,
-                    max_bytes=bounds_bytes,
-                    tail_cache=tail_cache,
+                    _tx_pos,
+                    used_fallback=True,
+                    base_max_bytes=TAIL_READ_BYTES,
                 )
-                if eff_pstep is None and allow_fallback_tail and bounds_bytes < FALLBACK_TAIL_READ_BYTES:
+                if not _pb_fb_untrusted:
                     eff_pstep, _ = lookup_planner_step_bounds(
                         path,
                         item_step,
@@ -4318,275 +5414,873 @@ def reconcile_pending(
                         max_bytes=FALLBACK_TAIL_READ_BYTES,
                         tail_cache=tail_cache,
                     )
-            # 提交端取消与溢出双保险：若结果行落盘前该调用已被匿名取消，或入队缺乏 PreToolUse 启动证据且命中检查取消溢出区，
-            # 绝不将延迟日志结算为通过，直接按取消收尾。
-            if is_cancelled_invocation(
+        # 提交端取消与溢出双保险：若结果行落盘前该调用已被匿名取消，或入队缺乏 PreToolUse 启动证据且命中检查取消溢出区，
+        # 绝不将延迟日志结算为通过，直接按取消收尾。
+        if is_cancelled_invocation(
+            session,
+            event_key=ev_key,
+            has_call_id=not item_anon,
+            step=item_step,
+            planner_step=eff_pstep,
+            cmd_hash=item_cmd_hash,
+            dir_fp=item_dir_fp,
+            has_open_call_flag=not bool(item.get("unverifiedLaunch")),
+            has_sibling_open=has_sibling_open_call(
                 session,
-                event_key=ev_key,
-                has_call_id=not item_anon,
+                ev_key,
                 step=item_step,
                 planner_step=eff_pstep,
                 cmd_hash=item_cmd_hash,
                 dir_fp=item_dir_fp,
-                has_open_call_flag=not bool(item.get("unverifiedLaunch")),
-                has_sibling_open=has_sibling_open_call(
-                    session,
-                    ev_key,
-                    step=item_step,
-                    planner_step=eff_pstep,
-                    cmd_hash=item_cmd_hash,
-                    dir_fp=item_dir_fp,
-                    check_key=str(item.get("key") or ""),
-                ),
-                is_passed=(status == "passed"),
-                is_terminal_fail=(status == "failed"),
-                is_check=True,
-            ):
-                queue.remove(item)
-                verification.remember_claim(session, item_step)
-                close_call(session, ev_key)
-                remember_cancelled_call(
-                    session,
-                    ev_key,
-                    has_id=not item_anon,
-                    is_check=True,
-                    step=item_step,
-                    planner_step=eff_pstep,
-                    cmd_hash=item_cmd_hash,
-                    dir_fp=item_dir_fp,
-                )
-                verification.cancel_pending_call(
-                    session,
-                    check_key=str(item.get("key") or ""),
-                    member_keys=[m[0] for m in (item.get("members") or [])],
-                    revision=item["revision"],
-                    seq=item["seq"],
-                    sub=int(item.get("sub") or 0),
-                    config=config,
-                )
-                if update_failures and not is_prior_turn_activity(
-                    session, step=item_step, start_step=eff_start_step, seq=item.get("seq")
-                ):
-                    session["pauseRetries"] = True
-                changed = True
-                continue
-            queue.remove(item)
-            verification.remember_claim(session, item_step)
-            # 日志回填结算后立即关闭该调用身份并登记结论摘要与检查键，供冲突终态回调核对
-            item_from_anon = rebound_from_anon or lookup_open_from_anon(session, ev_key, item_cid)
-            item_sub = int(item.get("sub") or 0)
-            close_call(session, ev_key)
-            members = item.get("members") or []
-            mkeys = [m[0] for m in members] if members else []
-            remember_settled(
-                session,
-                ev_key,
-                item["revision"],
-                item["seq"],
-                ok=(status == "passed"),
-                sub=item_sub,
                 check_key=str(item.get("key") or ""),
-                member_keys=mkeys,
-                label=str(item.get("label") or ""),
-                step=item_step,
-                start_step=eff_start_step,
-                anon=item_anon,
-                from_anon=item_from_anon,
-                dir_fp=item_dir_fp,
-                cmd_hash=item_cmd_hash,
-            )
-            verification.settle(session, item, status, code, config, event_key=ev_key)
-            changed = True
-            if not update_failures:
-                continue
-            if status == "failed":
-                dirty = bool(
-                    session.get("dirtySinceLastTest")
-                    or session.get("turnSourceEdited")
-                    or session.get("editedSourceFiles")
-                )
-                account_outcome(
-                    session,
-                    config,
-                    seq=item["seq"],
-                    sub=item_sub,
-                    revision=item["revision"],
-                    ok=False,
-                    command=str(item.get("label") or ""),
-                    error=err or f"exit status {code}",
-                    test=True,
-                    dirty=dirty,
-                    check_key=item["key"],
-                    member_keys=mkeys,
-                    step=item_step,
-                    start_step=eff_start_step,
-                    event_key=ev_key,
-                    cmd_hash=item_cmd_hash,
-                    anon=item_anon,
-                    dir_fp=item_dir_fp,
-                )
-            else:
-                account_outcome(
-                    session,
-                    config,
-                    seq=item["seq"],
-                    sub=item_sub,
-                    revision=item["revision"],
-                    ok=True,
-                    command=str(item.get("label") or ""),
-                    test=True,
-                    dirty=False,
-                    check_key=item["key"],
-                    member_keys=mkeys,
-                    step=item_step,
-                    start_step=eff_start_step,
-                    event_key=ev_key,
-                    cmd_hash=item_cmd_hash,
-                    anon=item_anon,
-                    dir_fp=item_dir_fp,
-                )
-    if has_plain:
-        plain_queue = _plain_queue(session)
-        settled_ekeys = {
-            str(rec.get("ekey") or "")
-            for bucket in _iter_all_outcome_lists(session)
-            for rec in bucket
-            if isinstance(rec, dict) and rec.get("ekey")
-        }
-        for item in sorted(list(plain_queue), key=lambda it: it["seq"]):
-            if item not in plain_queue:
-                continue
-            ev_key = _item_event_key(item)
-            if ev_key and (is_cancelled_call(session, ev_key) or ev_key in settled_ekeys):
-                plain_queue.remove(item)
-                changed = True
-                continue
-            own_step = item.get("step") if type(item.get("step")) is int else None
-            orig_start_step = (
-                item.get("startStep")
-                if type(item.get("startStep")) is int
-                else own_step
-            )
-            p_cid = str(item.get("callId") or "").strip()
-            err, code, matched = lookup_evidence(
-                path,
-                own_step,
-                p_cid,
-                tail_cache=tail_cache,
-            )
-            p_used_fallback = False
-            if not err and code is None and allow_fallback_tail:
-                fb_err, fb_code, fb_matched = lookup_evidence(
-                    path,
-                    own_step,
-                    p_cid,
-                    max_bytes=FALLBACK_TAIL_READ_BYTES,
-                    tail_cache=tail_cache,
-                )
-                if fb_err or fb_code is not None or (matched is None and type(fb_matched) is int):
-                    err, code, matched = fb_err, fb_code, fb_matched
-                    p_used_fallback = True
-            if type(matched) is int:
-                if orig_start_step is not None and type(item.get("startStep")) is not int:
-                    item["startStep"] = orig_start_step
-                    changed = True
-                if matched != own_step:
-                    item["step"] = matched
-                    own_step = matched
-                    changed = True
-            p_pstep: int | None = None
-            if p_cid:
-                p_inspect_bytes = FALLBACK_TAIL_READ_BYTES if p_used_fallback else TAIL_READ_BYTES
-                p_info = inspect_call_in_transcript(
-                    path, p_cid, max_bytes=p_inspect_bytes, tail_cache=tail_cache
-                )
-                if p_info.get("plannerStep") is None and allow_fallback_tail and p_inspect_bytes < FALLBACK_TAIL_READ_BYTES:
-                    p_info = inspect_call_in_transcript(
-                        path, p_cid, max_bytes=FALLBACK_TAIL_READ_BYTES, tail_cache=tail_cache
-                    )
-                if type(p_info.get("plannerStep")) is int:
-                    p_pstep = p_info["plannerStep"]
-            p_start_cands = [s for s in (orig_start_step, p_pstep) if type(s) is int]
-            p_eff_start = min(p_start_cands) if p_start_cands else None
-            if failure_tracker.cancelled(err):
-                plain_queue.remove(item)
-                if ev_key:
-                    touch_recent_call(session, ev_key)
-                    remember_cancelled_call(
-                        session,
-                        ev_key,
-                        has_id=bool(p_cid),
-                        is_check=False,
-                        step=own_step,
-                        planner_step=p_pstep,
-                        cmd_hash=str(item.get("cmdHash") or ""),
-                    )
-                if not is_prior_turn_activity(
-                    session, step=own_step, start_step=p_eff_start, seq=item.get("seq")
-                ):
-                    session["pauseRetries"] = True
-                changed = True
-                continue
-            if err or (code is not None and code != 0):
-                status = "failed"
-            elif code == 0:
-                status = "passed"
-            else:
-                continue
-            p_cmd_hash = str(item.get("cmdHash") or "")
-            p_has_id = bool(p_cid)
-            if is_cancelled_invocation(
-                session,
-                event_key=ev_key,
-                has_call_id=p_has_id,
-                step=own_step,
-                planner_step=p_pstep,
-                cmd_hash=p_cmd_hash,
-                has_open_call_flag=True,
-                has_sibling_open=False,
-                is_passed=(status == "passed"),
-                is_terminal_fail=(status == "failed"),
-                is_check=False,
-            ):
-                plain_queue.remove(item)
-                if ev_key:
-                    touch_recent_call(session, ev_key)
-                    remember_cancelled_call(
-                        session,
-                        ev_key,
-                        has_id=p_has_id,
-                        is_check=False,
-                        step=own_step,
-                        planner_step=p_pstep,
-                        cmd_hash=p_cmd_hash,
-                    )
-                if not is_prior_turn_activity(
-                    session, step=own_step, start_step=p_eff_start, seq=item.get("seq")
-                ):
-                    session["pauseRetries"] = True
-                changed = True
-                continue
-            plain_queue.remove(item)
-            if ev_key:
-                touch_recent_call(session, ev_key)
-                settled_ekeys.add(ev_key)
-            account_outcome(
+            ),
+            is_passed=(status == "passed"),
+            is_terminal_fail=(status == "failed"),
+            is_check=True,
+        ):
+            _cancel_pending_check_item(
                 session,
                 config,
-                seq=item["seq"],
-                revision=item["rev"],
-                ok=(status == "passed"),
-                command=str(item.get("label") or ""),
-                error=(err or f"exit status {code}") if status == "failed" else "",
-                test=False,
-                dirty=bool(item.get("dirty")) if status == "failed" else False,
-                check_key="",
-                member_keys=(),
-                step=own_step,
-                start_step=p_eff_start,
-                event_key=ev_key,
-                cmd_hash=str(item.get("cmdHash") or ""),
-                anon=not p_has_id,
+                queue,
+                item,
+                ev_key=ev_key,
+                has_id=not item_anon,
+                step=item_step,
+                planner_step=eff_pstep,
+                eff_start_step=eff_start_step,
+                update_failures=update_failures,
             )
+            changed = True
+            continue
+        queue.remove(item)
+        verification.remember_claim(session, item_step)
+        # 核验实际读取窗口下回执日志完整性（保留既有 MAX_LOG_EVIDENCE_BYTES 语义，替换/缩小/未覆盖缺口一律降级 unknown）
+        from core import execution_receipt as _er  # noqa: PLC0415
+        from hooks.transcript_tail import lookup_result_text as _lookup_rt  # noqa: PLC0415
+
+        _tx_integ, _tx_untrusted, _tx_reason = _check_tx_pos_integrity(
+            path,
+            _tx_pos,
+            used_fallback=used_fallback,
+            base_max_bytes=_er.MAX_LOG_EVIDENCE_BYTES,
+        )
+        eff_status = "unknown" if _tx_untrusted else status
+        eff_code = None if _tx_untrusted else code
+        # 日志回填结算后立即关闭该调用身份并登记结论摘要与检查键，供冲突终态回调核对
+        item_from_anon = rebound_from_anon or lookup_open_from_anon(session, ev_key, item_cid)
+        item_sub = int(item.get("sub") or 0)
+        close_call(session, ev_key)
+        members = item.get("members") or []
+        mkeys = [m[0] for m in members] if members else []
+        item_unverified = item.get("unverifiedLaunch") is True
+        remember_settled(
+            session,
+            ev_key,
+            item["revision"],
+            item["seq"],
+            ok=(eff_status == "passed"),
+            sub=item_sub,
+            check_key=str(item.get("key") or ""),
+            member_keys=mkeys,
+            label=str(item.get("label") or ""),
+            step=item_step,
+            start_step=eff_start_step,
+            anon=item_anon,
+            from_anon=item_from_anon,
+            dir_fp=item_dir_fp,
+            cmd_hash=item_cmd_hash,
+            unverified_launch=item_unverified,
+            tx_pos=_tx_pos,
+        )
+        verification.settle(session, item, eff_status, eff_code, config, event_key=ev_key, source="transcript")
+        if eff_status in ("passed", "failed", "unknown"):
+            _old_rec = next(
+                (
+                    r
+                    for r in reversed(session.get("executionReceipts") or [])
+                    if isinstance(r, dict) and ev_key and str(r.get("eventKey") or "") == ev_key
+                ),
+                None,
+            )
+            preview_digest = ""
+            if _old_rec and "awaiting_task_log" in (_old_rec.get("evidenceGaps") or []):
+                preview_digest = str(_old_rec.get("logDigest") or "missing")
+            if _tx_untrusted:
+                _raw_tx, _tx_trunc = "", True
+            else:
+                _raw_tx, _tx_trunc = _lookup_rt(
+                    path,
+                    step=item_step,
+                    call_id=item_cid,
+                    parent_session=str(session.get("conversationId") or ""),
+                    expected_exit=eff_code,
+                    command_hash=item_cmd_hash,
+                    preview_digest=preview_digest,
+                    max_bytes=_er.MAX_LOG_EVIDENCE_BYTES,
+                    prev_dev=_prev_dev,
+                    prev_ino=_prev_ino,
+                    prev_size=_prev_size,
+                    prev_offset=_prev_off,
+                )
+            _ev_real = _er.extract_real_execution_evidence(_raw_tx, already_truncated=_tx_trunc)
+            _eff_ws = workspace_dir or item.get("execDir") or ""
+            _art = _er.compute_workspace_artifact_digests(_eff_ws)
+            _bi = _er.compute_build_identity(plugin_root)
+            _env_v = _er.compute_env_identity()
+            _rt_id = _er.compute_runtime_identity(plugin_root, build_identity=_bi, env_version=_env_v)
+            _wt_snap = item.get("startTree") if isinstance(item.get("startTree"), dict) else {}
+            if not _wt_snap and isinstance(_old_rec, dict) and isinstance(_old_rec.get("worktree"), dict):
+                _wt_snap = _old_rec["worktree"]
+            if not _wt_snap:
+                _wt_snap = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
+            _inputs_d = str(_wt_snap.get("digest") or "") if _wt_snap.get("status") == "ok" else ""
+            _all_gaps = list(dict.fromkeys([*(_ev_real.get("evidenceGaps") or []), *(_art.get("evidenceGaps") or [])]))
+            if not _inputs_d and "missing_inputs_digest" not in _all_gaps:
+                _all_gaps.append("missing_inputs_digest")
+            if _tx_integ.get("replaced") is True and "transcript_replaced" not in _all_gaps:
+                _all_gaps.append("transcript_replaced")
+            if _tx_integ.get("gap") is True and "transcript_window_gap" not in _all_gaps:
+                _all_gaps.append("transcript_window_gap")
+            if _tx_untrusted and _tx_reason and _tx_reason not in _all_gaps:
+                _all_gaps.append(_tx_reason)
+            _cmd_lbl = str(item.get("label") or "")
+            if item.get("planBound") is True:
+                _eff_plan_id = str(item.get("planId") or "")
+            elif item.get("planId"):
+                _eff_plan_id = str(item["planId"])
+            elif isinstance(_old_rec, dict) and "planId" in _old_rec:
+                _eff_plan_id = str(_old_rec.get("planId") or "")
+            else:
+                _eff_plan_id = ""
+            _eff_project = str((_old_rec or {}).get("project") or session.get("projectName") or "")
+            _eff_parent = str((_old_rec or {}).get("parentSession") or session.get("conversationId") or "")
+            _launch_bi = _er.sanitize_build_identity(item.get("buildIdentity")) or _er.sanitize_build_identity(
+                (_old_rec or {}).get("buildIdentity")
+            )
+            _bi_mismatch = bool(
+                _launch_bi
+                and _bi.get("buildDigest")
+                and _launch_bi.get("buildDigest") != _bi.get("buildDigest")
+            )
+            if _bi_mismatch and "build_changed_during_run" not in _all_gaps:
+                _all_gaps.append("build_changed_during_run")
+            _eff_bi = _launch_bi if _bi_mismatch else _bi
+            _eff_rt = (
+                {
+                    "version": str(_launch_bi.get("version") or "")[:32],
+                    "buildDigest": str(_launch_bi.get("buildDigest") or "")[:64],
+                    "python": str(_env_v.get("python") or "")[:24],
+                    "pythonExecDigest": "",
+                    "platform": str(_env_v.get("platform") or "")[:24],
+                    "machine": str(_env_v.get("machine") or "")[:24],
+                    "pluginRootDigest": "",
+                }
+                if _bi_mismatch
+                else _rt_id
+            )
+            _pol_d = _er.compute_policy_digest(config)
+            _rec = _er.build_execution_receipt(
+                execution_id=f"{ev_key or 'anon'}:{item.get('revision', 0)}:{item.get('seq', 0)}",
+                event_key=ev_key,
+                project=_eff_project,
+                parent_session=_eff_parent,
+                plan_id=_eff_plan_id,
+                revision=int(item.get("revision") or 0),
+                worktree=_wt_snap,
+                build_identity=_eff_bi,
+                runtime_identity=_eff_rt,
+                command=_cmd_lbl,
+                command_args="",
+                inputs_digest=_inputs_d,
+                dependencies_digest=_art["dependenciesDigest"],
+                tests_digest=_art["testsDigest"],
+                fixtures_digest=_art["fixturesDigest"],
+                env_version=_env_v,
+                policy_digest=_pol_d,
+                test_cases=_ev_real["testCases"],
+                test_cases_complete=_ev_real["testCasesComplete"],
+                skipped_count=_ev_real["skippedCount"],
+                result_status=eff_status,
+                exit_code=eff_code,
+                log_digest=_ev_real["logDigest"],
+                log_truncated=_ev_real["logTruncated"],
+                evidence_gaps=_all_gaps,
+                conflict=_bi_mismatch,
+                step=item_step,
+                seq=int(item.get("seq") or 0),
+                source="transcript_async",
+            )
+            _er.record_execution_receipt_idempotent(session, _rec)
+            session["buildIdentity"] = _bi
+            session["reuseAdvice"] = _er.compute_reuse_advice(
+                {
+                    "project": _eff_project,
+                    "parent_session": _eff_parent,
+                    "build_identity": _bi,
+                    "runtime_identity": _rt_id,
+                    "plan_id": str(session.get("planId") or ""),
+                    "revision": int(session.get("revision") or 0),
+                    "worktree": session.get("worktree") if isinstance(session.get("worktree"), dict) else _wt_snap,
+                    "command": _cmd_lbl,
+                    "command_args": "",
+                    "inputs_digest": _inputs_d,
+                    "dependencies_digest": _art["dependenciesDigest"],
+                    "tests_digest": _art["testsDigest"],
+                    "fixtures_digest": _art["fixturesDigest"],
+                    "env_version": _env_v,
+                    "policy_digest": _pol_d,
+                },
+                session.get("executionReceipts") or [],
+            )
+        eff_err = "" if _tx_untrusted else err
+        if eff_status != "passed":
+            from core import diagnostics as _diagnostics  # noqa: PLC0415
+
+            _d_rec = _diagnostics.classify_failure(
+                stage="assertion",
+                raw_status=eff_status,
+                exit_code=eff_code,
+                command=str(item.get("label") or ""),
+                reason=(_tx_reason if _tx_untrusted else str(eff_err or ""))[:48],
+                assertion_mismatch=(eff_status == "failed" and type(eff_code) is int and eff_code != 0),
+                missing_evidence=(eff_status == "unknown" and eff_code is None and not eff_err),
+                log_text=(_tx_reason or "untrusted_transcript") if _tx_untrusted else (eff_err or str(item.get("label") or "")),
+                source_label="transcript_reconcile",
+            )
+            _d_rec["revision"] = max(0, int(item.get("revision") or 0))
+            if type(item_step) is int and item_step >= 0:
+                _d_rec["step"] = item_step
+            if type(item.get("seq")) is int and int(item["seq"]) >= 0:
+                _d_rec["seq"] = int(item["seq"])
+            session["diagnostics"] = _d_rec
+            _d_hist = list(session.get("diagnosticHistory") or [])
+            _d_hist.append(_d_rec)
+            session["diagnosticHistory"] = _d_hist[-128:]
+        _tag_settled_unverified_and_step(
+            session,
+            seq=item["seq"],
+            sub=item_sub,
+            event_key=ev_key,
+            check_keys=[str(item.get("key") or ""), *mkeys],
+            step=item_step,
+            start_step=eff_start_step,
+            unverified_launch=item_unverified,
+        )
+        if (
+            not _tx_untrusted
+            and paused_by_cancel_seq is not None
+            and not item_unverified
+            and int(item.get("seq") or 0) > paused_by_cancel_seq
+            and should_clear_pause_retries(
+                session,
+                tool_name="run_command",
+                step=item_step,
+                start_step=eff_start_step,
+                seq=item.get("seq"),
+            )
+        ):
+            clear_pause_retries(session)
+            paused_by_cancel_seq = None
+        if eff_status == "passed" and eff_code == 0:
+            verification.bump_evidence_stat(session, "reconciledPass")
+        elif eff_status == "failed":
+            verification.bump_evidence_stat(session, "reconciledFail")
+            verification.bump_evidence_stat(session, "confirmedFail")
+        changed = True
+        if not update_failures or eff_status not in ("passed", "failed"):
+            continue
+        is_failed = eff_status == "failed"
+        account_outcome(
+            session,
+            config,
+            seq=item["seq"],
+            sub=item_sub,
+            revision=item["revision"],
+            ok=not is_failed,
+            command=str(item.get("label") or ""),
+            error=(eff_err or f"exit status {eff_code}") if is_failed else "",
+            test=True,
+            dirty=_is_session_dirty(session) if is_failed else False,
+            check_key=item["key"],
+            member_keys=mkeys,
+            step=item_step,
+            start_step=eff_start_step,
+            event_key=ev_key,
+            cmd_hash=item_cmd_hash,
+            anon=item_anon,
+            dir_fp=item_dir_fp,
+            unverified_launch=item_unverified,
+        )
+    return changed
+
+
+def _reconcile_plain_queue(
+    session: dict,
+    config: dict | None,
+    path: Path,
+    *,
+    allow_fallback_tail: bool,
+    tail_cache: dict[int, tuple[str, bool] | None],
+) -> bool:
+    """按执行序逐条结算普通非检查命令的待对账结果，保持失败计数与熔断等价。"""
+    changed = False
+    plain_queue = _plain_queue(session)
+    settled_ekeys = {
+        str(rec.get("ekey") or "")
+        for bucket in _iter_all_outcome_lists(session)
+        for rec in bucket
+        if isinstance(rec, dict) and rec.get("ekey")
+    }
+    for item in sorted(list(plain_queue), key=lambda it: it["seq"]):
+        if item not in plain_queue:
+            continue
+        ev_key = _item_event_key(item)
+        own_step = item.get("step") if type(item.get("step")) is int else None
+        orig_start_step = (
+            item.get("startStep")
+            if type(item.get("startStep")) is int
+            else own_step
+        )
+        p_cid = str(item.get("callId") or "").strip()
+        p_tx_pos = item.get("txPos") if isinstance(item.get("txPos"), dict) else {}
+        p_integ_pre, p_untrusted_pre, p_reason_pre = _check_tx_pos_integrity(
+            path,
+            p_tx_pos,
+            used_fallback=False,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        p_allow_fb = bool(allow_fallback_tail)
+        if p_untrusted_pre:
+            p_can_fb = (
+                p_allow_fb
+                and p_reason_pre == "transcript_window_gap"
+                and p_integ_pre.get("replaced") is not True
+            )
+            if not p_can_fb:
+                continue
+            _, p_untrusted_fb, _ = _check_tx_pos_integrity(
+                path,
+                p_tx_pos,
+                used_fallback=True,
+                base_max_bytes=TAIL_READ_BYTES,
+            )
+            if p_untrusted_fb:
+                continue
+        err, code, matched, p_used_fallback = _lookup_evidence_with_fallback(
+            path,
+            own_step,
+            p_cid,
+            allow_fallback_tail=p_allow_fb,
+            lookup_kw={"tail_cache": tail_cache},
+        )
+        # 逐项按启动 txPos 及本次真实读取窗口（used_fallback）核验 transcript 完整性
+        _, _item_tx_untrusted, _ = _check_tx_pos_integrity(
+            path,
+            p_tx_pos,
+            used_fallback=p_used_fallback,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        if _item_tx_untrusted:
+            continue
+        if ev_key and (is_cancelled_call(session, ev_key) or ev_key in settled_ekeys):
+            plain_queue.remove(item)
+            changed = True
+            continue
+        if type(matched) is int:
+            if orig_start_step is not None and type(item.get("startStep")) is not int:
+                item["startStep"] = orig_start_step
+                changed = True
+            if matched != own_step:
+                item["step"] = matched
+                own_step = matched
+                changed = True
+        p_pstep = _lookup_call_planner_step(
+            path,
+            p_cid,
+            used_fallback=p_used_fallback,
+            allow_fallback_tail=allow_fallback_tail,
+            tail_cache=tail_cache,
+            tx_pos=p_tx_pos,
+        )
+        p_start_cands = [s for s in (orig_start_step, p_pstep) if type(s) is int]
+        p_eff_start = min(p_start_cands) if p_start_cands else None
+        p_has_id = bool(p_cid)
+        if failure_tracker.cancelled(err):
+            _cancel_pending_plain_item(
+                session,
+                plain_queue,
+                item,
+                ev_key=ev_key,
+                has_id=p_has_id,
+                step=own_step,
+                planner_step=p_pstep,
+                eff_start_step=p_eff_start,
+            )
+            changed = True
+            continue
+        if err or (code is not None and code != 0):
+            status = "failed"
+        elif code == 0:
+            status = "passed"
+        else:
+            continue
+        p_cmd_hash = str(item.get("cmdHash") or "")
+        if is_cancelled_invocation(
+            session,
+            event_key=ev_key,
+            has_call_id=p_has_id,
+            step=own_step,
+            planner_step=p_pstep,
+            cmd_hash=p_cmd_hash,
+            has_open_call_flag=True,
+            has_sibling_open=False,
+            is_passed=(status == "passed"),
+            is_terminal_fail=(status == "failed"),
+            is_check=False,
+        ):
+            _cancel_pending_plain_item(
+                session,
+                plain_queue,
+                item,
+                ev_key=ev_key,
+                has_id=p_has_id,
+                step=own_step,
+                planner_step=p_pstep,
+                eff_start_step=p_eff_start,
+            )
+            changed = True
+            continue
+        plain_queue.remove(item)
+        if ev_key:
+            touch_recent_call(session, ev_key)
+            settled_ekeys.add(ev_key)
+        account_outcome(
+            session,
+            config,
+            seq=item["seq"],
+            revision=item["rev"],
+            ok=(status == "passed"),
+            command=str(item.get("label") or ""),
+            error=(err or f"exit status {code}") if status == "failed" else "",
+            test=False,
+            dirty=bool(item.get("dirty")) if status == "failed" else False,
+            check_key="",
+            member_keys=(),
+            step=own_step,
+            start_step=p_eff_start,
+            event_key=ev_key,
+            cmd_hash=p_cmd_hash,
+            anon=not p_has_id,
+            unverified_launch=bool(item.get("unverifiedLaunch")),
+        )
+        changed = True
+    return changed
+
+
+def _active_settled_passed_checks(session: dict) -> dict[str, dict[str, Any]]:
+    """提取已结算为 passed 的检查调用摘要，供延迟落盘日志做跨来源矛盾终态核验。"""
+    settled = session.get("settledCalls")
+    if not isinstance(settled, dict) or not settled:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for ekey, item in settled.items():
+        if (
+            isinstance(ekey, str)
+            and ekey
+            and isinstance(item, dict)
+            and item.get("ok") is True
+            and str(item.get("key") or "")
+        ):
+            out[ekey] = item
+    return out
+
+
+def _reconcile_settled_conflicts(
+    session: dict,
+    config: dict | None,
+    path: Path,
+    settled_passed: dict[str, dict[str, Any]],
+    *,
+    allow_fallback_tail: bool,
+    tail_cache: dict[int, tuple[str, bool] | None],
+    update_failures: bool,
+) -> bool:
+    """核查已直接结算为 passed 的调用是否在延迟落盘日志中出现取消或明确失败终态，命中时立即撤销或改判失败。"""
+    if not settled_passed:
+        return False
+    # 先按 256KiB 主窗逐项校验完整性；仅对未在主窗命中的剩余项在真实执行 1MiB 兜底读取时按兜底窗复核
+    primary_trusted: dict[str, dict[str, Any]] = {}
+    for ekey, meta in settled_passed.items():
+        if not isinstance(meta, dict):
+            continue
+        _, _sc_untrusted, _ = _check_tx_pos_integrity(
+            path,
+            meta.get("txPos"),
+            used_fallback=False,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        if not _sc_untrusted:
+            primary_trusted[ekey] = meta
+    conflicts: dict[str, tuple[str, int | None, int | None, bool]] = {}
+    if primary_trusted:
+        for _pk, _pm in primary_trusted.items():
+            _ptp = _pm.get("txPos") if isinstance(_pm.get("txPos"), dict) else {}
+            conflicts.update(
+                lookup_settled_call_conflicts(
+                    path,
+                    {_pk: _pm},
+                    max_bytes=TAIL_READ_BYTES,
+                    tail_cache=tail_cache,
+                    prev_dev=_ptp.get("fileDev") if type(_ptp.get("fileDev")) is int else None,
+                    prev_ino=_ptp.get("fileIno") if type(_ptp.get("fileIno")) is int else None,
+                    prev_size=_ptp.get("fileSize") if type(_ptp.get("fileSize")) is int else None,
+                    prev_offset=_ptp.get("offset") if type(_ptp.get("offset")) is int else None,
+                )
+            )
+    if allow_fallback_tail and len(conflicts) < len(settled_passed):
+        fb_trusted: dict[str, dict[str, Any]] = {}
+        for ekey, meta in settled_passed.items():
+            if ekey in conflicts or not isinstance(meta, dict):
+                continue
+            _, _fb_untrusted, _ = _check_tx_pos_integrity(
+                path,
+                meta.get("txPos"),
+                used_fallback=True,
+                base_max_bytes=TAIL_READ_BYTES,
+            )
+            if not _fb_untrusted:
+                fb_trusted[ekey] = meta
+        if fb_trusted:
+            for _fk, _fm in fb_trusted.items():
+                _ftp = _fm.get("txPos") if isinstance(_fm.get("txPos"), dict) else {}
+                conflicts.update(
+                    lookup_settled_call_conflicts(
+                        path,
+                        {_fk: _fm},
+                        max_bytes=FALLBACK_TAIL_READ_BYTES,
+                        tail_cache=tail_cache,
+                        prev_dev=_ftp.get("fileDev") if type(_ftp.get("fileDev")) is int else None,
+                        prev_ino=_ftp.get("fileIno") if type(_ftp.get("fileIno")) is int else None,
+                        prev_size=_ftp.get("fileSize") if type(_ftp.get("fileSize")) is int else None,
+                        prev_offset=_ftp.get("offset") if type(_ftp.get("offset")) is int else None,
+                    )
+                )
+    if not conflicts:
+        return False
+
+    ordered = sorted(
+        conflicts.items(),
+        key=lambda kv: (
+            int(settled_passed[kv[0]].get("seq") or 0),
+            int(settled_passed[kv[0]].get("sub") or 0),
+        ),
+    )
+    changed = False
+    for ekey, (err, code, r_step, is_cancel) in ordered:
+        settled = settled_passed.get(ekey)
+        if not isinstance(settled, dict) or settled.get("ok") is not True:
+            continue
+        has_id = not bool(settled.get("anon"))
+        if is_cancel:
+            revoke_passed_call(
+                session,
+                config,
+                event_key=ekey,
+                settled=settled,
+                cmd="",
+                remove_outcome=update_failures,
+                step=r_step,
+                has_call_id=has_id,
+            )
+            if type(r_step) is int:
+                verification.remember_claim(session, r_step)
+            changed = True
+            continue
+        override_settled_failure(
+            session,
+            config,
+            event_key=ekey,
+            settled=settled,
+            cmd="",
+            error=err,
+            code=code,
+            readonly=False,
+            claimed_step=r_step,
+            has_call_id=has_id,
+            update_failures=update_failures,
+        )
+        if update_failures:
+            verification.bump_evidence_stat(session, "reconciledFail")
+            verification.bump_evidence_stat(session, "confirmedFail")
+        changed = True
+    return changed
+
+
+def reconcile_pending(
+    session: dict,
+    config: dict | None,
+    path: Path | None,
+    *,
+    update_failures: bool = True,
+    workspace_dir: str | Path | None = None,
+    plugin_root: Path | None = None,
+) -> bool:
+    """按调用执行顺序逐条用已落盘的 transcript.jsonl 结算待对账调用，并核查已通过调用的延迟日志冲突。
+
+    每条结算出的结果都按即时路径的语义更新失败计数并判定熔断，
+    使集中回填与逐次回填得到相同的计数与熔断结论。
+    """
+    has_checks = verification.has_pending_checks(session)
+    orphan_keys = _orphan_open_check_keys(session)
+    has_plain = bool(update_failures and session.get("pendingPlainOutcomes"))
+    settled_passed = _active_settled_passed_checks(session)
+    if not path or (not has_checks and not orphan_keys and not has_plain and not settled_passed):
+        return False
+    try:
+        if is_safe_official_transcript_path(path):
+            _st = os.lstat(path)
+            allow_fallback_tail = stat.S_ISREG(_st.st_mode) and _st.st_size > TAIL_READ_BYTES
+        else:
+            allow_fallback_tail = False
+    except OSError:
+        allow_fallback_tail = False
+    # 单次对账周期内按窗口字节数缓存尾块，兼顾大日志 1MB 兜底一致性与 I/O 性能
+    tail_cache: dict[int, tuple[str, bool] | None] = {}
+    changed = False
+    if has_checks:
+        changed = _reconcile_check_queue(
+            session,
+            config,
+            path,
+            allow_fallback_tail=allow_fallback_tail,
+            tail_cache=tail_cache,
+            update_failures=update_failures,
+            workspace_dir=workspace_dir,
+            plugin_root=plugin_root,
+        ) or changed
+    if orphan_keys:
+        changed = _reconcile_orphan_cancelled_calls(
+            session,
+            config,
+            path,
+            orphan_keys=orphan_keys,
+            allow_fallback_tail=allow_fallback_tail,
+            tail_cache=tail_cache,
+            update_failures=update_failures,
+        ) or changed
+    if settled_passed:
+        changed = _reconcile_settled_conflicts(
+            session,
+            config,
+            path,
+            settled_passed,
+            allow_fallback_tail=allow_fallback_tail,
+            tail_cache=tail_cache,
+            update_failures=update_failures,
+        ) or changed
+    if has_plain:
+        changed = _reconcile_plain_queue(
+            session,
+            config,
+            path,
+            allow_fallback_tail=allow_fallback_tail,
+            tail_cache=tail_cache,
+        ) or changed
+    return changed
+
+
+def record_untrusted_pending_check_diagnostics(
+    session: dict,
+    config: dict | None,
+    path: Path | None,
+    *,
+    workspace_dir: str | Path | None = None,
+    plugin_root: Path | None = None,
+) -> bool:
+    """Stop 对账路径专用的零读取不可信日志记录器。
+
+    当 pendingReconciles 存在已绑定启动锚点的项且当前 transcript 无法通过完整性校验时：
+    - 绝不打开/解析该不可信文件；
+    - 绝不修改 item.step/startStep/revision、绝不写入 claimedSteps、绝不退休 pendingReconciles/calls、绝不触碰 pauseRetries；
+    - 仅凭可信启动元数据幂等将 checks 置为 unknown（exitCode=None）、写出 queryOnly=True/reusable=False 回执与 unknown 诊断。
+    """
+    if not path or not verification.has_pending_checks(session):
+        return False
+    try:
+        if is_safe_official_transcript_path(path):
+            _st = os.lstat(path)
+            allow_fallback_tail = stat.S_ISREG(_st.st_mode) and _st.st_size > TAIL_READ_BYTES
+        else:
+            allow_fallback_tail = False
+    except OSError:
+        allow_fallback_tail = False
+    queue = session.get("pendingReconciles")
+    if not isinstance(queue, list) or not queue:
+        return False
+
+    from core import diagnostics as _diag  # noqa: PLC0415
+    from core import execution_receipt as _er  # noqa: PLC0415
+    from core import worktree as _wt_mod  # noqa: PLC0415
+
+    changed = False
+    for item in sorted(list(queue), key=verification.rec_seq_key):
+        own_step = item.get("step") if type(item.get("step")) is int else None
+        if item.get("unverifiedLaunch") and own_step is None:
+            continue
+        _tx_pos = item.get("txPos") if isinstance(item.get("txPos"), dict) else {}
+        _tx_integ_pre, _tx_untrusted_pre, _tx_reason_pre = _check_tx_pos_integrity(
+            path,
+            _tx_pos,
+            used_fallback=False,
+            base_max_bytes=TAIL_READ_BYTES,
+        )
+        if not _tx_untrusted_pre:
+            continue
+        _can_fb_pre = (
+            bool(allow_fallback_tail)
+            and _tx_reason_pre == "transcript_window_gap"
+            and _tx_integ_pre.get("replaced") is not True
+        )
+        if _can_fb_pre:
+            _, _tx_untrusted_fb, _ = _check_tx_pos_integrity(
+                path,
+                _tx_pos,
+                used_fallback=True,
+                base_max_bytes=TAIL_READ_BYTES,
+            )
+            if not _tx_untrusted_fb:
+                continue
+
+        ev_key = _item_event_key(item)
+        chk_key = str(item.get("key") or "")
+        cur_chk = (session.get("checks") or {}).get(chk_key)
+        if not isinstance(cur_chk, dict) or cur_chk.get("status") != "unknown" or cur_chk.get("exitCode") is not None:
+            verification.settle(session, item, "unknown", None, config, event_key=ev_key, source="transcript")
+            changed = True
+
+        _eff_ws = workspace_dir or item.get("execDir") or ""
+        _art = _er.compute_workspace_artifact_digests(_eff_ws)
+        _bi = _er.compute_build_identity(plugin_root)
+        _env_v = _er.compute_env_identity()
+        _rt_id = _er.compute_runtime_identity(plugin_root, build_identity=_bi, env_version=_env_v)
+        _old_rec = next(
+            (
+                r
+                for r in reversed(session.get("executionReceipts") or [])
+                if isinstance(r, dict) and ev_key and str(r.get("eventKey") or "") == ev_key
+            ),
+            {},
+        )
+        _wt_snap = _wt_mod.compact_snapshot(session.get("worktree"))
+        _launch_plan_bound = item.get("planBound") is True
+        _launch_plan_id = str(item.get("planId") or "")
+        _eff_plan_id = (
+            _launch_plan_id
+            if _launch_plan_bound
+            else str((_old_rec or {}).get("planId") or _launch_plan_id or session.get("planId") or "")
+        )
+        _launch_bi = _er.sanitize_build_identity(item.get("buildIdentity")) or _er.sanitize_build_identity(
+            (_old_rec or {}).get("buildIdentity")
+        )
+        _bi_mismatch = bool(
+            _launch_bi and _bi.get("buildDigest") and _launch_bi.get("buildDigest") != _bi.get("buildDigest")
+        )
+        _eff_bi = _launch_bi if _bi_mismatch else _bi
+        _eff_rt = (
+            {
+                "version": str(_launch_bi.get("version") or "")[:32],
+                "buildDigest": str(_launch_bi.get("buildDigest") or "")[:64],
+                "python": str(_env_v.get("python") or "")[:24],
+                "pythonExecDigest": "",
+                "platform": str(_env_v.get("platform") or "")[:24],
+                "machine": str(_env_v.get("machine") or "")[:24],
+                "pluginRootDigest": "",
+            }
+            if _bi_mismatch
+            else _rt_id
+        )
+        _raw_lbl = str(item.get("label") or "")
+        _lbl_parts = _raw_lbl.strip().split(None, 1)
+        _cmd_args_str = _lbl_parts[1] if len(_lbl_parts) > 1 else ""
+        _gaps = list(
+            dict.fromkeys(["missing_test_cases", "missing_skipped_count", "log_truncated", *(_art.get("evidenceGaps") or [])])
+        )
+        if _tx_reason_pre and _tx_reason_pre not in _gaps:
+            _gaps.append(_tx_reason_pre)
+        if _bi_mismatch and "build_changed_during_run" not in _gaps:
+            _gaps.append("build_changed_during_run")
+        _rec_u = _er.build_execution_receipt(
+            execution_id=f"{ev_key or 'anon'}:{item['revision']}:{item['seq']}",
+            event_key=ev_key,
+            project=str(session.get("projectName") or ""),
+            parent_session=str(session.get("conversationId") or ""),
+            plan_id=_eff_plan_id,
+            revision=int(item["revision"]),
+            worktree=_wt_snap,
+            build_identity=_eff_bi,
+            runtime_identity=_eff_rt,
+            command=_raw_lbl,
+            command_args=_cmd_args_str,
+            inputs_digest=str(_wt_snap.get("digest") or "") if _wt_snap.get("status") == "ok" else "",
+            dependencies_digest=_art["dependenciesDigest"],
+            tests_digest=_art["testsDigest"],
+            fixtures_digest=_art["fixturesDigest"],
+            env_version=_env_v,
+            policy_digest=_er.compute_policy_digest(config or {}),
+            test_cases=[],
+            test_cases_complete=False,
+            skipped_count=None,
+            result_status="unknown",
+            exit_code=None,
+            log_digest="",
+            log_truncated=True,
+            evidence_gaps=_gaps,
+            mid_run_input_changed=False,
+            conflict=_bi_mismatch,
+            cancelled=False,
+            step=own_step,
+            seq=int(item["seq"]),
+            source="transcript_async",
+        )
+        if isinstance(_old_rec, dict) and _old_rec.get("commandArgsDigest"):
+            _rec_u["commandArgsDigest"] = str(_old_rec["commandArgsDigest"])
+            _rec_val = _er.validate_execution_receipt(_rec_u)
+            _rec_u["queryOnly"] = _rec_val["queryOnly"]
+            _rec_u["reusable"] = _rec_val["reusable"]
+        rec_changed, _ = _er.record_execution_receipt_idempotent(session, _rec_u)
+        if rec_changed:
+            changed = True
+
+        _d_reason = _tx_reason_pre or "untrusted_transcript"
+        _d_rev = max(0, int(item.get("revision") or 0))
+        _d_seq = int(item["seq"]) if type(item.get("seq")) is int and int(item["seq"]) >= 0 else None
+        _d_hist = list(session.get("diagnosticHistory") or [])
+        _last_d = _d_hist[-1] if (_d_hist and isinstance(_d_hist[-1], dict)) else {}
+        _same_diag = (
+            _last_d.get("revision") == _d_rev
+            and _last_d.get("step") == own_step
+            and _last_d.get("seq") == _d_seq
+            and ((_last_d.get("fact") or {}).get("reason") == _d_reason)
+            and ((_last_d.get("fact") or {}).get("rawStatus") == "unknown")
+        )
+        if not _same_diag:
+            _d_rec = _diag.classify_failure(
+                stage="assertion",
+                raw_status="unknown",
+                exit_code=None,
+                command=_raw_lbl,
+                reason=_d_reason,
+                missing_evidence=True,
+                log_text=_d_reason,
+                source_label="transcript_reconcile",
+            )
+            _d_rec["revision"] = _d_rev
+            if type(own_step) is int and own_step >= 0:
+                _d_rec["step"] = own_step
+            if _d_seq is not None:
+                _d_rec["seq"] = _d_seq
+            session["diagnostics"] = _d_rec
+            _d_hist.append(_d_rec)
+            session["diagnosticHistory"] = _d_hist[-128:]
             changed = True
     return changed

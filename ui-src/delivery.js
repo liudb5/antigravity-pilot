@@ -2,7 +2,16 @@
 const get = id => document.getElementById(id);
 const statuses = {
   passed: '通过', failed: '失败', unknown: '结果不明', stale: '已过期', untested: '未执行',
+  blocked: '阻塞', needs_human_review: '待人工核对', pending: '待执行', not_applicable: '不适用',
 };
+
+function formatEvidenceTime(ts) {
+  if (!Number.isInteger(ts) || ts <= 0) return '无证据时间';
+  const dt = new Date(ts * 1000);
+  if (Number.isNaN(dt.getTime())) return '无证据时间';
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())} UTC`;
+}
 let selected = '';
 let current = null;
 
@@ -90,6 +99,7 @@ function summary(el, session) {
   const passed = checks.filter(c => c.status === 'passed').length;
   const pending = checks.filter(c => c.blocking && c.status !== 'failed').length;
   const issues = session?.findings?.length || 0;
+  const relStatus = session?.scopes?.release?.status;
   let title = session ? '尚无校验记录' : '等待首次会话';
   let hint = session ? '完成修改并运行项目检查后，在这里核对结果。' : '在 Antigravity 中开始任务后，点击上方刷新。';
   let tone = '';
@@ -97,7 +107,9 @@ function summary(el, session) {
     title = failed ? '有检查失败' : pending || !passed ? '等待复验' : issues ? '测试变更待复核' : '已记录检查通过';
     tone = failed ? 'failed' : pending || !passed || issues ? 'stale' : 'passed';
     hint = [passed + ' 项通过', failed && failed + ' 项失败', pending && pending + ' 项待验证',
-      issues && issues + ' 条测试变更提示'].filter(Boolean).join('  ·  ');
+      issues && issues + ' 条测试变更提示',
+      relStatus && relStatus !== 'passed' && '发布：' + (statuses[relStatus] || relStatus),
+    ].filter(Boolean).join('  ·  ');
   }
   if (session?.recovered) {
     title = '会话状态已恢复';
@@ -129,10 +141,48 @@ function refreshVerification() {
   get('report-box').classList.add('hidden');
   get('report-text').textContent = '';
   summary(get('verify-proof'), session);
+  const scopeBox = get('scope-list');
+  if (scopeBox) {
+    const scopes = session?.scopes;
+    const scopeRows = [];
+    if (scopes) {
+      for (const key of ['development', 'delivery', 'release']) {
+        const layer = scopes[key];
+        if (!layer) continue;
+        const row = line(`${layer.label}范围 · ${layer.summaryText || ''}`, statuses[layer.status] || layer.status, layer.status);
+        const meta = [
+          layer.configSource && `来源 ${layer.configSource}`,
+          layer.revision != null && `r${layer.revision}`,
+          formatEvidenceTime(layer.checkedAt),
+        ].filter(Boolean).join(' · ');
+        row.firstChild.append(node('small', '', meta));
+        if (Array.isArray(layer.gaps) && layer.gaps.length) {
+          row.firstChild.append(node('small', 'scope-gap', `缺口：${layer.gaps.slice(0, 3).join('；')}`));
+        }
+        scopeRows.push(row);
+      }
+    }
+    const br = session?.blindReview;
+    if (br && br.status && br.status !== 'not_applicable') {
+      const brStatus = br.status;
+      const brRow = line('完工独立盲审', statuses[brStatus] || brStatus, brStatus);
+      const brMeta = [
+        br.planId && `计划 ${br.planId}`,
+        br.revision != null && `r${br.revision}`,
+        br.purpose && `目的 ${br.purpose}`,
+        br.legacy && '仅历史布尔标记',
+        br.unresolvedCount > 0 && `未决项 ${br.unresolvedCount}`,
+      ].filter(Boolean).join(' · ');
+      if (brMeta) brRow.firstChild.append(node('small', '', brMeta));
+      scopeRows.push(brRow);
+    }
+    scopeBox.replaceChildren(...scopeRows);
+  }
   const rows = checks.map(check => {
     const row = line(check.name, statuses[check.status], check.status);
     const details = [check.required ? '必需' : '已观察', check.revision != null && 'r' + check.revision,
-      check.exitCode != null && '退出码 ' + check.exitCode, check.priorFailure && '此前失败'];
+      check.exitCode != null && '退出码 ' + check.exitCode, check.priorFailure && '此前失败',
+      check.checkedAt && formatEvidenceTime(check.checkedAt)];
     row.firstChild.prepend(node('small', '', details.filter(Boolean).join(' · ')));
     return row;
   });
@@ -148,6 +198,59 @@ function refreshVerification() {
   });
   get('finding-list').replaceChildren(...(warnings.length ? warnings :
     [node('p', 'control-desc', '暂无需要复核的测试变更。')]));
+  const diagBox = get('diag-list');
+  if (diagBox) {
+    const diag = session?.diagnostics;
+    const diagRows = [];
+    if (diag && diag.current) {
+      const cur = diag.current;
+      const pos = cur.lastCheckedPosition || {};
+      const gaps = Array.isArray(cur.windowGaps) ? cur.windowGaps : [];
+      const curRow = line(`当前修订 r${cur.revision}`, `待办 ${cur.todoCount || 0} 项`, (cur.todoCount || 0) > 0 ? 'stale' : 'passed');
+      curRow.firstChild.append(node('small', '', `核对 step=${pos.step ?? '未知'} seq=${pos.seq ?? '未知'} · 缺口：${gaps.length ? gaps.join('、') : '无'}`));
+      diagRows.push(curRow);
+      const latest = diag.latest;
+      if (latest && latest.factKind) {
+        const fact = latest.fact || {};
+        const susp = latest.suspected || {};
+        const fRow = line(`事实：${latest.factKind} (${fact.stage || ''})`, fact.rawStatus || 'unknown', latest.blocking ? 'failed' : 'passed');
+        fRow.firstChild.append(node('small', '', `退出码 ${fact.exitCode ?? '无'} · 推测(${susp.status || 'none'})：${susp.cause || '无'}`));
+        diagRows.push(fRow);
+      }
+      const hist = Array.isArray(diag.historical) ? diag.historical : [];
+      if (hist.length) {
+        const hSummary = hist.slice(0, 3).map(h => `r${h.revision}(${h.todoCount || 0})`).join(' · ');
+        const hRow = line(`历史修订保留 ${hist.length} 个`, hSummary, 'stale');
+        diagRows.push(hRow);
+      }
+    }
+    diagBox.replaceChildren(...(diagRows.length ? diagRows :
+      [node('p', 'control-desc', '暂无诊断归因记录。')]));
+  }
+  const receiptBox = get('receipt-list');
+  if (receiptBox) {
+    const rs = session?.receiptSummary;
+    const rsRows = [];
+    if (rs && rs.receiptState) {
+      const rsLabels = {
+        not_received: '尚未收到',
+        reconciled_with_issue: '已核销但有问题',
+        certified: '通过认证',
+      };
+      const rsTone = rs.receiptState === 'certified' ? 'passed' : (rs.receiptState === 'not_received' ? 'stale' : 'failed');
+      const bi = rs.buildIdentity || {};
+      const stateRow = line('回执三态', rsLabels[rs.receiptState] || rs.receiptState, rsTone);
+      stateRow.firstChild.append(node('small', '', `版本 ${bi.version || '未知'} · 构建 ${(bi.buildDigest || '').slice(0, 12) || '未知'} · 执行 ${rs.executionCount || 0} 次`));
+      rsRows.push(stateRow);
+      const dispRow = line(`派发账本 ${rs.dispatchCount || 0}`, `活跃 ${rs.activeDispatchCount || 0} · 未知 ${rs.unknownDispatchCount || 0} · 冲突 ${rs.conflictCount || 0} · 取消 ${rs.cancelledCount || 0}`, (rs.conflictCount || rs.unknownDispatchCount) ? 'failed' : (rs.activeDispatchCount ? 'stale' : 'passed'));
+      const adv = rs.reuseAdvice || {};
+      const recAct = rs.recoveryAction || 'allow_new';
+      dispRow.firstChild.append(node('small', '', `恢复：${recAct} · 仅查询 ${rs.queryOnlyCount || 0} 条 · 复用建议：${adv.advice || 'rerun'}（skipEnforced=false）`));
+      rsRows.push(dispRow);
+    }
+    receiptBox.replaceChildren(...(rsRows.length ? rsRows :
+      [node('p', 'control-desc', '暂无构建与回执记录。')]));
+  }
 }
 
 export function selectReview(id) {

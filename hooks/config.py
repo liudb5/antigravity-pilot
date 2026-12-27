@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import threading
 import time
 from contextlib import contextmanager
@@ -61,6 +62,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "prePlanReview": False,
     "postPlanBlindReview": False,
     "maxRetries": 3,
+    "metricsEnabled": True,
+    "maxSubagentsPerTurn": 0,
+    "maxTurnDurationSec": 0,
+    "maxTurnTokens": 0,
     "deliveryTestGate": False,
     "deliveryTestCmd": "",
     "requiredChecks": [],
@@ -186,6 +191,9 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "maxRetries": (0, 50),
     "auditRetentionDays": (1, 90),
     "circuitBreakerThreshold": (1, 20),
+    "maxSubagentsPerTurn": (0, 20),
+    "maxTurnDurationSec": (0, 7200),
+    "maxTurnTokens": (0, 10_000_000),
 }
 
 _BOOL_FIELDS: frozenset[str] = frozenset(
@@ -197,6 +205,7 @@ _BOOL_FIELDS: frozenset[str] = frozenset(
         "preferBuiltinSubagents",
         "prePlanReview",
         "postPlanBlindReview",
+        "metricsEnabled",
     }
 )
 _LIST_FIELDS: frozenset[str] = frozenset({"sensitivePathPatterns", "sensitivePathAllowlist", "requiredChecks"})
@@ -316,6 +325,10 @@ WORKSPACE_SAFE_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "prePlanReview",
         "postPlanBlindReview",
         "maxRetries",
+        "metricsEnabled",
+        "maxSubagentsPerTurn",
+        "maxTurnDurationSec",
+        "maxTurnTokens",
         "deliveryTestGate",
         "deliveryTestCmd",
         "requiredChecks",
@@ -366,6 +379,28 @@ def _is_safe_workspace_allow_pattern(raw_pat: Any) -> bool:
     return True
 
 
+def _read_delivery_manifest(ws_root: Path) -> dict[str, str]:
+    """只读读取工作区 .agents/pilot-checks.json 声明的交付检查标签清单（不执行任何命令）。"""
+    raw = _read_json_file(ws_root / ".agents" / "pilot-checks.json")
+    checks = raw.get("checks")
+    if not isinstance(checks, dict):
+        return {}
+    out: dict[str, str] = {}
+    for tag, spec in list(checks.items())[:32]:
+        tag_s = str(tag).strip()[:48]
+        if not tag_s:
+            continue
+        if isinstance(spec, list) and spec and all(isinstance(x, str) and x.strip() for x in spec):
+            cmd_str = shlex.join([x.strip() for x in spec])
+        elif isinstance(spec, str) and spec.strip():
+            cmd_str = spec.strip()
+        else:
+            continue
+        if len(cmd_str) <= 300:
+            out[tag_s] = cmd_str
+    return out
+
+
 def load_config(
     workspace_paths: list[str] | None = None,
     data_dir: str | Path | None = None,
@@ -378,12 +413,29 @@ def load_config(
     merged.update({k: v for k, v in global_raw.items() if k in DEFAULT_CONFIG})
     raw_cmd = merged.get("deliveryTestCmd")
     trusted_test_cmd = raw_cmd.strip()[:300] if isinstance(raw_cmd, str) else ""
+    req_source = "global" if isinstance(global_raw.get("requiredChecks"), list) and global_raw.get("requiredChecks") else "default"
+    cmd_source = "global" if isinstance(global_raw.get("deliveryTestCmd"), str) and global_raw.get("deliveryTestCmd", "").strip() else "default"
+    blind_review_source = "global" if isinstance(global_raw.get("postPlanBlindReview"), bool) else "default"
+    workspace_loaded = bool(workspace_paths and any(isinstance(w, str) and w.strip() for w in workspace_paths))
+    delivery_manifest: dict[str, str] = {}
+    has_ci_workflow = False
+    has_package_script = False
 
     if workspace_paths:
         for ws in workspace_paths:
             if not ws:
                 continue
             ws_root = Path(os.path.abspath(os.path.expanduser(ws)))
+            manifest = _read_delivery_manifest(ws_root)
+            if manifest:
+                delivery_manifest = manifest
+            try:
+                if (ws_root / ".github" / "workflows" / "ci.yml").is_file():
+                    has_ci_workflow = True
+                if (ws_root / "scripts" / "package.py").is_file():
+                    has_package_script = True
+            except OSError:
+                pass
             ws_cfg_path = ws_root / ".agents" / "agy-pilot.json"
             ws_raw = _read_json_file(ws_cfg_path)
             if not ws_raw:
@@ -402,6 +454,13 @@ def load_config(
                     _rank = {"off": 0, "force_ask": 1, "deny": 2}
                     if _rank.get(str(val), -1) < _rank.get(str(merged.get("circuitBreakerMode")), 1):
                         continue
+                if key in ("maxSubagentsPerTurn", "maxTurnDurationSec", "maxTurnTokens"):
+                    # 工作区不得放宽全局已启用的更严格正数预算
+                    cur_b = int(merged.get(key) or 0)
+                    if type(val) is not int or val < 0:
+                        continue
+                    if cur_b > 0 and (val == 0 or val > cur_b):
+                        continue
                 if key in ("requiredChecks", "deliveryTestCmd"):
                     from hooks.guards import check_dangerous_command, check_outbound_network
 
@@ -411,6 +470,12 @@ def load_config(
                     if any(check_dangerous_command(cmd) or check_outbound_network(cmd) for cmd in commands):
                         continue
                 merged[key] = val
+                if key == "requiredChecks" and isinstance(val, list) and val:
+                    req_source = "workspace"
+                elif key == "deliveryTestCmd" and isinstance(val, str) and val.strip():
+                    cmd_source = "workspace"
+                elif key == "postPlanBlindReview" and isinstance(val, bool):
+                    blind_review_source = "workspace"
 
             # 工作区白名单绑定当前工作区绝对路径，防止放行其他目录或家目录同名凭据
             if isinstance(ws_raw.get("sensitivePathAllowlist"), list):
@@ -430,6 +495,23 @@ def load_config(
     # 项目只声明验收项。锁内自定义权限始终取合并工作区前的用户配置（含空值）。
     if cfg["deliveryTestCmd"] != trusted_test_cmd:
         cfg["_trustedTestCmd"] = trusted_test_cmd
+    if cfg["requiredChecks"]:
+        eff_mode, eff_source = "requiredChecks", req_source
+    elif cfg["deliveryTestCmd"]:
+        eff_mode, eff_source = "deliveryTestCmd", cmd_source
+    else:
+        eff_mode, eff_source = "none", "default"
+    cfg["_configMeta"] = {
+        "requiredChecksSource": req_source,
+        "deliveryTestCmdSource": cmd_source,
+        "postPlanBlindReviewSource": blind_review_source,
+        "workspaceLoaded": workspace_loaded,
+        "effectiveCheckMode": eff_mode,
+        "effectiveCheckSource": eff_source,
+        "deliveryManifest": delivery_manifest,
+        "hasCiWorkflow": has_ci_workflow,
+        "hasPackageScript": has_package_script,
+    }
     return cfg
 
 

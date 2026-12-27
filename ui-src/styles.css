@@ -1554,8 +1554,9 @@ button:focus-visible, select:focus-visible, textarea:focus-visible {
   white-space: nowrap;
 }
 .review-value.passed { background: var(--success-bg); color: var(--success); }
-.review-value.failed { background: var(--danger-bg); color: var(--danger); }
-.review-value:is(.stale, .unknown) { background: var(--warn-bg); color: var(--warn); }
+.review-value:is(.failed, .blocked) { background: var(--danger-bg); color: var(--danger); }
+.review-value:is(.stale, .unknown, .needs_human_review) { background: var(--warn-bg); color: var(--warn); }
+.scope-gap { color: var(--warn); }
 .activity-row { font-size: 11.5px; align-items: baseline; justify-content: flex-start; }
 .activity-row time { color: var(--text-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .activity-row span { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }

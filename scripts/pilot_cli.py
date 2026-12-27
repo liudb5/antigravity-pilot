@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -77,12 +78,114 @@ def main() -> int:
     parser.add_argument("--verification", nargs="?", const="", metavar="CONV_ID", help="输出会话交付验收报告")
     parser.add_argument("--clear-session", metavar="CONV_ID", help="清理指定会话的 Pilot 状态和审计记录")
     parser.add_argument("--weekly-audit", action="store_true", help="离线扫描近 N 天本地会话日志并输出周度体检报告")
+    parser.add_argument("--replay-diagnostic", default=None, metavar="LOG", help="离线回放首屏诊断 NDJSON 日志并拆解阶段耗时")
+    parser.add_argument("--preflight", action="store_true", help="运行高成本任务前真实有界预检（连续快照 + 独立冷启动 MCP + 真 Chrome 首屏）")
+    parser.add_argument("--workspace", default=".", metavar="DIR", help="配合 --preflight 指定待预检工作区目录")
+    parser.add_argument("--snapshot-probes", type=int, default=5, help="配合 --preflight 指定连续快照次数（默认 5）")
+    parser.add_argument("--cold-start-probes", type=int, default=3, help="配合 --preflight 指定独立冷启动 MCP 次数（默认 3）")
+    parser.add_argument(
+        "--first-screen-probes", type=int, default=1,
+        help="配合 --preflight 指定真实 Chrome 首屏次数（默认 1，显式 0 仅探测快照和冷启动）",
+    )
+    parser.add_argument("--max-wait", type=float, default=900.0, help="配合 --preflight 指定等待上限秒数（默认 900，即 15 分钟）")
+    parser.add_argument("--max-attempts", type=int, default=None, help="配合 --preflight 指定最大尝试轮次（默认按等待上限重试，单轮可传 1 且保留 900s 截止）")
+    parser.add_argument("--retry-interval", type=float, default=10.0, help="配合 --preflight 指定未就绪重试间隔秒数（默认 10）")
+    parser.add_argument("--cancel-file", default=None, metavar="FILE", help="配合 --preflight 指定取消标志文件路径，文件存在即中止并清理子进程")
     parser.add_argument("--days", type=int, default=7, help="配合 --weekly-audit 使用，回溯天数（默认 7，范围 1–90）")
     parser.add_argument("--top", type=int, default=5, help="配合 --weekly-audit 使用，展示热点会话数量（默认 5）")
     parser.add_argument("--json", dest="as_json", action="store_true", help="配合 --weekly-audit 或 --verification 使用，以 JSON 格式输出")
     args = parser.parse_args()
 
     data_dir = resolve_data_dir(args.data_dir)
+
+    if args.preflight:
+        import signal
+        from core.diagnostics import (
+            compute_candidate_fingerprint,
+            run_bounded_preflight,
+            run_real_first_screen_probe,
+            run_real_mcp_cold_start_probe,
+            run_real_snapshot_probe,
+            terminate_process_cleanly,
+        )
+        from core.execution_receipt import compute_build_identity
+
+        ws_dir = Path(args.workspace).resolve()
+        cancel_path = Path(args.cancel_file) if args.cancel_file else None
+        active_procs: list[Any] = []
+        sig_cancelled = {"flag": False}
+
+        def _cleanup_all() -> None:
+            for p in list(active_procs):
+                terminate_process_cleanly(p)
+
+        def _on_signal(_signum: int, _frame: Any) -> None:
+            sig_cancelled["flag"] = True
+            _cleanup_all()
+
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGTERM, _on_signal)
+
+        def _is_cancelled() -> bool:
+            return bool(sig_cancelled["flag"] or (cancel_path is not None and cancel_path.exists()))
+
+        max_wait = max(0.0, float(args.max_wait))
+        preflight_started_at = time.monotonic()
+        deadline = preflight_started_at + max_wait if max_wait > 0.0 else None
+        build_id = compute_build_identity(_PLUGIN_ROOT)
+        result = run_bounded_preflight(
+            snapshot_probe=lambda: run_real_snapshot_probe(ws_dir, deadline=deadline),
+            cold_start_probe=lambda: run_real_mcp_cold_start_probe(
+                _PLUGIN_ROOT, active_procs=active_procs, deadline=deadline,
+            ),
+            first_screen_probe=lambda: run_real_first_screen_probe(
+                _PLUGIN_ROOT, active_procs=active_procs, cancel_check=_is_cancelled, deadline=deadline,
+            ),
+            snapshot_probes=max(1, int(args.snapshot_probes)),
+            cold_start_probes=max(1, int(args.cold_start_probes)),
+            first_screen_probes=args.first_screen_probes,
+            allow_without_first_screen=args.first_screen_probes == 0,
+            candidate_fingerprint_fn=lambda: compute_candidate_fingerprint(_PLUGIN_ROOT, ws_dir, deadline=deadline),
+            cancel_check=_is_cancelled,
+            cleanup_fn=_cleanup_all,
+            clock=time.monotonic,
+            max_wait_s=max_wait,
+            preflight_started_at=preflight_started_at,
+            retry_interval_s=max(0.0, float(args.retry_interval)),
+            max_attempts=args.max_attempts,
+        )
+        result["buildIdentity"] = build_id
+        result["command"] = " ".join(sys.argv)
+        if args.as_json:
+            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(
+                f"有界预检（样本不计正式通过）: status={result['status']} blocking={result['blocking']} "
+                f"reason={result['reason']} attempts={result['attempts']} "
+                f"firstScreenProbed={result['firstScreenProbed']} "
+                f"wait_ms={result['preflightWaitMs']} build={build_id['version']}:{build_id['buildDigest'][:12]}\n"
+            )
+        return 0 if result["status"] == "ready" else 1
+
+    if args.replay_diagnostic is not None:
+        from core.diagnostics import parse_first_screen_diagnostic_log
+
+        log_path = Path(args.replay_diagnostic)
+        if not log_path.is_file():
+            sys.stderr.write(f"错误: 诊断日志不存在 {log_path}\n")
+            return 2
+        replayed = parse_first_screen_diagnostic_log(
+            log_path.read_bytes(), source_label=log_path.name
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(replayed, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(
+                f"首屏诊断回放（样本不计正式通过）: open_ms={replayed['openMs']} "
+                f"limit_ms={replayed['limitMs']} over_limit={replayed['overLimit']} "
+                f"fact={replayed['factKind']}\n"
+            )
+        return 0
 
     if args.verification is not None:
         review = build_verification_report(args.verification or None, data_dir)

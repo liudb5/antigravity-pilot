@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from core import failure_tracker, verification  # noqa: E402
+from core import diagnostics, execution_receipt, failure_tracker, verification, worktree  # noqa: E402
 from core.redaction import command_label, fingerprint, redact, safe_path  # noqa: E402
 from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
@@ -35,12 +37,14 @@ from hooks.guards import (  # noqa: E402
     is_protected_guard_config_path,
     is_lock_safe_command,
     is_readonly_shell_command,
+    is_release_input_file,
     is_sensitive_path,
     is_source_file,
     normalize_tool_name,
 )
 from hooks.state import (  # noqa: E402
     append_audit,
+    build_receipt_summary,
     cleanup_old_sessions,
     clear_breaker_state,
     load_session,
@@ -51,19 +55,61 @@ from hooks.transcript_tail import (  # noqa: E402
     detect_subagent_or_swarm_worker,
     has_not_executed_in_transcript,
     inspect_call_in_transcript,
+    lookup_result_text,
     inspect_stop_brakes,
     inspect_wakeup_details,
     inspect_wakeup_steps,
     inspect_wakeup_user_rows,
     is_host_idle_notice,
+    is_trusted_transcript_against_anchors,
+    is_trusted_transcript_for_read,
+    is_verified_main_session_transcript_file,
     latest_step_index,
     lookup_planner_launch_call_id,
     lookup_planner_step_bounds,
     lookup_planner_step_calls,
     lookup_step_call_id,
     lookup_step_call_info,
+    lookup_subagent_launch_cancellation,
+    lookup_subagent_launch_receipt,
+    lookup_subagent_messages,
+    lookup_tool_call_text,
+    lookup_verified_subagent_launch_via_inbox,
+    parse_subagent_launch_receipt,
     resolve_transcript_path,
 )
+
+
+def _session_active_tx_anchors(session: dict[str, Any] | None) -> list[dict[str, int]]:
+    """收集会话当前活跃或本修订相关的 transcript 本地位置锚点（用于 Stop/Pre/Post 零打开防替换与防缩小校验）。"""
+    if not isinstance(session, dict):
+        return []
+    anchors = results.collect_tx_anchors(session, current_rev_only=True)
+    seen: set[tuple[tuple[str, int], ...]] = {tuple(sorted(a.items())) for a in anchors}
+
+    def _add(raw_pos: Any) -> None:
+        if not isinstance(raw_pos, dict):
+            return
+        clean = {
+            k: raw_pos[k]
+            for k in ("fileDev", "fileIno", "fileSize", "offset")
+            if type(raw_pos.get(k)) is int and raw_pos[k] >= 0
+        }
+        if not clean:
+            return
+        sig = tuple(sorted(clean.items()))
+        if sig not in seen:
+            seen.add(sig)
+            anchors.append(clean)
+
+    cur_rev = session.get("revision")
+    for p_ent in (session.get("pendingBlindReviews") or {}).values():
+        if isinstance(p_ent, dict):
+            _add(p_ent.get("lastCheckedPosition"))
+    for d_ent in (session.get("dispatchLedger") or {}).values():
+        if isinstance(d_ent, dict) and (d_ent.get("active") is True or d_ent.get("revision") == cur_rev):
+            _add(d_ent.get("lastCheckedPosition"))
+    return anchors
 
 # 会话级累计触达文件上限（防止超长会话状态文件无限增长）
 SESSION_EDITED_FILES_CAP = 200
@@ -80,7 +126,8 @@ _USER_REJECT_ERROR_RE = re.compile(
 _TURN_RESET: dict[str, Any] = {
     "turnSourceEdited": False,
     "dirtySinceLastTest": False, "lastTestPassed": None, "testWeakeningPrompted": False,
-    "lastStopActionCount": -1, "pauseRetries": False, "postPlanReviewDone": False,
+    "lastStopActionCount": -1, "pauseRetries": False, "pauseRetriesStep": None, "pauseRetriesSeq": 0,
+    "postPlanReviewDone": False,
     "postPlanReviewPrompted": False,
 }
 
@@ -96,15 +143,1776 @@ STOP_ALLOW_REASONS: frozenset[str] = frozenset(
 )
 
 
+_BLIND_REVIEW_INTENT_RE = re.compile(
+    r"(?:盲审|完工复核|完工独立|独立盲审|独立复核|对照[^\n。；;]{0,24}计划|核销[^\n。；;]{0,24}计划|核查[^\n。；;]{0,24}diff|diff\s*审查|代码审查|验收复核|变更审计)"
+    r"|\b(?:blind\s+review|post[- ]?plan\s+review|review\s+(?:the\s+)?(?:git\s+)?diff|verify\s+against\s+(?:the\s+)?plan|audit\s+(?:the\s+)?diff)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_BLIND_REVIEW_ACTION_RE = re.compile(
+    r"(?:执行|开展|进行|完成|做|补做|启动)\s*(?:1\s*轮)?[^\n。；;]{0,16}(?:盲审|完工独立|独立复核|完工复核|代码审查|验收复核|变更审计)"
+    r"|(?:完工独立盲审|完工盲审|独立盲审|完工复核|验收复核|变更审计)"
+    r"|(?:对照[^\n。；;]{0,24}计划[^\n。；;]{0,24}(?:盲审|复核|审查|核销|核对|审阅))"
+    r"|(?:核销[^\n。；;]{0,24}计划)"
+    r"|(?:核查[^\n。；;]{0,24}diff|diff\s*审查)"
+    r"|\b(?:post[- ]?plan\s+review|blind\s+review\s+(?:the\s+|against\s+)?(?:plan|diff|changes?)|review\s+(?:the\s+)?(?:git\s+)?diff|verify\s+against\s+(?:the\s+)?plan|audit\s+(?:the\s+)?diff)\b",
+    re.IGNORECASE,
+)
+_INVESTIGATION_ROLE_RE = re.compile(
+    r"(?:代码库(?:探索|调研|检索)|调研员|侦察员|排查|探索者)"
+    r"|\b(?:codebase\s+)?(?:explorer|researcher|scout|investigator|archaeologist)\b",
+    re.IGNORECASE,
+)
+_REVIEW_ROLE_RE = re.compile(
+    r"(?:盲审|复核|审查|审计|验收)|\b(?:reviewer|auditor|blind\s+review|post[- ]?plan\s+review)\b",
+    re.IGNORECASE,
+)
+_INVESTIGATION_INTENT_RE = re.compile(
+    r"(?:^|\s)(?:搜一下|搜索|查一下|查看|排查|探索|调研|梳理|了解|看看|找一下|读取|代码库检索)"
+    r"|\b(?:explore|explorer|search|investigat|lookup|inspect\s+docs?|read\s+readme|codebase\s+research)\b",
+    re.IGNORECASE,
+)
+_REVIEW_VERDICT_LINE_RE = re.compile(
+    r"^\s*(?:VERDICT|CONCLUSION|盲审结论|复核结论)\s*[:：]\s*"
+    r"(PASS|PASSED|READY|APPROVED|BLOCKED|FAIL|FAILED|REJECTED|INCOMPLETE|UNKNOWN|NEEDS_HUMAN_REVIEW|通过|无阻塞|阻塞|不通过|未通过|待人工核对|无法确认|不确定)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_REVIEW_UNRESOLVED_LINE_RE = re.compile(
+    r"^\s*(?:未决(?:项|问题)|阻塞(?:项|问题)|unresolved(?:_?count)?|blocking_?issues?)\s*[:：=]\s*([^\n]+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PASS_VERDICT_TOKENS = frozenset({"PASS", "PASSED", "READY", "APPROVED", "通过", "无阻塞"})
+_BLOCK_VERDICT_TOKENS = frozenset({"BLOCKED", "FAIL", "FAILED", "REJECTED", "阻塞", "不通过", "未通过"})
+_INCONCLUSIVE_VERDICT_TOKENS = frozenset({"INCOMPLETE", "UNKNOWN", "NEEDS_HUMAN_REVIEW", "待人工核对", "无法确认", "不确定"})
+_ISSUE_LIST_KEYS = ("issues", "unresolved", "unresolvedIssues", "blockers", "findings")
+
+
+def _metrics_enabled(config: dict[str, Any] | None) -> bool:
+    if not isinstance(config, dict):
+        return True
+    val = config.get("metricsEnabled", True)
+    return val is not False
+
+
+def _bump_runtime_metric(
+    session: dict[str, Any],
+    config: dict[str, Any] | None,
+    field: str,
+    delta: int = 1,
+) -> None:
+    """在指标采集开启时递增脱敏运行计次；关闭时保持静默且不影响任何判定。"""
+    if not _metrics_enabled(config) or delta <= 0:
+        return
+    rm = session.get("runtimeMetrics")
+    if not isinstance(rm, dict):
+        from hooks.state import DEFAULT_RUNTIME_METRICS  # noqa: PLC0415
+
+        rm = session["runtimeMetrics"] = {**DEFAULT_RUNTIME_METRICS, "worktreeSamplesMs": []}
+    if field in rm and type(rm[field]) is int:
+        rm[field] = int(rm[field]) + delta
+
+
+def _record_worktree_sample(
+    session: dict[str, Any],
+    config: dict[str, Any] | None,
+    snap: dict[str, Any] | None,
+) -> None:
+    """仅在指标采集开启且实际发生工作树扫描时记录非负毫秒耗时样本。"""
+    if not _metrics_enabled(config) or not isinstance(snap, dict):
+        return
+    if str(snap.get("status") or "") in ("", "none"):
+        return
+    elapsed = snap.get("elapsedMs")
+    if type(elapsed) is not int or elapsed < 0:
+        return
+    rm = session.get("runtimeMetrics")
+    if not isinstance(rm, dict):
+        from hooks.state import DEFAULT_RUNTIME_METRICS  # noqa: PLC0415
+
+        rm = session["runtimeMetrics"] = {**DEFAULT_RUNTIME_METRICS, "worktreeSamplesMs": []}
+    samples = list(rm.get("worktreeSamplesMs") or [])
+    samples.append(elapsed)
+    rm["worktreeSamplesMs"] = samples[-64:]
+
+
+def _record_diagnostic_event(
+    session: dict[str, Any],
+    *,
+    post_is_check: bool,
+    final_status: str,
+    final_reason: str,
+    error: str,
+    code: int | None,
+    cmd_text: str,
+    post_tree_raw: dict[str, Any],
+    mid_test_changed: bool,
+    revision: int,
+    step: int | None,
+    seq: int | None,
+    is_in_progress: bool = False,
+) -> None:
+    """仅记录脱敏诊断归因与阶段耗时（不改变任何既有门禁或通过规则，不删除历史修订记录）。"""
+    wt = post_tree_raw if isinstance(post_tree_raw, dict) else {}
+    wt_status = str(wt.get("status") or "")
+    if not post_is_check and wt_status not in ("truncated", "unreadable", "unstable"):
+        return
+    if is_in_progress:
+        return
+    if final_status == "passed" and not mid_test_changed and wt_status in ("", "none", "ok"):
+        return
+    err_low = str(error or "").lower()
+    is_assert = "assertionerror" in err_low or "assert " in err_low or (
+        post_is_check and final_status == "failed" and type(code) is int and code != 0 and "timeout" not in err_low
+    )
+    is_timeout = "timeout" in err_low or "time_limit" in str(final_reason) or wt.get("reason") == "time_limit"
+    is_cancel = "cancel" in err_low or final_status == "cancelled"
+    stage = (
+        "git_snapshot"
+        if wt_status in ("truncated", "unreadable", "unstable") or final_reason in ("time_limit", "concurrent_change", "scope_changed")
+        else "assertion"
+    )
+    elapsed_ms = wt.get("elapsedMs") if stage == "git_snapshot" and type(wt.get("elapsedMs")) is int else None
+    limit_ms = wt.get("maxMs") if stage == "git_snapshot" and type(wt.get("maxMs")) is int else (
+        worktree.DEFAULT_MAX_MS if stage == "git_snapshot" else None
+    )
+    rec = diagnostics.classify_failure(
+        stage=stage,
+        raw_status=final_status or wt_status or "unknown",
+        exit_code=code,
+        command=cmd_text,
+        elapsed_ms=elapsed_ms,
+        limit_ms=limit_ms,
+        reason=final_reason or str(wt.get("reason") or ""),
+        snapshot_status=wt_status,
+        file_count=wt.get("fileCount") if type(wt.get("fileCount")) is int else 0,
+        total_bytes=wt.get("totalBytes") if type(wt.get("totalBytes")) is int else 0,
+        access_errors=wt.get("accessErrors") if type(wt.get("accessErrors")) is int else 0,
+        concurrent_changes=wt.get("concurrentChanges") if type(wt.get("concurrentChanges")) is int else 0,
+        truncated_reason=str(wt.get("truncatedReason") or ""),
+        assertion_mismatch=is_assert and not mid_test_changed,
+        timed_out=is_timeout,
+        input_changed=mid_test_changed or wt_status == "unstable" or final_reason in ("concurrent_change", "scope_changed"),
+        missing_evidence=(final_status == "unknown" and code is None and not error and wt_status in ("", "none", "ok")),
+        cancelled=is_cancel,
+        log_text=error or cmd_text,
+        source_label="hook_run_command",
+    )
+    rec["revision"] = max(0, int(revision))
+    if type(step) is int and step >= 0:
+        rec["step"] = step
+    if type(seq) is int and seq >= 0:
+        rec["seq"] = seq
+    session["diagnostics"] = rec
+    hist = list(session.get("diagnosticHistory") or [])
+    hist.append(rec)
+    session["diagnosticHistory"] = hist[-128:]
+
+
+def _current_build_identity() -> dict[str, Any]:
+    return execution_receipt.compute_build_identity(_PLUGIN_ROOT)
+
+
+def _upsert_dispatch_ledger(
+    session: dict[str, Any],
+    key: str,
+    *,
+    seq: int | None = None,
+    revision: int | None = None,
+    plan_id: str | None = None,
+    target_digest: str | None = None,
+    role: str | None = None,
+    subagent_id: str | None = None,
+    step: int | None = None,
+    offset: int | None = None,
+    file_dev: int | None = None,
+    file_ino: int | None = None,
+    file_size: int | None = None,
+    cancelled: bool | None = None,
+    conflict: bool | None = None,
+    active: bool | None = None,
+    post_seen: bool | None = None,
+    interrupted: bool | None = None,
+    reconciled_after_restart: bool | None = None,
+    receipt_state: str | None = None,
+    reason: str | None = None,
+    transcript_path: Path | None = None,
+    preserve_existing_pos: bool = False,
+) -> None:
+    """维护派发恢复账本（保存身份、序号、目标、角色、子代理、最后核对位置、取消/冲突与三态）。"""
+    safe_key = str(key or "").strip()[:64]
+    if not safe_key:
+        return
+    ledger = session.get("dispatchLedger")
+    if not isinstance(ledger, dict):
+        ledger = session["dispatchLedger"] = {}
+    prev = dict(ledger.get(safe_key) or {})
+    prev_pos = dict(prev.get("lastCheckedPosition") or {}) if isinstance(prev.get("lastCheckedPosition"), dict) else {}
+    tx_replaced = False
+    keep_prev_pos = bool(
+        preserve_existing_pos
+        or (active is True and receipt_state == "not_received" and prev.get("active") is True and prev.get("receiptState") == "not_received")
+    )
+    if transcript_path is not None:
+        from hooks.transcript_tail import probe_transcript_position  # noqa: PLC0415
+
+        tx_probe = probe_transcript_position(
+            transcript_path,
+            prev_dev=prev_pos.get("fileDev") if type(prev_pos.get("fileDev")) is int else None,
+            prev_ino=prev_pos.get("fileIno") if type(prev_pos.get("fileIno")) is int else None,
+            prev_size=prev_pos.get("fileSize") if type(prev_pos.get("fileSize")) is int else None,
+            prev_offset=prev_pos.get("offset") if type(prev_pos.get("offset")) is int else None,
+        )
+        tx_replaced = bool(tx_probe.get("replaced"))
+        if offset is None and tx_probe.get("offset") is not None and not (keep_prev_pos and type(prev_pos.get("offset")) is int):
+            offset = tx_probe["offset"]
+        if file_dev is None and tx_probe.get("fileDev") is not None and not (keep_prev_pos and type(prev_pos.get("fileDev")) is int):
+            file_dev = tx_probe["fileDev"]
+        if file_ino is None and tx_probe.get("fileIno") is not None and not (keep_prev_pos and type(prev_pos.get("fileIno")) is int):
+            file_ino = tx_probe["fileIno"]
+        if file_size is None and tx_probe.get("fileSize") is not None and not (keep_prev_pos and type(prev_pos.get("fileSize")) is int):
+            file_size = tx_probe["fileSize"]
+    cur_pos = {
+        "step": step if (type(step) is int and step >= 0) else prev_pos.get("step"),
+        "seq": seq if (type(seq) is int and seq >= 0) else prev_pos.get("seq"),
+        "offset": offset if (type(offset) is int and offset >= 0) else prev_pos.get("offset"),
+        "fileDev": file_dev if (type(file_dev) is int and file_dev >= 0) else prev_pos.get("fileDev"),
+        "fileIno": file_ino if (type(file_ino) is int and file_ino >= 0) else prev_pos.get("fileIno"),
+        "fileSize": file_size if (type(file_size) is int and file_size >= 0) else prev_pos.get("fileSize"),
+    }
+    entry: dict[str, Any] = {
+        "dispatchId": safe_key,
+        "seq": int(seq) if (type(seq) is int and seq >= 0) else int(prev.get("seq") or 0),
+        "revision": int(revision) if (type(revision) is int and revision >= 0) else int(prev.get("revision") or 0),
+        "planId": str(plan_id if plan_id is not None else (prev.get("planId") or ""))[:32],
+        "targetDigest": str(target_digest if target_digest is not None else (prev.get("targetDigest") or ""))[:32],
+        "role": redact(str(role if role is not None else (prev.get("role") or "")))[:64],
+        "subagentId": str(subagent_id if subagent_id is not None else (prev.get("subagentId") or ""))[:128],
+        "lastCheckedPosition": cur_pos,
+        "cancelled": bool(prev.get("cancelled")) or bool(cancelled is True),
+        "conflict": bool(prev.get("conflict")) or bool(conflict is True),
+        "active": bool(active) if active is not None else bool(prev.get("active", True)),
+        "postSeen": bool(post_seen) if post_seen is not None else bool(prev.get("postSeen")),
+        "interrupted": bool(interrupted) if interrupted is not None else bool(prev.get("interrupted")),
+        "reconciledAfterRestart": bool(reconciled_after_restart) if reconciled_after_restart is not None else bool(prev.get("reconciledAfterRestart")),
+        "receiptState": str(receipt_state if receipt_state is not None else (prev.get("receiptState") or "not_received")),
+        "reason": redact(str(reason if reason is not None else (prev.get("reason") or "")))[:48],
+    }
+    if tx_replaced and entry["receiptState"] == "certified":
+        entry["receiptState"] = "unknown"
+        entry["reason"] = "transcript_replaced"
+    if entry["cancelled"] or entry["conflict"]:
+        entry["receiptState"] = "reconciled_with_issue"
+    ledger[safe_key] = entry
+    if len(ledger) > 64:
+        for old_k in sorted(ledger, key=lambda k: int((ledger.get(k) or {}).get("seq") or 0))[:-64]:
+            ledger.pop(old_k, None)
+
+
+def _record_command_execution_receipt(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    payload: dict[str, Any] | None = None,
+    workspace_dir: str | Path | None = None,
+    post_is_check: bool,
+    in_progress: bool,
+    event_key: str,
+    cmd_text: str,
+    final_status: str,
+    code: int | None,
+    error: str,
+    revision: int,
+    step: int | None,
+    seq: int | None,
+    final_tree: dict[str, Any] | None,
+    post_tree_raw: dict[str, Any],
+    mid_test_changed: bool,
+    evidence_source: str,
+    launch_plan_id: str = "",
+    launch_plan_bound: bool = False,
+    launch_build_identity: dict[str, Any] | None = None,
+    transcript_path: Path | None = None,
+    tx_pos: dict[str, Any] | None = None,
+    call_id: str = "",
+) -> None:
+    """记录绑定真实有界证据的独立执行记录（严禁占位伪造），并并行计算复用建议（不跳过检查）。"""
+    if not post_is_check or in_progress:
+        return
+    bi = _current_build_identity()
+    session["buildIdentity"] = bi
+    env_ver = execution_receipt.compute_env_identity()
+    launch_bi_clean = execution_receipt.sanitize_build_identity(launch_build_identity)
+    bi_mismatch = bool(
+        launch_bi_clean
+        and bi.get("buildDigest")
+        and launch_bi_clean.get("buildDigest") != bi.get("buildDigest")
+    )
+    eff_bi = launch_bi_clean if bi_mismatch else bi
+    rt_id = (
+        {
+            "version": str(launch_bi_clean.get("version") or "")[:32],
+            "buildDigest": str(launch_bi_clean.get("buildDigest") or "")[:64],
+            "python": str(env_ver.get("python") or "")[:24],
+            "pythonExecDigest": "",
+            "platform": str(env_ver.get("platform") or "")[:24],
+            "machine": str(env_ver.get("machine") or "")[:24],
+            "pluginRootDigest": "",
+        }
+        if bi_mismatch
+        else execution_receipt.compute_runtime_identity(_PLUGIN_ROOT, build_identity=bi, env_version=env_ver)
+    )
+    eff_plan_id = str(launch_plan_id) if launch_plan_bound else str(launch_plan_id or session.get("planId") or "")
+    wt_use = final_tree if isinstance(final_tree, dict) and final_tree else worktree.compact_snapshot(post_tree_raw)
+    if not wt_use:
+        wt_use = worktree.compact_snapshot(session.get("worktree"))
+    pol_d = execution_receipt.compute_policy_digest(config)
+    # 仅使用真实工作区快照 digest 与真实有界文件摘要；缺失/截断保持为空并记缺口，绝不伪造
+    inputs_d = str(wt_use.get("digest") or "") if wt_use.get("status") == "ok" else ""
+    eff_ws = workspace_dir or _workspace_dir_from_payload(payload or {})
+    art = execution_receipt.compute_workspace_artifact_digests(eff_ws)
+    raw_output = execution_receipt.extract_raw_output_from_payload(payload)
+    # 宿主可能先返回步骤预览，随后才写入 SYSTEM_MESSAGE。预览本身绝不充当执行日志。
+    pending_preview = ""
+    if (transcript_path and transcript_path.is_absolute() and len(transcript_path.parents) >= 2
+            and tx_pos and type(step) is int and step >= 0 and cmd_text.strip()
+            and len(raw_output.encode("utf-8", "replace")) <= execution_receipt.MAX_LOG_EVIDENCE_BYTES
+            and raw_output.startswith("The tool's output was truncated due to being too long. ")
+            and (transcript_path.parents[1] / "steps" / str(step) / "output.txt").as_uri() in raw_output):
+        preview_digest = hashlib.sha256(raw_output.encode("utf-8", "replace")).hexdigest()
+        if final_status == "unknown" and code is None:
+            # 保留缺日志的待对账记录，等待同一事件的真实终态。已落账的截断仍由合并规则保留。
+            pending_preview = preview_digest
+            raw_output = ""
+        elif type(code) is int and final_status in ("passed", "failed"):
+            full, gap = lookup_result_text(
+                transcript_path, step=step, call_id=call_id, expected_exit=code,
+                preview_digest=preview_digest, parent_session=str(session.get("conversationId") or ""),
+                command_hash=fingerprint(cmd_text.strip()), max_bytes=execution_receipt.MAX_LOG_EVIDENCE_BYTES,
+                prev_dev=tx_pos.get("fileDev"), prev_ino=tx_pos.get("fileIno"),
+                prev_size=tx_pos.get("fileSize"), prev_offset=tx_pos.get("offset"),
+            )
+            if full and not gap:
+                raw_output = full
+    real_ev = execution_receipt.extract_real_execution_evidence(raw_output)
+    if pending_preview:
+        real_ev["logDigest"] = pending_preview
+        real_ev["evidenceGaps"].append("awaiting_task_log")
+    all_gaps = list(dict.fromkeys([*(real_ev.get("evidenceGaps") or []), *(art.get("evidenceGaps") or [])]))
+    if not inputs_d and "missing_inputs_digest" not in all_gaps:
+        all_gaps.append("missing_inputs_digest")
+    if bi_mismatch and "build_changed_during_run" not in all_gaps:
+        all_gaps.append("build_changed_during_run")
+    parts = cmd_text.strip().split(None, 1)
+    cmd_args = parts[1] if len(parts) > 1 else ""
+    rec_status = "unknown" if mid_test_changed else str(final_status or "unknown")
+    rec = execution_receipt.build_execution_receipt(
+        execution_id=f"{event_key or 'anon'}:{revision}:{seq or 0}",
+        event_key=event_key,
+        project=str(session.get("projectName") or ""),
+        parent_session=str(session.get("conversationId") or ""),
+        plan_id=eff_plan_id,
+        revision=revision,
+        worktree=wt_use,
+        build_identity=eff_bi,
+        runtime_identity=rt_id,
+        command=cmd_text,
+        command_args=cmd_args,
+        inputs_digest=inputs_d,
+        dependencies_digest=art["dependenciesDigest"],
+        tests_digest=art["testsDigest"],
+        fixtures_digest=art["fixturesDigest"],
+        env_version=env_ver,
+        policy_digest=pol_d,
+        test_cases=real_ev["testCases"],
+        test_cases_complete=real_ev["testCasesComplete"],
+        skipped_count=real_ev["skippedCount"],
+        result_status=rec_status,
+        exit_code=code,
+        log_digest=real_ev["logDigest"],
+        log_truncated=real_ev["logTruncated"],
+        evidence_gaps=all_gaps,
+        mid_run_input_changed=mid_test_changed,
+        conflict=bi_mismatch,
+        cancelled=failure_tracker.cancelled(error),
+        step=step,
+        seq=seq,
+        source=evidence_source or "hook",
+    )
+    advice = execution_receipt.compute_reuse_advice(
+        {
+            "project": str(session.get("projectName") or ""),
+            "parent_session": str(session.get("conversationId") or ""),
+            "build_identity": bi,
+            "runtime_identity": rt_id,
+            "plan_id": str(session.get("planId") or ""),
+            "revision": revision,
+            "worktree": wt_use,
+            "command": cmd_text,
+            "command_args": cmd_args,
+            "inputs_digest": inputs_d,
+            "dependencies_digest": art["dependenciesDigest"],
+            "tests_digest": art["testsDigest"],
+            "fixtures_digest": art["fixturesDigest"],
+            "env_version": env_ver,
+            "policy_digest": pol_d,
+        },
+        session.get("executionReceipts") or [],
+    )
+    session["reuseAdvice"] = advice
+    execution_receipt.record_execution_receipt_idempotent(session, rec)
+
+
+def _attach_stop_receipt_summary(session: dict[str, Any], config: dict[str, Any]) -> bool:
+    """在 Stop 结算出口同步写入与 CLI/面板/交接卡完全同源的 receiptSummary。"""
+    has_ctx = bool(
+        session.get("executionReceipts")
+        or session.get("dispatchLedger")
+        or session.get("blindReview")
+        or session.get("stopSummary")
+    )
+    if not has_ctx:
+        return False
+    ss = dict(session.get("stopSummary") or {}) if isinstance(session.get("stopSummary"), dict) else {}
+    ss["receiptSummary"] = build_receipt_summary(session, config)
+    session["stopSummary"] = ss
+    return True
+
+
+def _extract_payload_tokens(payload: dict[str, Any] | None) -> int | None:
+    """从宿主可选 payload 中提取非负整数 Token 数；缺失时返回 None（绝不编造 0）。"""
+    if not isinstance(payload, dict):
+        return None
+    for key in ("totalTokens", "total_tokens"):
+        val = payload.get(key)
+        if type(val) is int and val >= 0:
+            return val
+    for box_key in ("usage", "tokenUsage", "token_usage"):
+        box = payload.get(box_key)
+        if not isinstance(box, dict):
+            continue
+        for k in ("totalTokens", "total_tokens"):
+            val = box.get(k)
+            if type(val) is int and val >= 0:
+                return val
+        inp = box.get("inputTokens", box.get("input_tokens"))
+        out = box.get("outputTokens", box.get("output_tokens"))
+        if type(inp) is int and inp >= 0 and type(out) is int and out >= 0:
+            return inp + out
+    return None
+
+
+def _record_turn_tokens(
+    session: dict[str, Any],
+    config: dict[str, Any] | None,
+    payload: dict[str, Any] | None,
+) -> bool:
+    """记录本轮可获 Token 预算与脱敏统计样本；缺失时记 missingSamples 且预算不误触发。"""
+    tok = _extract_payload_tokens(payload)
+    changed = False
+    if tok is not None:
+        session["turnTokensObserved"] = int(session.get("turnTokensObserved") or 0) + tok
+        changed = True
+    if not _metrics_enabled(config):
+        return changed
+    rm = session.get("runtimeMetrics")
+    if not isinstance(rm, dict):
+        from hooks.state import DEFAULT_RUNTIME_METRICS  # noqa: PLC0415
+
+        rm = session["runtimeMetrics"] = {**DEFAULT_RUNTIME_METRICS, "worktreeSamplesMs": []}
+    if tok is not None:
+        prev_total = rm.get("tokensObserved")
+        rm["tokensObserved"] = (int(prev_total) if type(prev_total) is int else 0) + tok
+        rm["tokenSamples"] = int(rm.get("tokenSamples") or 0) + 1
+    else:
+        rm["tokenMissingSamples"] = int(rm.get("tokenMissingSamples") or 0) + 1
+    return True
+
+
+def _issue_new_plan_id(session: dict[str, Any], seed_text: str = "") -> str:
+    """为新一轮规划/批准生成唯一脱敏 planId，并使旧计划盲审与子任务范围授权失效。"""
+    seq = int(session.get("planSeq") or 0) + 1
+    session["planSeq"] = seq
+    seed = f"{session.get('conversationId', 'default')}:{seq}:{fingerprint(seed_text)[:8]}"
+    plan_id = f"plan-{seq}-{fingerprint(seed)[:8]}"
+    session["planId"] = plan_id
+    session["authorizedDelegationScopes"] = []
+    session["pendingDelegationScopes"] = {}
+    verification.invalidate_blind_review(session, reason="new_plan")
+    return plan_id
+
+
+def _classify_subagent_purpose(sub_type: str, args: dict[str, Any]) -> str:
+    """结合角色与任务描述区分普通调研与明确完工盲审；优先排除普通调研角色/意图，避免调研提及“盲审”被误判。"""
+    role = str(args.get("Role") or args.get("role") or "").strip()
+    prompt = str(args.get("Prompt") or args.get("prompt") or "").strip()
+    combined = f"{role}\n{prompt}".strip()
+    if not combined:
+        return "unknown"
+    role_is_review = bool(role and _REVIEW_ROLE_RE.search(role))
+    role_is_investigation = bool(role and _INVESTIGATION_ROLE_RE.search(role) and not role_is_review)
+    if role_is_investigation:
+        return "investigation"
+    prompt_is_investigation = bool(prompt and _INVESTIGATION_INTENT_RE.search(prompt))
+    prompt_has_explicit_review_action = bool(prompt and _EXPLICIT_BLIND_REVIEW_ACTION_RE.search(prompt))
+    if prompt_is_investigation and not role_is_review and not prompt_has_explicit_review_action:
+        return "investigation"
+    if role_is_review or prompt_has_explicit_review_action or _BLIND_REVIEW_INTENT_RE.search(combined):
+        return "blind_review"
+    if sub_type == "pilot-reviewer" and not prompt_is_investigation:
+        return "blind_review"
+    return "investigation"
+
+
+def _parse_subagent_dispatch_meta(
+    tool_name: str, args: dict[str, Any]
+) -> tuple[str, str, str, str, str]:
+    """标准化提取子代理/工作流派发参数为 (sub_type, purpose, role, prompt, task_fp)。"""
+    sub_type = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
+    purpose = _classify_subagent_purpose(sub_type, args) if tool_name == "invoke_subagent" else "workflow"
+    role_txt = str(args.get("Role") or args.get("role") or "").strip()
+    prompt_txt = str(args.get("Prompt") or args.get("prompt") or "").strip()
+    task_fp = (
+        fingerprint(f"{sub_type}|{role_txt}|{prompt_txt}")[:16]
+        if (sub_type or role_txt or prompt_txt)
+        else ""
+    )
+    return sub_type, purpose, role_txt, prompt_txt, task_fp
+
+
+def _pop_pending_blind_review_start(
+    session: dict[str, Any],
+    *,
+    tool_name: str,
+    tool_call_id: str,
+    raw_sub_type: str,
+    raw_task_fp: str,
+) -> tuple[str, dict[str, Any] | None, bool]:
+    """按 tool_call_id 或唯一匿名匹配找回并弹出 PreToolUse 登记的盲审起点快照。"""
+    start_call_key = fingerprint(tool_call_id) if tool_call_id else ""
+    start_entry: dict[str, Any] | None = None
+    ambiguous_start = False
+    pbr_map = session.get("pendingBlindReviews")
+    if tool_name == "invoke_subagent" and isinstance(pbr_map, dict) and pbr_map:
+        if start_call_key and start_call_key in pbr_map:
+            start_entry = pbr_map.pop(start_call_key, None)
+        elif not tool_call_id:
+            anon_matches = [
+                (k, v)
+                for k, v in pbr_map.items()
+                if isinstance(v, dict)
+                and not v.get("hasId")
+                and (not raw_sub_type or v.get("agentType") == raw_sub_type)
+                and (not raw_task_fp or not v.get("taskFp") or v.get("taskFp") == raw_task_fp)
+            ]
+            if len(anon_matches) == 1:
+                start_call_key, start_entry = anon_matches[0]
+                pbr_map.pop(start_call_key, None)
+            elif len(anon_matches) > 1:
+                ambiguous_start = True
+    return start_call_key, start_entry, ambiguous_start
+
+
+def _is_prev_review_current(prev_review: dict[str, Any] | None, cur_plan: str, cur_rev: int) -> bool:
+    """判断既有盲审记录是否仍对应当前计划与源码版本且未过期。"""
+    return bool(
+        prev_review
+        and prev_review.get("planId") == cur_plan
+        and prev_review.get("revision") == cur_rev
+        and prev_review.get("status") not in ("stale", "")
+    )
+
+
+def _delegation_scope_key(
+    session: dict[str, Any], tool_name: str, sub_type: str, purpose: str
+) -> str:
+    """计算子任务委派的脱敏授权范围键（绑定 planId、revision、工具、角色类型与任务目的）。"""
+    plan_id = str(session.get("planId") or "")
+    rev = int(session.get("revision") or 0)
+    return fingerprint(f"deleg:{plan_id}:r{rev}:{tool_name}:{sub_type}:{purpose}")[:16]
+
+
+def _extract_subagent_conclusion(
+    payload: dict[str, Any],
+    *,
+    error: str,
+    host_status: str,
+    transcript_path: Path | None = None,
+    tool_call_id: str = "",
+    prev_dev: int | None = None,
+    prev_ino: int | None = None,
+    prev_size: int | None = None,
+    prev_offset: int | None = None,
+    max_bytes: int | None = None,
+) -> tuple[str, str, int, list[str]]:
+    """提取子 Agent 盲审的结构化结论，返回 (status, conclusion, unresolved_count, unresolved_summary)。"""
+    if error or host_status in results.NOT_EXECUTED or host_status in ("ERROR", "FAILED", "FAILURE"):
+        return "failed", "failed", 0, []
+
+    raw_result: Any = None
+    for key in ("reviewResult", "structuredOutput", "result", "toolResult", "output", "response"):
+        val = payload.get(key)
+        if val is not None and val != "":
+            raw_result = val
+            break
+
+    if raw_result is None and tool_call_id and transcript_path:
+        lk_kwargs: dict[str, Any] = {
+            "prev_dev": prev_dev,
+            "prev_ino": prev_ino,
+            "prev_size": prev_size,
+            "prev_offset": prev_offset,
+        }
+        if max_bytes is not None:
+            lk_kwargs["max_bytes"] = max_bytes
+        tx_text = lookup_tool_call_text(transcript_path, tool_call_id, **lk_kwargs)
+        if tx_text:
+            try:
+                parsed = json.loads(tx_text)
+                raw_result = parsed if isinstance(parsed, dict) else tx_text
+            except ValueError:
+                raw_result = tx_text
+
+    # 直接传入严格纯 JSON 对象字符串时同样解析为 dict 走结构化校验（不剥离围栏、不从自由文本抠取）
+    if isinstance(raw_result, str):
+        stripped_raw = raw_result.strip()
+        if stripped_raw.startswith("{") and stripped_raw.endswith("}"):
+            try:
+                parsed_direct = json.loads(stripped_raw)
+                if isinstance(parsed_direct, dict):
+                    raw_result = parsed_direct
+            except ValueError:
+                pass
+
+    if isinstance(raw_result, dict):
+        # 严格只接受显式审查结论字段（verdict / conclusion），绝不接受通用工具状态 status=OK / SUCCESS
+        verdict_vals: list[str] = []
+        for vk in ("verdict", "conclusion"):
+            if vk not in raw_result or raw_result.get(vk) is None:
+                continue
+            v_raw = raw_result.get(vk)
+            if not isinstance(v_raw, str) or not v_raw.strip():
+                return "needs_human_review", "inconclusive", 0, []
+            verdict_vals.append(v_raw.strip().upper())
+
+        parsed_kinds: set[str] = set()
+        for v_tok in verdict_vals:
+            if v_tok in _PASS_VERDICT_TOKENS:
+                parsed_kinds.add("passed")
+            elif v_tok in _BLOCK_VERDICT_TOKENS:
+                parsed_kinds.add("blocked")
+            elif v_tok in _INCONCLUSIVE_VERDICT_TOKENS:
+                parsed_kinds.add("needs_human_review")
+            else:
+                return "needs_human_review", "inconclusive", 0, []
+
+        # 缺失明确 verdict/conclusion 或两字段互相矛盾 -> 保守判待人工核对
+        if len(parsed_kinds) != 1:
+            return "needs_human_review", "inconclusive", 0, []
+        verdict_kind = next(iter(parsed_kinds))
+
+        # 严格校验 unresolvedCount / unresolved_count：只要存在就必须为严格非负整型（排除 bool/str/负数/float/None）
+        explicit_cnt: int | None = None
+        for ck in ("unresolvedCount", "unresolved_count"):
+            if ck not in raw_result:
+                continue
+            raw_cnt = raw_result.get(ck)
+            if type(raw_cnt) is not int or raw_cnt < 0:
+                return "needs_human_review", "inconclusive", 0, []
+            if explicit_cnt is not None and explicit_cnt != raw_cnt:
+                return "needs_human_review", "inconclusive", 0, []
+            explicit_cnt = raw_cnt
+
+        # 严格校验全部问题列表字段：只要非 None 必须是 list，绝不忽略字符串等非列表项；且仅存脱敏类别+指纹，绝不落盘原文
+        issue_tokens: list[str] = []
+        list_item_count = 0
+        has_empty_list = False
+        for lk in _ISSUE_LIST_KEYS:
+            if lk not in raw_result:
+                continue
+            raw_list = raw_result.get(lk)
+            if raw_list is None:
+                continue
+            if not isinstance(raw_list, list):
+                return "needs_human_review", "inconclusive", 0, []
+            if len(raw_list) == 0:
+                has_empty_list = True
+            list_item_count += len(raw_list)
+            for item in raw_list[:5]:
+                tok = verification.classify_review_issue_token(item)
+                if tok and tok not in issue_tokens:
+                    issue_tokens.append(tok)
+
+        total_unresolved = max(explicit_cnt or 0, list_item_count)
+        if verdict_kind == "blocked" or total_unresolved > 0:
+            return "blocked", "blocked", max(total_unresolved, 1), issue_tokens[:5]
+        if verdict_kind == "needs_human_review":
+            return "needs_human_review", "inconclusive", 0, issue_tokens[:5]
+        # verdict == passed：必须显式提供合法的 unresolvedCount == 0（或显式空列表 + 无矛盾计数）
+        if explicit_cnt == 0 or (explicit_cnt is None and has_empty_list):
+            return "passed", "passed", 0, []
+        return "needs_human_review", "inconclusive", 0, []
+
+    if isinstance(raw_result, str) and raw_result.strip():
+        text = raw_result.strip()
+        v_matches = [m.group(1).strip().upper() for m in _REVIEW_VERDICT_LINE_RE.finditer(text)]
+        v_kinds: set[str] = set()
+        for tok in v_matches:
+            if tok in _PASS_VERDICT_TOKENS:
+                v_kinds.add("passed")
+            elif tok in _BLOCK_VERDICT_TOKENS:
+                v_kinds.add("blocked")
+            elif tok in _INCONCLUSIVE_VERDICT_TOKENS:
+                v_kinds.add("needs_human_review")
+        if len(v_kinds) != 1:
+            return "needs_human_review", "inconclusive", 0, []
+        text_kind = next(iter(v_kinds))
+
+        u_matches = [m.group(1).strip() for m in _REVIEW_UNRESOLVED_LINE_RE.finditer(text)]
+        parsed_u: int | None = None
+        for u_raw in u_matches:
+            if not re.fullmatch(r"\d+", u_raw):
+                return "needs_human_review", "inconclusive", 0, []
+            u_val = int(u_raw)
+            if parsed_u is not None and parsed_u != u_val:
+                return "needs_human_review", "inconclusive", 0, []
+            parsed_u = u_val
+
+        if text_kind == "blocked" or (parsed_u is not None and parsed_u > 0):
+            return "blocked", "blocked", max(parsed_u or 0, 1), []
+        if text_kind == "passed" and parsed_u == 0:
+            return "passed", "passed", 0, []
+        return "needs_human_review", "inconclusive", 0, []
+
+    return "needs_human_review", "inconclusive", 0, []
+
+
+def _effective_anchor_fp(session: dict[str, Any] | None, payload: dict[str, Any] | None) -> str:
+    """无副作用预览当前会话执行目录锚点指纹（与 ensure_scope_anchor 的升格与锁定规则完全一致）。"""
+    return results.resolve_scope_anchor(session, payload)[0]
+
+
+def _has_reconcilable_settled_blind_review(session: dict[str, Any]) -> bool:
+    """判断当前修订已结算的异步盲审是否携带 subagentId，需要复查分批追加/更正的 SYSTEM_MESSAGE。"""
+    cur_plan = str(session.get("planId") or "")
+    cur_rev = int(session.get("revision") or 0)
+    cur_target = verification.current_review_target_digest(session)
+    cur_review = verification.compact_blind_review(session.get("blindReview"))
+    if not cur_review or cur_review.get("purpose") != "blind_review":
+        return False
+    if cur_review.get("status") in ("", "stale"):
+        return False
+    if not str(cur_review.get("subagentId") or "").strip():
+        return False
+    if not cur_plan or cur_review.get("planId") != cur_plan:
+        return False
+    if cur_review.get("revision") != cur_rev:
+        return False
+    if cur_review.get("targetDigest") and cur_target and cur_review.get("targetDigest") != cur_target:
+        return False
+    return True
+
+
+def _has_pending_reconcilable_blind_review(session: dict[str, Any]) -> bool:
+    """判断会话是否存在需要补查启动回执、核销权威取消预登记项或复查迟到 SYSTEM_MESSAGE 的盲审。"""
+    pbr = session.get("pendingBlindReviews")
+    if isinstance(pbr, dict) and pbr:
+        for entry in pbr.values():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("purpose") != "blind_review":
+                continue
+            if entry.get("agentType") not in ("research", "pilot-reviewer"):
+                continue
+            if (
+                (entry.get("launched") is True and entry.get("subagentId"))
+                or entry.get("postSeen") is True
+                or bool(str(entry.get("callId") or "").strip())
+                or (type(entry.get("launchStep")) is int and entry["launchStep"] >= 0)
+            ):
+                return True
+    return _has_reconcilable_settled_blind_review(session)
+
+
+def _reconcile_pending_blind_reviews(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    transcript_path: Path | None,
+    *,
+    current_tree: dict[str, Any] | None = None,
+    allow_unverified_wait: bool = False,
+) -> tuple[bool, bool]:
+    """对原生异步盲审执行晚落盘启动回执补查与原始可信 SYSTEM_MESSAGE 迟到核销。
+
+    严格校验：本次派发、子身份(sender)、已完成态(DONE)、原始可信来源(SYSTEM_MESSAGE+SYSTEM)、
+    步号顺序(不提前)、计划、修订、工作树与无冲突结论；缺证据或冲突一律保持未认证。
+    返回 (changed, reconciled_unverified)。
+    """
+    pbr_map = session.get("pendingBlindReviews")
+    has_pbr = isinstance(pbr_map, dict) and bool(pbr_map)
+    has_settled_recheck = _has_reconcilable_settled_blind_review(session)
+    if (not has_pbr and not has_settled_recheck) or not transcript_path:
+        return False, False
+    if not isinstance(pbr_map, dict):
+        pbr_map = {}
+
+    changed = False
+    reconciled_unverified = False
+    scanned_sub_ids: set[str] = set()
+    cur_plan = str(session.get("planId") or "")
+    cur_rev = int(session.get("revision") or 0)
+    cur_target = verification.current_review_target_digest(session)
+    # 若调用方显式传入了本次采样 current_tree（含 status="none" 失根或 unreadable/truncated/unstable），
+    # 绝不静默回退读取陈旧的 session["worktree"]，避免失根回调借旧快照误认证已被外部暗改的工作树。
+    has_explicit_tree = isinstance(current_tree, dict)
+    if has_explicit_tree:
+        eff_tree = (
+            worktree.compact_snapshot(current_tree)
+            if current_tree.get("status") not in ("", "none", None)
+            else {}
+        )
+    else:
+        eff_tree = worktree.compact_snapshot(session.get("worktree"))
+    has_wt_baseline = verification.has_worktree_baseline(session)
+
+    unlaunched_step_counts: dict[int, int] = {}
+    for pv in pbr_map.values():
+        if not isinstance(pv, dict):
+            continue
+        if pv.get("purpose") != "blind_review" or pv.get("launched") is True or pv.get("subagentId"):
+            continue
+        ls_val = pv.get("launchStep")
+        if type(ls_val) is int and ls_val >= 0:
+            unlaunched_step_counts[ls_val] = unlaunched_step_counts.get(ls_val, 0) + 1
+
+    ordered_keys = sorted(
+        list(pbr_map.keys()),
+        key=lambda k: int((pbr_map.get(k) or {}).get("seq") or 0),
+    )
+    for p_key in ordered_keys:
+        entry = pbr_map.get(p_key)
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("purpose") != "blind_review":
+            continue
+        sub_type = str(entry.get("agentType") or "")
+        if sub_type not in ("research", "pilot-reviewer"):
+            continue
+
+        # 提取当前派发条目的已追踪启动位置，统一用于阶段 0 取消核验、阶段 1 启动回执与直返文本补查
+        _p_led = (session.get("dispatchLedger") or {}).get(str(p_key)) or {}
+        _p_lp = _p_led.get("lastCheckedPosition") if isinstance(_p_led.get("lastCheckedPosition"), dict) else {}
+        _p_dev = _p_lp.get("fileDev") if type(_p_lp.get("fileDev")) is int else None
+        _p_ino = _p_lp.get("fileIno") if type(_p_lp.get("fileIno")) is int else None
+        _p_size = _p_lp.get("fileSize") if type(_p_lp.get("fileSize")) is int else None
+        _p_off = _p_lp.get("offset") if type(_p_lp.get("offset")) is int else None
+
+        # 阶段 0：跨修订自动退休已被权威日志明确取消的未启动预登记条目（绝不认证通过或抹除既有盲审结论）
+        if entry.get("launched") is not True and not entry.get("subagentId"):
+            raw_cid_c = str(entry.get("callId") or "").strip()
+            ls_c = entry.get("launchStep") if type(entry.get("launchStep")) is int and entry["launchStep"] >= 0 else None
+            ambiguous_ls = ls_c is not None and unlaunched_step_counts.get(ls_c, 0) > 1
+            if raw_cid_c or (ls_c is not None and not ambiguous_ls):
+                is_cancelled, _ = lookup_subagent_launch_cancellation(
+                    transcript_path,
+                    tool_call_id=raw_cid_c,
+                    launch_step=(None if ambiguous_ls else ls_c),
+                    sub_type=sub_type,
+                    task_fp=str(entry.get("taskFp") or ""),
+                    prev_dev=_p_dev,
+                    prev_ino=_p_ino,
+                    prev_size=_p_size,
+                    prev_offset=_p_off,
+                )
+                if is_cancelled:
+                    pbr_map.pop(p_key, None)
+                    pend_scopes_c = session.get("pendingDelegationScopes")
+                    if isinstance(pend_scopes_c, dict):
+                        pend_scopes_c.pop(p_key, None)
+                    changed = True
+                    _upsert_dispatch_ledger(
+                        session,
+                        str(p_key),
+                        seq=int(entry.get("seq") or 0),
+                        revision=int(entry.get("revision") or 0),
+                        plan_id=str(entry.get("planId") or ""),
+                        target_digest=str(entry.get("targetDigest") or ""),
+                        step=ls_c,
+                        cancelled=True,
+                        active=False,
+                        receipt_state="reconciled_with_issue",
+                        reason="launch_cancelled",
+                        transcript_path=transcript_path,
+                    )
+                    continue
+
+        # 阶段 1：PostToolUse 早于日志落盘时的安全补查（按 callId / postStep / launchStep + taskFp 严格匹配）
+        need_inbox_fallback = False
+        if entry.get("postSeen") is True and not (entry.get("launched") is True and entry.get("subagentId")):
+            claimed_ids = {
+                str(v.get("subagentId") or "").strip()
+                for v in pbr_map.values()
+                if isinstance(v, dict) and str(v.get("subagentId") or "").strip()
+            }
+            raw_cid = str(entry.get("callId") or "").strip()
+            post_step = entry.get("postStep") if type(entry.get("postStep")) is int else None
+            launch_step = entry.get("launchStep") if type(entry.get("launchStep")) is int else None
+            task_fp = str(entry.get("taskFp") or "")
+            found_sub_id, receipt_step = lookup_subagent_launch_receipt(
+                transcript_path,
+                tool_call_id=raw_cid,
+                step_idx=post_step,
+                launch_step=launch_step,
+                sub_type=sub_type,
+                task_fp=task_fp,
+                claimed_subagent_ids=claimed_ids,
+                prev_dev=_p_dev,
+                prev_ino=_p_ino,
+                prev_size=_p_size,
+                prev_offset=_p_off,
+            )
+            if found_sub_id:
+                entry["launched"] = True
+                entry["subagentId"] = found_sub_id[:128]
+                if type(receipt_step) is int and receipt_step >= 0:
+                    prev_ls = entry.get("launchStep") if type(entry.get("launchStep")) is int else -1
+                    entry["launchStep"] = max(prev_ls, receipt_step)
+                changed = True
+            else:
+                # 仅在持有唯一 callId 且经追踪位置完整性校验的官方日志落盘非启动直返结论时，走结构化补证核销
+                if raw_cid and transcript_path is not None:
+                    from hooks.transcript_tail import (  # noqa: PLC0415
+                        FALLBACK_TAIL_READ_BYTES as _FB_LD,
+                        TAIL_READ_BYTES as _TAIL_LD,
+                    )
+
+                    try:
+                        _ld_fsize = transcript_path.lstat().st_size
+                    except OSError:
+                        _ld_fsize = 0
+                    _ld_limit = _FB_LD if (_p_off is not None and _ld_fsize > _TAIL_LD) else _TAIL_LD
+                    direct_tx = lookup_tool_call_text(
+                        transcript_path,
+                        raw_cid,
+                        max_bytes=_ld_limit,
+                        prev_dev=_p_dev,
+                        prev_ino=_p_ino,
+                        prev_size=_p_size,
+                        prev_offset=_p_off,
+                    )
+                    if direct_tx and not parse_subagent_launch_receipt(direct_tx):
+                        entry["_lateDirectText"] = direct_tx
+                if "_lateDirectText" not in entry:
+                    need_inbox_fallback = True
+        elif entry.get("launched") is not True and not entry.get("subagentId"):
+            need_inbox_fallback = True
+
+        if need_inbox_fallback:
+            # 阶段 1b：缺失 PostToolUse 或空 PostToolUse 延迟补查未命中时，仅在 postStep 缺失或精确等于 launchStep 时凭子代理 inbox 联合验证
+            parent_conv_id = str(session.get("conversationId") or "").strip()
+            raw_cid_ib = str(entry.get("callId") or "").strip()
+            launch_step_ib = entry.get("launchStep") if type(entry.get("launchStep")) is int else None
+            task_fp_ib = str(entry.get("taskFp") or "").strip()
+            if not (parent_conv_id and raw_cid_ib and launch_step_ib is not None and launch_step_ib >= 0 and task_fp_ib):
+                continue
+            if "postStep" in entry and entry.get("postStep") is not None:
+                ps_raw = entry.get("postStep")
+                if type(ps_raw) is not int or ps_raw != launch_step_ib:
+                    continue
+            claimed_ids_ib = {
+                str(v.get("subagentId") or "").strip()
+                for ok, v in pbr_map.items()
+                if ok != p_key and isinstance(v, dict) and str(v.get("subagentId") or "").strip()
+            }
+            settled_br = session.get("blindReview")
+            if isinstance(settled_br, dict):
+                settled_sub = str(settled_br.get("subagentId") or "").strip()
+                if settled_sub and str(settled_br.get("callKey") or "") != str(p_key):
+                    claimed_ids_ib.add(settled_sub)
+            found_sub_ib, receipt_step_ib = lookup_verified_subagent_launch_via_inbox(
+                transcript_path,
+                parent_conversation_id=parent_conv_id,
+                tool_call_id=raw_cid_ib,
+                launch_step=launch_step_ib,
+                sub_type=sub_type,
+                task_fp=task_fp_ib,
+                claimed_subagent_ids=claimed_ids_ib,
+                prev_dev=_p_dev,
+                prev_ino=_p_ino,
+                prev_size=_p_size,
+                prev_offset=_p_off,
+            )
+            if not found_sub_ib:
+                continue
+            entry["launched"] = True
+            entry["subagentId"] = found_sub_ib[:128]
+            if type(receipt_step_ib) is int and receipt_step_ib >= 0:
+                prev_ls_ib = entry.get("launchStep") if type(entry.get("launchStep")) is int else -1
+                entry["launchStep"] = max(prev_ls_ib, receipt_step_ib)
+            # 仅清理待确认作用域，未经完整 PostToolUse 绝不写入 authorizedDelegationScopes
+            pend_scopes_ib = session.get("pendingDelegationScopes")
+            if isinstance(pend_scopes_ib, dict):
+                pend_scopes_ib.pop(p_key, None)
+            changed = True
+
+        late_direct = entry.pop("_lateDirectText", None)
+        msgs: list[tuple[int | None, str]] = []
+        entry_sub_id = ""
+        entry_launch_step = entry.get("launchStep") if type(entry.get("launchStep")) is int else None
+        if isinstance(late_direct, str):
+            msgs = [(None, late_direct)]
+        else:
+            if entry.get("launched") is not True:
+                continue
+            sub_id = str(entry.get("subagentId") or "").strip()
+            if not sub_id:
+                continue
+            entry_sub_id = sub_id
+            _st_led = (session.get("dispatchLedger") or {}).get(str(p_key)) or {}
+            _st_lp = _st_led.get("lastCheckedPosition") if isinstance(_st_led.get("lastCheckedPosition"), dict) else {}
+            _st_dev = _st_lp.get("fileDev") if type(_st_lp.get("fileDev")) is int else None
+            _st_ino = _st_lp.get("fileIno") if type(_st_lp.get("fileIno")) is int else None
+            _st_size = _st_lp.get("fileSize") if type(_st_lp.get("fileSize")) is int else None
+            _st_off = _st_lp.get("offset") if type(_st_lp.get("offset")) is int else None
+            msgs = lookup_subagent_messages(
+                transcript_path,
+                sub_id,
+                min_step=entry_launch_step,
+                prev_dev=_st_dev,
+                prev_ino=_st_ino,
+                prev_size=_st_size,
+                prev_offset=_st_off,
+            )
+            if not msgs:
+                if transcript_path is not None:
+                    from hooks.transcript_tail import (  # noqa: PLC0415
+                        FALLBACK_TAIL_READ_BYTES as _FB_S1,
+                        TAIL_READ_BYTES as _TAIL_S1,
+                        probe_transcript_position as _probe_s1,
+                    )
+
+                    try:
+                        _s1_fsize = transcript_path.lstat().st_size
+                    except OSError:
+                        _s1_fsize = 0
+                    _s1_limit = _FB_S1 if (_st_off is not None and _s1_fsize > _TAIL_S1) else _TAIL_S1
+                    _s1_chk = _probe_s1(
+                        transcript_path,
+                        prev_dev=_st_dev,
+                        prev_ino=_st_ino,
+                        prev_size=_st_size,
+                        prev_offset=_st_off,
+                        max_bytes=_s1_limit,
+                    )
+                    _s1_reason = str(_s1_chk.get("reason") or "")
+                    # 尚无任何回执消息时，仅对明确篡改/非官方名/符号链接/文件替换进入阶段 2/3 告警；
+                    # 对官方日志单纯超出尾窗且尚未收到回执的活跃等待项保持继续等待，绝不误踢或覆写既有 blindReview。
+                    _s1_hard_tamper = bool(
+                        _s1_chk.get("replaced") is True
+                        or _s1_reason
+                        in (
+                            "unofficial_name",
+                            "symlink_rejected",
+                            "not_regular_file",
+                            "transcript_replaced",
+                        )
+                    )
+                    if not _s1_hard_tamper:
+                        continue
+                else:
+                    continue
+            scanned_sub_ids.add(sub_id)
+
+        # 阶段 2：解析全部命中回执并执行严格冲突检测（多条矛盾结论一律保持未认证）
+        parsed_outcomes: list[tuple[str, str, int, list[str]]] = []
+        for _, body in msgs:
+            parsed_outcomes.append(
+                _extract_subagent_conclusion({"result": body}, error="", host_status="DONE")
+            )
+
+        seen_statuses = {st for st, _, _, _ in parsed_outcomes}
+        merged_summary: list[str] = []
+        max_u_cnt = 0
+        for _, _, u_c, u_s in parsed_outcomes:
+            if u_c > max_u_cnt:
+                max_u_cnt = u_c
+            for tok in u_s:
+                if tok and tok not in merged_summary:
+                    merged_summary.append(tok)
+
+        conflict_detected = len(seen_statuses) > 1
+        if conflict_detected:
+            rev_status = "needs_human_review"
+            rev_conclusion = "inconclusive"
+            unresolved_cnt = max(max_u_cnt, 1) if "blocked" in seen_statuses else max_u_cnt
+            unresolved_summary = merged_summary[:5]
+        elif not seen_statuses:
+            rev_status = "needs_human_review"
+            rev_conclusion = "inconclusive"
+            unresolved_cnt = 0
+            unresolved_summary = []
+        else:
+            only_st = next(iter(seen_statuses))
+            if only_st == "passed":
+                rev_status, rev_conclusion, unresolved_cnt, unresolved_summary = "passed", "passed", 0, []
+            elif only_st == "blocked":
+                rev_status, rev_conclusion, unresolved_cnt, unresolved_summary = (
+                    "blocked",
+                    "blocked",
+                    max(max_u_cnt, 1),
+                    merged_summary[:5],
+                )
+            elif only_st == "failed":
+                rev_status, rev_conclusion, unresolved_cnt, unresolved_summary = "failed", "failed", 0, []
+            else:
+                rev_status, rev_conclusion, unresolved_cnt, unresolved_summary = (
+                    "needs_human_review",
+                    "inconclusive",
+                    0,
+                    merged_summary[:5],
+                )
+
+        # 阶段 3：严格校验计划、修订、目标摘要与工作树基线（含外部暗改与不可读/失根降级）
+        start_plan = str(entry.get("planId") or "")
+        start_rev = int(entry.get("revision") or 0)
+        start_target = str(entry.get("targetDigest") or "")
+        start_seq = int(entry.get("seq") or 0)
+        start_tree = worktree.compact_snapshot(entry.get("startTree"))
+        entry_has_wt = bool(start_tree or has_wt_baseline)
+
+        tree_changed = False
+        tree_unverified = False
+        if entry_has_wt:
+            start_ok = bool(start_tree.get("status") == "ok" and start_tree.get("digest"))
+            cur_ok = bool(eff_tree.get("status") == "ok" and eff_tree.get("digest"))
+            if not cur_ok and allow_unverified_wait and current_tree is None:
+                # 当前钩子未采样新鲜工作树时暂留待 Stop 采样核验，绝不跳过工作树检查提前认证
+                continue
+            if not start_ok or not cur_ok:
+                tree_unverified = True
+            else:
+                scope_diff = bool(
+                    start_tree.get("scopeId")
+                    and eff_tree.get("scopeId")
+                    and start_tree.get("scopeId") != eff_tree.get("scopeId")
+                )
+                if scope_diff or start_tree.get("digest") != eff_tree.get("digest"):
+                    tree_changed = True
+        elif isinstance(current_tree, dict) and current_tree.get("status") in (
+            "unreadable",
+            "truncated",
+            "unstable",
+        ):
+            tree_unverified = True
+
+        plan_changed = (not start_plan) or (start_plan != cur_plan)
+        rev_changed = start_rev != cur_rev
+        target_changed = bool(start_target and cur_target and start_target != cur_target)
+        is_stale_origin = plan_changed or rev_changed or target_changed or tree_changed
+
+        # 在接受 blindReview PASS 之前，先按启动 lastCheckedPosition 核验 transcript 是否被替换/缩小或存在未覆盖缺口
+        tx_untrusted_reason = ""
+        tx_replaced_now = False
+        if transcript_path is not None:
+            from hooks.transcript_tail import probe_transcript_position  # noqa: PLC0415
+
+            _prev_led = (session.get("dispatchLedger") or {}).get(str(p_key)) or {}
+            _prev_lp = _prev_led.get("lastCheckedPosition") if isinstance(_prev_led.get("lastCheckedPosition"), dict) else {}
+            _lp_dev = _prev_lp.get("fileDev") if type(_prev_lp.get("fileDev")) is int else None
+            _lp_ino = _prev_lp.get("fileIno") if type(_prev_lp.get("fileIno")) is int else None
+            _lp_size = _prev_lp.get("fileSize") if type(_prev_lp.get("fileSize")) is int else None
+            _lp_off = _prev_lp.get("offset") if type(_prev_lp.get("offset")) is int else None
+            # 阶段 3 授信新 PASS 严守 256KiB 主窗位置核验，确保未覆盖前序字节（如 followup_m 296KiB 缺口）一律拒收
+            _tx_chk = probe_transcript_position(
+                transcript_path,
+                prev_dev=_lp_dev,
+                prev_ino=_lp_ino,
+                prev_size=_lp_size,
+                prev_offset=_lp_off,
+            )
+            _tx_chk_reason = str(_tx_chk.get("reason") or "")
+            if _tx_chk.get("replaced") is True:
+                tx_replaced_now = True
+                tx_untrusted_reason = "transcript_replaced"
+            elif _tx_chk.get("gap") is True:
+                tx_untrusted_reason = _tx_chk_reason or "transcript_window_gap"
+            elif _tx_chk_reason in (
+                "missing_path",
+                "unofficial_name",
+                "symlink_rejected",
+                "not_regular_file",
+                "missing_file",
+                "io_error",
+                "transcript_replaced",
+                "transcript_window_gap",
+            ):
+                tx_untrusted_reason = _tx_chk_reason
+
+        prev_review = verification.compact_blind_review(session.get("blindReview"))
+        prev_is_cur = bool(
+            prev_review
+            and prev_review.get("planId") == cur_plan
+            and prev_review.get("revision") == cur_rev
+            and prev_review.get("status") not in ("stale", "")
+        )
+        prev_seq = int(prev_review.get("seq") or 0) if prev_review else 0
+        out_of_order_older = bool(prev_is_cur and (is_stale_origin or (prev_seq > start_seq)))
+
+        keep_pending_untrusted = bool(
+            tx_untrusted_reason and (rev_status == "passed" or not seen_statuses)
+        )
+        if not keep_pending_untrusted:
+            pbr_map.pop(p_key, None)
+            pend_scopes_done = session.get("pendingDelegationScopes")
+            if isinstance(pend_scopes_done, dict):
+                pend_scopes_done.pop(p_key, None)
+            changed = True
+        elif tx_untrusted_reason:
+            # 不可信日志下保留待核销盲审与待确认作用域，同时绝不覆盖既有启动锚点
+            changed = True
+        if out_of_order_older:
+            if tx_untrusted_reason:
+                _upsert_dispatch_ledger(
+                    session,
+                    str(p_key),
+                    active=keep_pending_untrusted,
+                    receipt_state="unknown",
+                    reason=tx_untrusted_reason,
+                    transcript_path=None,
+                    preserve_existing_pos=True,
+                )
+            continue
+
+        if is_stale_origin:
+            final_status = "stale"
+            final_conclusion = rev_conclusion
+            final_reason = (
+                "plan_changed"
+                if plan_changed
+                else ("worktree_changed" if tree_changed else "revision_or_target_changed")
+            )
+        elif conflict_detected:
+            final_status = "needs_human_review"
+            final_conclusion = "inconclusive"
+            final_reason = "conflicting_review_conclusions"
+        elif tx_untrusted_reason and (rev_status == "passed" or not seen_statuses):
+            final_status = "needs_human_review"
+            final_conclusion = "inconclusive"
+            final_reason = tx_untrusted_reason
+        elif tree_unverified and rev_status == "passed":
+            final_status = "needs_human_review"
+            final_conclusion = "inconclusive"
+            final_reason = "unverified_worktree"
+        else:
+            final_status = rev_status
+            final_conclusion = rev_conclusion
+            final_reason = (
+                "unresolved_issues"
+                if rev_status == "blocked"
+                else (
+                    "missing_structured_conclusion"
+                    if rev_status == "needs_human_review"
+                    else ("subagent_failed" if rev_status == "failed" else "")
+                )
+            )
+
+        review_entry = verification.compact_blind_review(
+            {
+                "planId": start_plan,
+                "revision": start_rev,
+                "targetDigest": start_target,
+                "purpose": "blind_review",
+                "agentType": sub_type,
+                "status": final_status,
+                "conclusion": final_conclusion,
+                "unresolvedCount": unresolved_cnt,
+                "unresolvedSummary": unresolved_summary,
+                "checkedAt": int(time.time()),
+                "seq": start_seq,
+                "callKey": str(p_key)[:64],
+                "taskFp": str(entry.get("taskFp") or "")[:32],
+                "reason": final_reason,
+                **({"subagentId": entry_sub_id} if entry_sub_id else {}),
+                **({"launchStep": entry_launch_step} if type(entry_launch_step) is int and entry_launch_step >= 0 else {}),
+            }
+        )
+        session["blindReview"] = review_entry
+        passed_now = bool(
+            not is_stale_origin
+            and not conflict_detected
+            and not tree_unverified
+            and not tx_untrusted_reason
+            and final_status == "passed"
+            and unresolved_cnt == 0
+            and bool(start_plan)
+            and bool(start_target)
+        )
+        session["postPlanReviewDone"] = passed_now
+        _upsert_dispatch_ledger(
+            session,
+            str(p_key),
+            seq=start_seq,
+            revision=start_rev,
+            plan_id=start_plan,
+            target_digest=start_target,
+            subagent_id=entry_sub_id,
+            step=entry_launch_step,
+            conflict=conflict_detected,
+            active=keep_pending_untrusted,
+            receipt_state=(
+                "certified"
+                if passed_now
+                else (
+                    "unknown"
+                    if tx_untrusted_reason and (rev_status == "passed" or not seen_statuses)
+                    else "reconciled_with_issue"
+                )
+            ),
+            reason=final_reason,
+            transcript_path=None if tx_untrusted_reason else transcript_path,
+            preserve_existing_pos=bool(tx_untrusted_reason),
+        )
+        if not passed_now and not plan_changed and not rev_changed:
+            reconciled_unverified = True
+        else:
+            if passed_now:
+                session["postPlanReviewPrompted"] = False
+
+    # 阶段 4：已结算的当前修订异步盲审分批复查（同子代理后续追加矛盾结论必须撤销旧认证并保留未决；重复同结论幂等；旧修订绝不污染新修订）
+    if _has_reconcilable_settled_blind_review(session):
+        cur_review = verification.compact_blind_review(session.get("blindReview"))
+        cur_sub_id = str(cur_review.get("subagentId") or "").strip()
+        if cur_sub_id and cur_sub_id not in scanned_sub_ids and transcript_path is not None:
+            from hooks.transcript_tail import (  # noqa: PLC0415
+                FALLBACK_TAIL_READ_BYTES as _FB_BYTES,
+                TAIL_READ_BYTES as _TAIL_BYTES,
+                probe_transcript_position as _probe_s4,
+            )
+
+            _s4_led = (session.get("dispatchLedger") or {}).get(str(cur_review.get("callKey") or cur_sub_id)) or {}
+            _s4_lp = _s4_led.get("lastCheckedPosition") if isinstance(_s4_led.get("lastCheckedPosition"), dict) else {}
+            _s4_dev = _s4_lp.get("fileDev") if type(_s4_lp.get("fileDev")) is int else None
+            _s4_ino = _s4_lp.get("fileIno") if type(_s4_lp.get("fileIno")) is int else None
+            _s4_size = _s4_lp.get("fileSize") if type(_s4_lp.get("fileSize")) is int else None
+            _s4_off = _s4_lp.get("offset") if type(_s4_lp.get("offset")) is int else None
+            try:
+                _s4_fsize = transcript_path.lstat().st_size
+            except OSError:
+                _s4_fsize = 0
+            # 阶段 4 复查已结算盲审时与 lookup_subagent_messages 实际 1MiB 读窗一致：<=1MiB 官方全文已完整覆盖可检出矛盾 BLOCKED，>1MiB 缺失/未覆盖 offset 仍严格拦截
+            _s4_limit = _FB_BYTES if _s4_fsize > _TAIL_BYTES else _TAIL_BYTES
+            _s4_chk = _probe_s4(
+                transcript_path,
+                prev_dev=_s4_dev,
+                prev_ino=_s4_ino,
+                prev_size=_s4_size,
+                prev_offset=_s4_off,
+                max_bytes=_s4_limit,
+            )
+            _s4_untrusted = bool(
+                _s4_chk.get("replaced") is True
+                or _s4_chk.get("gap") is True
+                or str(_s4_chk.get("reason") or "")
+                in (
+                    "missing_path",
+                    "unofficial_name",
+                    "symlink_rejected",
+                    "not_regular_file",
+                    "missing_file",
+                    "io_error",
+                    "transcript_replaced",
+                    "transcript_window_gap",
+                )
+            )
+            cur_launch_step = cur_review.get("launchStep") if type(cur_review.get("launchStep")) is int else None
+            if _s4_untrusted:
+                _s4_reason = str(_s4_chk.get("reason") or "")
+                _s4_call_key = str(cur_review.get("callKey") or cur_sub_id)
+                _s4_same_scope = bool(
+                    isinstance(_s4_led, dict)
+                    and _s4_led
+                    and int(_s4_led.get("revision") or 0) == int(session.get("revision") or 0)
+                    and (
+                        not str(_s4_led.get("planId") or "")
+                        or str(_s4_led.get("planId") or "") == str(session.get("planId") or "")
+                    )
+                )
+                # 保留 followup_r 2B 历史契约（绝不改写 blindReview / postPlanReviewDone，也不采信伪造消息）；
+                # 仅当当前官方日志确有替换 inode（基于已追踪基线）或真实 >1MiB 窗口缺口时，将当前台账降级为 unknown 以阻断当前交付认证。
+                _s4_real_gap = bool(
+                    (_s4_reason == "transcript_replaced" and _s4_off is not None)
+                    or (_s4_reason == "transcript_window_gap" and (_s4_off is not None or _s4_fsize > _FB_BYTES))
+                )
+                if (
+                    _s4_same_scope
+                    and _s4_real_gap
+                    and _s4_led.get("active") is not True
+                    and not _s4_led.get("conflict")
+                    and not _s4_led.get("cancelled")
+                    and str(_s4_led.get("receiptState") or "") == "certified"
+                ):
+                    _upsert_dispatch_ledger(
+                        session,
+                        _s4_call_key,
+                        active=False,
+                        receipt_state="unknown",
+                        reason=_s4_reason,
+                        transcript_path=None,
+                        preserve_existing_pos=True,
+                    )
+                    changed = True
+                    reconciled_unverified = True
+                recheck_msgs = []
+            else:
+                recheck_msgs = lookup_subagent_messages(
+                    transcript_path,
+                    cur_sub_id,
+                    min_step=cur_launch_step,
+                    prev_dev=_s4_dev,
+                    prev_ino=_s4_ino,
+                    prev_size=_s4_size,
+                    prev_offset=_s4_off,
+                )
+            if recheck_msgs:
+                re_outcomes = [
+                    _extract_subagent_conclusion({"result": body}, error="", host_status="DONE")
+                    for _, body in recheck_msgs
+                ]
+                re_statuses = {st for st, _, _, _ in re_outcomes}
+                re_summary: list[str] = list(cur_review.get("unresolvedSummary") or [])
+                re_max_u = int(cur_review.get("unresolvedCount") or 0)
+                for _, _, u_c, u_s in re_outcomes:
+                    if u_c > re_max_u:
+                        re_max_u = u_c
+                    for tok in u_s:
+                        if tok and tok not in re_summary:
+                            re_summary.append(tok)
+                re_summary = re_summary[:5]
+
+                prev_st = str(cur_review.get("status") or "")
+                prev_reason = str(cur_review.get("reason") or "")
+                prev_unverified_wt = (
+                    prev_st == "needs_human_review" and prev_reason == "unverified_worktree"
+                )
+                re_conflict = (
+                    len(re_statuses) > 1
+                    or (prev_st == "passed" and re_statuses != {"passed"})
+                    or (prev_st == "needs_human_review" and prev_reason == "conflicting_review_conclusions")
+                    or (
+                        prev_st in ("blocked", "failed", "needs_human_review")
+                        and not prev_unverified_wt
+                        and "passed" in re_statuses
+                    )
+                )
+                if re_conflict:
+                    new_st = "needs_human_review"
+                    new_concl = "inconclusive"
+                    new_reason = "conflicting_review_conclusions"
+                    new_u_cnt = max(re_max_u, 1) if ("blocked" in re_statuses or prev_st == "blocked") else re_max_u
+                    new_u_sum = re_summary
+                else:
+                    only_re_st = next(iter(re_statuses))
+                    if only_re_st == "passed":
+                        if prev_unverified_wt:
+                            # 原结论本为工作树不可核验降级的 PASS：无新消息/重复 PASS 时保持原状，绝不误判冲突或重置提示标志
+                            new_st, new_concl, new_reason, new_u_cnt, new_u_sum = (
+                                prev_st,
+                                str(cur_review.get("conclusion") or "inconclusive"),
+                                prev_reason,
+                                int(cur_review.get("unresolvedCount") or 0),
+                                list(cur_review.get("unresolvedSummary") or []),
+                            )
+                        else:
+                            new_st, new_concl, new_reason, new_u_cnt, new_u_sum = "passed", "passed", "", 0, []
+                    elif only_re_st == "blocked":
+                        new_st, new_concl, new_reason, new_u_cnt, new_u_sum = (
+                            "blocked",
+                            "blocked",
+                            "unresolved_issues",
+                            max(re_max_u, 1),
+                            re_summary,
+                        )
+                    elif only_re_st == "failed":
+                        new_st, new_concl, new_reason, new_u_cnt, new_u_sum = (
+                            "failed",
+                            "failed",
+                            "subagent_failed",
+                            re_max_u,
+                            re_summary,
+                        )
+                    else:
+                        new_st, new_concl, new_reason, new_u_cnt, new_u_sum = (
+                            "needs_human_review",
+                            "inconclusive",
+                            "missing_structured_conclusion",
+                            re_max_u,
+                            re_summary,
+                        )
+
+                state_changed = (
+                    new_st != prev_st
+                    or new_reason != prev_reason
+                    or new_u_cnt != int(cur_review.get("unresolvedCount") or 0)
+                    or new_u_sum != list(cur_review.get("unresolvedSummary") or [])
+                )
+                if state_changed:
+                    updated_review = verification.compact_blind_review(
+                        {
+                            **cur_review,
+                            "status": new_st,
+                            "conclusion": new_concl,
+                            "unresolvedCount": new_u_cnt,
+                            "unresolvedSummary": new_u_sum,
+                            "checkedAt": int(time.time()),
+                            "reason": new_reason,
+                        }
+                    )
+                    session["blindReview"] = updated_review
+                    if new_st != "passed":
+                        session["postPlanReviewDone"] = False
+                        session["postPlanReviewPrompted"] = False
+                        reconciled_unverified = True
+                    _upsert_dispatch_ledger(
+                        session,
+                        str(cur_review.get("callKey") or cur_sub_id),
+                        seq=int(cur_review.get("seq") or 0),
+                        revision=int(cur_review.get("revision") or 0),
+                        plan_id=str(cur_review.get("planId") or ""),
+                        target_digest=str(cur_review.get("targetDigest") or ""),
+                        subagent_id=cur_sub_id,
+                        step=cur_launch_step,
+                        conflict=re_conflict,
+                        active=False,
+                        receipt_state="certified" if new_st == "passed" else "reconciled_with_issue",
+                        reason=new_reason,
+                        transcript_path=transcript_path,
+                    )
+                    changed = True
+
+    return changed, reconciled_unverified
+
+
 def _breaker_mode(config: dict[str, Any]) -> str:
     """获取当前生效的熔断保护方式（force_ask 弹窗确认 / deny 硬锁写 / off 关闭）。"""
     return results.breaker_mode(config)
 
 
-def _reconcile_and_trip(session: dict[str, Any], config: dict[str, Any], transcript_path: Any) -> tuple[bool, bool]:
+def _workspace_dir_from_payload(payload: dict[str, Any]) -> str:
+    ws_paths = payload.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    cwd = payload.get("cwd")
+    return cwd.strip() if isinstance(cwd, str) and cwd.strip() else ""
+
+
+def _declared_files_from_session(session: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for field in ("editedSourceFiles", "sessionEditedFiles"):
+        for item in session.get(field) or ():
+            if isinstance(item, str) and item.strip() and item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
+
+
+_EXEC_DIR_ARG_KEYS: tuple[str, ...] = ("Cwd", "cwd", "WorkingDirectory", "workingDirectory")
+
+
+def _resolve_worktree_exec_dir(
+    payload: dict[str, Any], args: dict[str, Any] | None
+) -> tuple[str, str]:
+    """严格解析工作树采样用命令执行目录，返回 (规范目录, 无效原因码)。
+
+    若 args 显式携带目录键（即使为空串、空白、None 或非字符串），绝不静默回退到 payload.cwd 或工作区根目录。
+    """
+    if isinstance(args, dict):
+        for key in _EXEC_DIR_ARG_KEYS:
+            if key not in args:
+                continue
+            raw = args.get(key)
+            if raw is None:
+                return "", "empty_exec_dir"
+            if not isinstance(raw, str) or "\x00" in raw:
+                return "", "invalid_exec_dir"
+            val = raw.strip()
+            if not val:
+                return "", "empty_exec_dir"
+            if results._is_abs_path(val) or val.startswith("~"):
+                try:
+                    norm = results._norm_abs_dir(val)
+                except (OSError, RuntimeError, ValueError):
+                    return "", "invalid_exec_dir"
+                return (norm, "") if norm else ("", "invalid_exec_dir")
+            try:
+                base_dir = results.resolve_exec_dir(payload, None)
+            except (OSError, RuntimeError, ValueError):
+                return "", "invalid_exec_dir"
+            if not base_dir:
+                return "", "no_root"
+            try:
+                norm = results._norm_abs_dir(posixpath.join(base_dir, val.replace("\\", "/")))
+            except (OSError, RuntimeError, ValueError):
+                return "", "invalid_exec_dir"
+            return (norm, "") if norm else ("", "invalid_exec_dir")
+    if "cwd" in payload and payload.get("cwd") is not None:
+        cwd_raw = payload.get("cwd")
+        if not isinstance(cwd_raw, str) or "\x00" in cwd_raw:
+            return "", "invalid_exec_dir"
+        if cwd_raw.strip():
+            try:
+                norm = results._norm_abs_dir(cwd_raw)
+            except (OSError, RuntimeError, ValueError):
+                return "", "invalid_exec_dir"
+            return (norm, "") if norm else ("", "invalid_exec_dir")
+    return _workspace_dir_from_payload(payload), ""
+
+
+def _invalid_exec_dir_snapshot(
+    payload: dict[str, Any],
+    session_hint: dict[str, Any],
+    data_dir: Path,
+    reason: str,
+) -> dict[str, Any]:
+    """显式命令目录为空或非法时返回脱敏未核实结果，绝不回退或借用其他目录。"""
+    ws_dir = _workspace_dir_from_payload(payload)
+    prev_wt = session_hint.get("worktree") or {}
+    verifiable = worktree.has_verifiable_workspace(
+        ws_dir,
+        declared_files=_declared_files_from_session(session_hint),
+        exclude_dirs=[data_dir],
+        require_files=(isinstance(prev_wt, dict) and prev_wt.get("kind") == "files"),
+    )
+    if verifiable or verification.has_worktree_baseline(session_hint):
+        return {"status": "unreadable", "kind": "none", "reason": reason}
+    return {"status": "none", "kind": "none", "reason": reason}
+
+
+def _sample_worktree_unlocked(
+    payload: dict[str, Any],
+    session_hint: dict[str, Any],
+    data_dir: Path,
+    *,
+    exec_dir: str = "",
+    skip_transcript_verify: bool = False,
+) -> dict[str, Any]:
+    """在会话写锁外采集脱敏工作树摘要，排除插件自身 data_dir 及经严格核验的当前主会话未跟踪 transcript.jsonl。"""
+    ws_dir = _workspace_dir_from_payload(payload)
+    if not ws_dir and not exec_dir:
+        return {"status": "none", "kind": "none", "reason": "no_root"}
+    prev_wt = session_hint.get("worktree") or {}
+    verified_tp = (
+        None
+        if skip_transcript_verify
+        else is_verified_main_session_transcript_file(
+            resolve_transcript_path(payload),
+            payload=payload,
+            tx_anchors=_session_active_tx_anchors(session_hint),
+        )
+    )
+    return worktree.snapshot_worktree(
+        ws_dir,
+        exec_dir=exec_dir,
+        declared_files=_declared_files_from_session(session_hint),
+        exclude_dirs=[data_dir],
+        exclude_untracked_files=[verified_tp] if verified_tp is not None else (),
+        require_files=(isinstance(prev_wt, dict) and prev_wt.get("kind") == "files"),
+    )
+
+
+def _has_current_passed_check(session: dict[str, Any]) -> bool:
+    rev = int(session.get("revision") or 0)
+    return any(
+        isinstance(entry, dict) and entry.get("status") == "passed" and entry.get("revision") == rev
+        for entry in (session.get("checks") or {}).values()
+    )
+
+
+def _worktree_guard_state(session: dict[str, Any]) -> tuple[Any, ...]:
+    """提取锁外工作树采样的乐观并发守卫键（覆盖 revision、checkSeq、worktree 及当前 passed 快照）。"""
+    rev = int(session.get("revision") or 0)
+    seq = int(session.get("checkSeq") or 0)
+    wt = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
+    wt_sig = (
+        str(wt.get("status") or ""),
+        str(wt.get("kind") or ""),
+        str(wt.get("scopeId") or ""),
+        str(wt.get("digest") or ""),
+    )
+    passed_sig = tuple(
+        sorted(
+            (
+                str(k),
+                int(e.get("revision") or 0),
+                int(e.get("seq") or 0),
+                int(e.get("sub") or 0),
+                str(e.get("treeStatus") or ""),
+                str(e.get("treeScope") or ""),
+                str(e.get("treeDigest") or ""),
+            )
+            for k, e in (session.get("checks") or {}).items()
+            if isinstance(e, dict) and e.get("status") == "passed" and e.get("revision") == rev
+        )
+    )
+    return (rev, seq, wt_sig, passed_sig)
+
+
+def _effective_start_tree(
+    open_start_tree: dict[str, Any] | None,
+    post_tree_raw: dict[str, Any],
+    session: dict[str, Any],
+    post_is_check: bool,
+) -> dict[str, Any] | None:
+    """为待对账检查生成起点工作树摘要；Git/真实声明文件或已有基线缺失起点时填入不可核实占位。"""
+    if open_start_tree:
+        return open_start_tree
+    if not post_is_check:
+        return None
+    pt_kind = str(post_tree_raw.get("kind") or "")
+    if pt_kind in ("git", "files"):
+        return {"status": "unreadable", "kind": pt_kind, "reason": "no_start_snapshot"}
+    if str(post_tree_raw.get("status") or "") == "none" and verification.has_worktree_baseline(session):
+        prev_wt = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
+        out: dict[str, Any] = {"status": "unreadable", "reason": "no_start_snapshot"}
+        if prev_wt.get("kind") in ("git", "files"):
+            out["kind"] = prev_wt["kind"]
+        return out
+    return None
+
+
+def _reconcile_and_trip(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    transcript_path: Any,
+    *,
+    workspace_dir: str | Path | None = None,
+) -> tuple[bool, bool]:
     """逐条结算待对账调用并判定熔断，返回 (是否变更, 是否新触发熔断)。"""
     was_tripped = bool(session.get("circuitBreakerTripped"))
-    changed = results.reconcile_pending(session, config, transcript_path)
+    pending_before = len(session.get("pendingReconciles") or []) if transcript_path else 0
+    changed = results.reconcile_pending(
+        session,
+        config,
+        transcript_path,
+        workspace_dir=workspace_dir,
+        plugin_root=_PLUGIN_ROOT,
+    )
+    untrusted_diag_changed = results.record_untrusted_pending_check_diagnostics(
+        session,
+        config,
+        transcript_path,
+        workspace_dir=workspace_dir,
+        plugin_root=_PLUGIN_ROOT,
+    )
+    changed = changed or untrusted_diag_changed
+    if pending_before > 0:
+        pending_after = len(session.get("pendingReconciles") or [])
+        resolved = max(0, pending_before - pending_after)
+        _bump_runtime_metric(session, config, "reconcileAttempts", pending_before)
+        if resolved > 0:
+            _bump_runtime_metric(session, config, "reconcileSuccesses", resolved)
+            session["consecutiveNoopRuns"] = 0
+            session["lastStopEvidenceSig"] = ""
     if changed:
         results.trip_breaker_if_needed(session, config)
     return changed, (not was_tripped and bool(session.get("circuitBreakerTripped")))
@@ -526,6 +2334,10 @@ def _reset_turn_state(
     old_trimmed = bool(session.get("outcomeTrimmed"))
     was_tripped = bool(session.get("circuitBreakerTripped"))
     was_sticky = bool(session.get("breakerSticky"))
+    keep_review_done = bool(
+        session.get("postPlanReviewDone")
+        and verification.blind_review_status(session, config).get("verified")
+    )
     had_prior_tripped = results._any_prior_tripped(session)
     has_inflight = bool(
         session.get("calls")
@@ -567,6 +2379,8 @@ def _reset_turn_state(
         # 待回填的普通非只读命令跨轮保留（与 pendingReconciles 一致），落盘后由 account_outcome 按回合边界分桶归属
         session.update(_TURN_RESET, editedSourceFiles=kept_files, testWeakeningEvents=[], turnEditSteps=kept_steps,
                        turnEditOrder=kept_order)
+        if keep_review_done:
+            session["postPlanReviewDone"] = True
         if kept_files or kept_hidden:
             session["turnSourceEdited"] = True
             cur_verdict = verification.verdict(session)
@@ -577,6 +2391,8 @@ def _reset_turn_state(
         prior_outcomes = [rec for rec in old_outcomes if isinstance(rec, dict)]
         kept_outcomes = []
         session.update(_TURN_RESET, editedSourceFiles=[], testWeakeningEvents=[], turnEditSteps={}, turnEditOrder={})
+        if keep_review_done:
+            session["postPlanReviewDone"] = True
 
     # 计划审批与熔断授权相互独立。批准计划不能清除尚未解决的失败。
     breaker_mode = _breaker_mode(config)
@@ -875,7 +2691,11 @@ def _handle_pre_invocation(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
     """检测新一轮用户输入、注入零 Token 实时提示并在必要时注入最小系统约束（子 Agent 与宿主空闲通知跳过）。"""
-    if detect_subagent_or_swarm_worker(payload):
+    conv_id = payload.get("conversationId")
+    transcript_path = resolve_transcript_path(payload)
+    pre_inv_hint: dict[str, Any] = load_session(conv_id, data_dir=data_dir) if (conv_id and transcript_path) else {}
+    pre_inv_anchors = _session_active_tx_anchors(pre_inv_hint)
+    if detect_subagent_or_swarm_worker(payload, tx_anchors=pre_inv_anchors):
         return {}
     user_input = str(payload.get("lastUserInput") or "")
     if is_host_idle_notice(user_input):
@@ -883,17 +2703,20 @@ def _handle_pre_invocation(
     # 懒加载：路由正则仅新一轮用户输入时需要，避免每次工具调用都编译
     from hooks.routing import estimate_turn_mode, parse_turn_directives  # noqa: PLC0415
 
-    conv_id = payload.get("conversationId")
     initial_steps = payload.get("initialNumSteps")
     invocation_num = payload.get("invocationNum")
     model_name = str(payload.get("modelName") or "").strip()
-    transcript_path = resolve_transcript_path(payload)
-    user_rows, has_system_notice_in_tail, latest_sys_step = inspect_wakeup_user_rows(transcript_path)
+    user_rows, has_system_notice_in_tail, latest_sys_step = inspect_wakeup_user_rows(
+        transcript_path, tx_anchors=pre_inv_anchors
+    )
     user_steps = [s for s, _ in user_rows]
     latest_user_step = user_steps[-1] if user_steps else None
     input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
     breaker_triggered = False
+    pre_inv_tree_raw: dict[str, Any] | None = None
+    if transcript_path and _has_pending_reconcilable_blind_review(pre_inv_hint):
+        pre_inv_tree_raw = _sample_worktree_unlocked(payload, pre_inv_hint, data_dir)
 
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal inject_steps, breaker_triggered
@@ -997,7 +2820,30 @@ def _handle_pre_invocation(
                 invocation_restarted and not is_system_wakeup_now
             )
         is_new_turn = bool(user_input) and (input_changed or same_input_new_round)
-        session_dirty, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        session_dirty, breaker_triggered = _reconcile_and_trip(
+            session, config, transcript_path, workspace_dir=_workspace_dir_from_payload(payload)
+        )
+        if pre_inv_tree_raw is not None:
+            _record_worktree_sample(session, config, pre_inv_tree_raw)
+            if verification.apply_worktree_check(session, config, pre_inv_tree_raw):
+                session_dirty = True
+        if _has_pending_reconcilable_blind_review(session):
+            br_pre_changed, _ = _reconcile_pending_blind_reviews(
+                session,
+                config,
+                transcript_path,
+                current_tree=pre_inv_tree_raw,
+                allow_unverified_wait=True,
+            )
+            if br_pre_changed:
+                session_dirty = True
+        # 重启/额度恢复标记：仍活跃的派发项置 reconciledAfterRestart，避免盲目重复派发
+        dl_pre = session.get("dispatchLedger")
+        if isinstance(dl_pre, dict) and dl_pre:
+            for d_ent in dl_pre.values():
+                if isinstance(d_ent, dict) and d_ent.get("active") is True and not d_ent.get("reconciledAfterRestart"):
+                    d_ent["reconciledAfterRestart"] = True
+                    session_dirty = True
         if results.ensure_scope_anchor(session, payload):
             session_dirty = True
         if results.ensure_project_name(session, payload):
@@ -1025,7 +2871,9 @@ def _handle_pre_invocation(
             # 若上一轮修改了源码尚未验证且期间触发了 /compact，跨压缩延续交付测试门禁状态（在多步切分前采样脏标记）
             is_compact_turn = bool(
                 re.search(r"(?:^|\s)/compact\b", user_input.lower())
-                or inspect_stop_brakes(transcript_path).get("compactDetected")
+                or inspect_stop_brakes(
+                    transcript_path, tx_anchors=_session_active_tx_anchors(session)
+                ).get("compactDetected")
             )
             if is_compact_turn and (
                 session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
@@ -1152,7 +3000,21 @@ def _handle_pre_invocation(
             if latest_user_step is not None:
                 session["lastUserInputStep"] = latest_user_step
             verification.sync_requirements(session, config)
-            session.update(retryCount=0, turnOverrides=directives, pendingBreakerUnlockCallIds=[])
+            session.update(
+                retryCount=0,
+                turnOverrides=directives,
+                pendingBreakerUnlockCallIds=[],
+                lastCheckRunSig="",
+                consecutiveNoopRuns=0,
+                lastStopEvidenceSig="",
+                stopSummary={},
+                turnStartedAt=time.time(),
+                turnTokensObserved=0,
+                turnSubagentCount=0,
+            )
+            rm = session.get("runtimeMetrics")
+            if isinstance(rm, dict) and _metrics_enabled(config):
+                rm["turnSubagentDispatches"] = 0
             if "nextPromptPredictions" in directives:
                 session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
             if "quotaSaverMode" in directives:
@@ -1162,8 +3024,18 @@ def _handle_pre_invocation(
                 _push_turn_mark(session, initial_steps, reset=True)
 
             if directives.get("planRequested"):
+                _issue_new_plan_id(session, user_input)
+                session["explicitReviewRequired"] = bool(
+                    directives.get("requireBlindReview") and not directives.get("skipPlanReview")
+                )
                 session.update(planApproved=False, planLockActive=True)
             elif directives.get("isApproval") or directives.get("skipApproval"):
+                if not session.get("planId") or not session.get("planLockActive"):
+                    _issue_new_plan_id(session, user_input)
+                if directives.get("requireBlindReview") and not directives.get("skipPlanReview"):
+                    session["explicitReviewRequired"] = True
+                elif directives.get("skipPlanReview"):
+                    session["explicitReviewRequired"] = False
                 session.update(planApproved=True, planLockActive=False)
             elif (
                 config.get("routingMode") == "plan_first"
@@ -1177,7 +3049,17 @@ def _handle_pre_invocation(
                     )
                 )
                 if not session.get("planApproved") or is_major_new_task:
+                    if not session.get("planLockActive") or is_major_new_task:
+                        _issue_new_plan_id(session, user_input)
+                        session["explicitReviewRequired"] = bool(
+                            directives.get("requireBlindReview") and not directives.get("skipPlanReview")
+                        )
                     session.update(planApproved=False, planLockActive=True)
+            else:
+                if directives.get("requireBlindReview") and not directives.get("skipPlanReview"):
+                    session["explicitReviewRequired"] = True
+                elif directives.get("skipPlanReview"):
+                    session["explicitReviewRequired"] = False
 
             session_dirty = True
 
@@ -1285,6 +3167,8 @@ def _handle_pre_invocation(
             if policy_msgs:
                 messages.extend(policy_msgs)
 
+        if _record_turn_tokens(session, config, payload):
+            session_dirty = True
         if messages:
             inject_steps.append({"systemMessage": {"systemMessage": "\n".join(messages)}})
 
@@ -1305,8 +3189,10 @@ def _handle_pre_tool_use(
     tool_name = normalize_tool_name(tool_call.get("name"))
     tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
-    is_subagent = detect_subagent_or_swarm_worker(payload)
     session = load_session(conv_id, data_dir=data_dir)
+    is_subagent = detect_subagent_or_swarm_worker(
+        payload, tx_anchors=_session_active_tx_anchors(session)
+    )
     overrides = session.get("turnOverrides") or {}
     breaker_mode = _breaker_mode(config)
     breaker_active = bool(
@@ -1328,8 +3214,12 @@ def _handle_pre_tool_use(
             deny_step = payload.get("stepIdx", payload.get("step_idx"))
             deny_step_int = deny_step if type(deny_step) is int else None
             deny_cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
-            deny_dir_fp = results.dir_fingerprint(results.resolve_exec_dir(payload, args))
-            deny_is_check = bool(cmd and results.check_parts(cmd, config)[0])
+            deny_exec_dir = results.resolve_exec_dir(payload, args)
+            deny_dir_fp = results.dir_fingerprint(deny_exec_dir)
+            deny_anchor_fp = _effective_anchor_fp(session, payload)
+            deny_is_check = bool(
+                cmd and results.check_parts(cmd, config, exec_dir=deny_exec_dir, anchor_fp=deny_anchor_fp)[0]
+            )
 
             def mark_denied(current: dict) -> bool:
                 changed = False
@@ -1350,6 +3240,12 @@ def _handle_pre_tool_use(
                 return changed
 
             update_session(conv_id, mark_denied, data_dir=data_dir)
+        elif decision in ("ask", "force_ask") and not is_subagent and _metrics_enabled(config):
+            def _bump_confirm(current: dict[str, Any]) -> bool:
+                _bump_runtime_metric(current, config, "humanConfirmations")
+                return True
+
+            update_session(conv_id, _bump_confirm, data_dir=data_dir)
         append_audit("PreToolUse", decision, reason, conv_id, tool_name, data_dir)
         return {"decision": decision, "reason": reason}
 
@@ -1464,11 +3360,159 @@ def _handle_pre_tool_use(
     if not is_subagent and tool_name in SUBAGENT_DISPATCH_TOOLS:
         if overrides.get("noAgents"):
             return decide("deny", "[AGY Pilot] 本轮用户已明确禁用多 Agent。")
-        # 3.5 省额保缓存模式下对自动派发子 Agent / 工作流执行确定性确认门禁
+        sub_type, purpose, pre_role, _, task_fp = _parse_subagent_dispatch_meta(tool_name, args)
+        pre_sub_step = payload.get("stepIdx", payload.get("step_idx"))
+        pre_sub_step_int = pre_sub_step if type(pre_sub_step) is int and pre_sub_step >= 0 else None
+
+        # 在任何 ask 确认弹窗前登记盲审发起态快照（含预算上限确认与省额确认），避免用户放行后丢失起点
+        if tool_name == "invoke_subagent" and sub_type in ("research", "pilot-reviewer"):
+            cur_target_pre = verification.current_review_target_digest(session)
+            pre_c_key = fingerprint(tool_call_id) if tool_call_id else ""
+            # 接入 should_redispatch_execution：拦截活跃/未完成/中断/未知/冲突身份的重复派发
+            # 若旧条目已无 subagentId、无中断/冲突/重启标记且已诚实收口为 blindReview(needs_human_review, missing_structured_conclusion)，
+            # 则仅在同 dispatchId 重发时拦截，允许新独立 callId 执行补证（保护 r114 缺字段回退补证用例）。
+            raw_ledger_pre = session.get("dispatchLedger") if isinstance(session.get("dispatchLedger"), dict) else {}
+            cur_br_pre = verification.compact_blind_review(session.get("blindReview"))
+            filtered_ledger_pre: dict[str, Any] = {}
+            for dk, dv in raw_ledger_pre.items():
+                if not isinstance(dv, dict):
+                    continue
+                is_closed_missing_conclusion = bool(
+                    dk != pre_c_key
+                    and str(dv.get("dispatchId") or dk) != pre_c_key
+                    and not str(dv.get("subagentId") or "").strip()
+                    and not dv.get("interrupted")
+                    and not dv.get("conflict")
+                    and not dv.get("reconciledAfterRestart")
+                    and cur_br_pre.get("callKey") == dk
+                    and cur_br_pre.get("status") == "needs_human_review"
+                    and cur_br_pre.get("reason") == "missing_structured_conclusion"
+                )
+                if not is_closed_missing_conclusion:
+                    filtered_ledger_pre[dk] = dv
+            redisp = execution_receipt.should_redispatch_execution(
+                filtered_ledger_pre,
+                dispatch_id=pre_c_key,
+                target_digest=cur_target_pre,
+                require_started_or_post=True,
+            )
+            if not redisp["allowDispatch"] and redisp["action"] == "reconcile_first":
+                tp_pre = resolve_transcript_path(payload)
+                if tp_pre:
+                    def _try_rec_before_disp(current: dict[str, Any]) -> bool:
+                        c_br, _ = _reconcile_pending_blind_reviews(
+                            current, config, tp_pre, allow_unverified_wait=True
+                        )
+                        return c_br
+                    update_session(conv_id, _try_rec_before_disp, data_dir=data_dir)
+                    session = load_session(conv_id, data_dir=data_dir)
+                    redisp = execution_receipt.should_redispatch_execution(
+                        session.get("dispatchLedger"),
+                        dispatch_id=pre_c_key,
+                        target_digest=verification.current_review_target_digest(session),
+                        require_started_or_post=True,
+                    )
+            if not redisp["allowDispatch"]:
+                act = redisp["action"]
+                if act == "wait_existing":
+                    return decide(
+                        "deny",
+                        "[AGY Pilot 防重复派发] 检测到当前目标仍存在活跃或未完成的盲审执行，请等待现有子代理返回，不要重复派发。",
+                    )
+                if act == "reconcile_first":
+                    return decide(
+                        "deny",
+                        "[AGY Pilot 恢复核查] 检测到当前目标存在中断或未知状态的派发记录，请先补查核销后再决定是否重派。",
+                    )
+                return decide(
+                    "deny",
+                    "[AGY Pilot 身份冲突] 检测到当前目标存在冲突的派发或结论记录，请先人工核对解决冲突，禁止重派覆盖。",
+                )
+            pre_rev_tree = worktree.compact_snapshot(
+                _sample_worktree_unlocked(payload, session, data_dir)
+            )
+
+            def _register_blind_review_start(current: dict[str, Any]) -> bool:
+                verification.sync_blind_review_config(current, config)
+                if not current.get("worktree") and isinstance(pre_rev_tree, dict) and pre_rev_tree.get("status") == "ok":
+                    current["worktree"] = pre_rev_tree
+                r_seq = int(current.get("reviewSeq") or 0) + 1
+                current["reviewSeq"] = r_seq
+                pbr = current.get("pendingBlindReviews")
+                if not isinstance(pbr, dict):
+                    pbr = current["pendingBlindReviews"] = {}
+                c_key = fingerprint(tool_call_id) if tool_call_id else f"anon:{r_seq}"
+                entry: dict[str, Any] = {
+                    "seq": r_seq,
+                    "planId": str(current.get("planId") or ""),
+                    "revision": int(current.get("revision") or 0),
+                    "targetDigest": verification.current_review_target_digest(current),
+                    "purpose": purpose,
+                    "agentType": sub_type,
+                    "hasId": bool(tool_call_id),
+                    "taskFp": task_fp,
+                }
+                if tool_call_id:
+                    entry["callId"] = str(tool_call_id)[:128]
+                if pre_sub_step_int is not None:
+                    entry["launchStep"] = pre_sub_step_int
+                if pre_rev_tree:
+                    entry["startTree"] = pre_rev_tree
+                pbr[c_key] = entry
+                if len(pbr) > 32:
+                    for old_k in sorted(pbr, key=lambda k: int((pbr.get(k) or {}).get("seq") or 0))[:-32]:
+                        pbr.pop(old_k, None)
+                _upsert_dispatch_ledger(
+                    current,
+                    c_key,
+                    seq=r_seq,
+                    revision=int(current.get("revision") or 0),
+                    plan_id=str(current.get("planId") or ""),
+                    target_digest=str(entry.get("targetDigest") or ""),
+                    role=pre_role,
+                    step=pre_sub_step_int,
+                    cancelled=False,
+                    conflict=False,
+                    active=True,
+                    receipt_state="not_received",
+                    reason="",
+                    transcript_path=resolve_transcript_path(payload),
+                    preserve_existing_pos=True,
+                )
+                return True
+
+            update_session(conv_id, _register_blind_review_start, data_dir=data_dir)
+
+        max_sub = int(config.get("maxSubagentsPerTurn") or 0)
+        cur_sub = int(session.get("turnSubagentCount") or 0)
+        if max_sub > 0 and cur_sub >= max_sub:
+            return decide(
+                "ask",
+                f"[AGY Pilot 子任务预算] 本轮已派发 {cur_sub}/{max_sub} 次子任务达到预算上限；请确认是否继续派发，或改由主会话汇总收尾。",
+            )
+
+        # 3.5 省额保缓存模式下对自动派发子 Agent / 工作流执行确定性确认门禁（同一已授权范围不重复请求）
         if _effective_quota_saver(config, session):
-            return decide("ask", (
-                "[AGY Pilot 省额保缓存] 当前已开启省额保缓存模式，派发子 Agent/工作流将触发独立冷启动与更高配额消耗，请确认是否继续。"
-            ))
+            scope_key = _delegation_scope_key(session, tool_name, sub_type, purpose)
+            authorized = session.get("authorizedDelegationScopes") or []
+            if scope_key not in authorized:
+                pend_id = fingerprint(tool_call_id) if tool_call_id else f"scope:{scope_key}"
+
+                def _mark_quota_confirm(current: dict[str, Any]) -> bool:
+                    pend = current.get("pendingDelegationScopes")
+                    if not isinstance(pend, dict):
+                        pend = current["pendingDelegationScopes"] = {}
+                    pend[pend_id] = scope_key
+                    if len(pend) > 16:
+                        for old_k in list(pend.keys())[:-16]:
+                            pend.pop(old_k, None)
+                    _bump_runtime_metric(current, config, "quotaConfirmPrompts")
+                    return True
+
+                update_session(conv_id, _mark_quota_confirm, data_dir=data_dir)
+                return decide("ask", (
+                    "[AGY Pilot 省额保缓存] 当前已开启省额保缓存模式，派发子 Agent/工作流将触发独立冷启动与更高配额消耗，请确认是否继续。"
+                ))
 
     if tool_name == "run_command" and not is_subagent:
         pre_step = payload.get("stepIdx", payload.get("step_idx"))
@@ -1484,7 +3528,16 @@ def _handle_pre_tool_use(
             if tool_call_id:
                 return pre_key, True, False, False
             rebound = False
-            if pre_step_int is not None and pre_cmd_hash and pre_transcript_path:
+            if (
+                pre_step_int is not None
+                and pre_cmd_hash
+                and pre_transcript_path
+                and is_trusted_transcript_against_anchors(
+                    pre_transcript_path,
+                    _session_active_tx_anchors(current),
+                    require_window_coverage=False,
+                )
+            ):
                 dir_resolver = lambda raw_cwd: results.dir_fingerprint(  # noqa: E731
                     results.resolve_exec_dir(payload, {"Cwd": raw_cwd})
                 )
@@ -1527,7 +3580,16 @@ def _handle_pre_tool_use(
             )
             return eff_key, False, False, rebound
 
-        if pre_key and results.check_parts(cmd, config)[0]:
+        pre_anchor_fp = _effective_anchor_fp(session, payload)
+        if pre_key and results.check_parts(cmd, config, exec_dir=pre_exec_dir, anchor_fp=pre_anchor_fp)[0]:
+            # 在会话写锁外采样起点工作树摘要，绝不在锁内扫描仓库
+            pre_hint = load_session(conv_id, data_dir=data_dir)
+            pre_wt_exec_dir, pre_wt_invalid = _resolve_worktree_exec_dir(payload, args)
+            if pre_wt_invalid:
+                pre_tree_raw = _invalid_exec_dir_snapshot(payload, pre_hint, data_dir, pre_wt_invalid)
+            else:
+                pre_tree_raw = _sample_worktree_unlocked(payload, pre_hint, data_dir, exec_dir=pre_wt_exec_dir)
+            pre_tree_compact = worktree.compact_snapshot(pre_tree_raw)
 
             def _register_pre(current: dict[str, Any]) -> bool:
                 anchored = results.ensure_scope_anchor(current, payload)
@@ -1538,6 +3600,27 @@ def _handle_pre_tool_use(
                 open_key, open_label, member_pairs, _, _, _ = results.resolve_command_targets(
                     cmd, config, exec_dir=pre_exec_dir, anchor_fp=str(current.get("scopeAnchor") or "")
                 )
+                pre_tx_pos: dict[str, int] | None = None
+                if pre_transcript_path is not None:
+                    from hooks.transcript_tail import probe_transcript_position as _probe_pre_tx  # noqa: PLC0415
+
+                    _raw_pre_tp = _probe_pre_tx(pre_transcript_path)
+                    pre_tx_pos = {
+                        k: _raw_pre_tp[k]
+                        for k in ("fileDev", "fileIno", "fileSize", "offset")
+                        if type(_raw_pre_tp.get(k)) is int and _raw_pre_tp[k] >= 0
+                    } or None
+                if not open_key:
+                    if cmd and not is_readonly_shell_command(cmd):
+                        return results.register_plain_call(
+                            current,
+                            eff_pre_key,
+                            step=pre_step_int,
+                            cmd_hash=pre_cmd_hash,
+                            has_id=eff_pre_has_id,
+                            tx_pos=pre_tx_pos,
+                        ) or anchored or proj_changed or rebound
+                    return anchored or proj_changed or rebound
                 began = results.begin_key(
                     current,
                     eff_pre_key,
@@ -1549,8 +3632,14 @@ def _handle_pre_tool_use(
                     cmd_hash=pre_cmd_hash,
                     dir_fp=pre_dir_fp,
                     has_id=eff_pre_has_id,
+                    start_tree=pre_tree_compact,
+                    plan_id=str(current.get("planId") or ""),
+                    plan_bound=True,
+                    build_identity=_current_build_identity(),
+                    tx_pos=pre_tx_pos,
                 )
-                return anchored or proj_changed or rebound or began
+                _record_worktree_sample(current, config, pre_tree_raw)
+                return anchored or proj_changed or rebound or began or _metrics_enabled(config)
 
             update_session(conv_id, _register_pre, data_dir=data_dir)
         elif pre_key and cmd and not is_readonly_shell_command(cmd):
@@ -1560,12 +3649,23 @@ def _handle_pre_tool_use(
                 eff_pre_key, eff_pre_has_id, is_dup_pre, rebound = _resolve_pre_identity(current, split_anon_dir=False)
                 if is_dup_pre or not eff_pre_key:
                     return rebound
+                plain_tx_pos: dict[str, int] | None = None
+                if pre_transcript_path is not None:
+                    from hooks.transcript_tail import probe_transcript_position as _probe_plain_tx  # noqa: PLC0415
+
+                    _raw_pl_tp = _probe_plain_tx(pre_transcript_path)
+                    plain_tx_pos = {
+                        k: _raw_pl_tp[k]
+                        for k in ("fileDev", "fileIno", "fileSize", "offset")
+                        if type(_raw_pl_tp.get(k)) is int and _raw_pl_tp[k] >= 0
+                    } or None
                 return results.register_plain_call(
                     current,
                     eff_pre_key,
                     step=pre_step_int,
                     cmd_hash=pre_cmd_hash,
                     has_id=eff_pre_has_id,
+                    tx_pos=plain_tx_pos,
                 ) or rebound
 
             update_session(conv_id, _register_plain_pre, data_dir=data_dir)
@@ -1574,6 +3674,723 @@ def _handle_pre_tool_use(
     if tool_name == "run_command" and bypass_sandbox:
         return {"decision": "ask"}
     return {"decision": "allow"}
+
+
+def _apply_post_subagent_dispatch(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    payload: dict[str, Any],
+    tool_name: str,
+    tool_call_id: str,
+    args: dict[str, Any],
+    step_int: int | None,
+    error: str,
+    host_status: str,
+    transcript_path: Path | None,
+    post_review_tree_raw: dict[str, Any] | None,
+    post_review_tree: dict[str, Any],
+) -> bool:
+    """在 PostToolUse 锁内处理子代理/工作流派发返回、省额作用域授权与独立盲审结论结算。"""
+    changed = False
+    raw_sub_type, raw_purpose, raw_role, raw_prompt, raw_task_fp = _parse_subagent_dispatch_meta(tool_name, args)
+    pbr_map = session.get("pendingBlindReviews")
+    start_call_key, start_entry, ambiguous_start = _pop_pending_blind_review_start(
+        session,
+        tool_name=tool_name,
+        tool_call_id=tool_call_id,
+        raw_sub_type=raw_sub_type,
+        raw_task_fp=raw_task_fp,
+    )
+    if start_entry is not None:
+        changed = True
+
+    sub_type = raw_sub_type or str((start_entry or {}).get("agentType") or "")
+    purpose = (
+        str(start_entry["purpose"])
+        if isinstance(start_entry, dict) and start_entry.get("purpose")
+        else raw_purpose
+    )
+    task_fp = (
+        str(start_entry.get("taskFp") or "")
+        if isinstance(start_entry, dict) and start_entry.get("taskFp")
+        else raw_task_fp
+    )
+
+    scope_key = _delegation_scope_key(session, tool_name, sub_type, purpose)
+    pend_scopes = session.get("pendingDelegationScopes")
+    pend_id = fingerprint(tool_call_id) if tool_call_id else f"scope:{scope_key}"
+    if isinstance(pend_scopes, dict):
+        matched_scope = pend_scopes.pop(pend_id, None) or pend_scopes.pop(f"scope:{scope_key}", None)
+        if matched_scope and not _is_user_rejection_error(error):
+            auth_list = list(session.get("authorizedDelegationScopes") or [])
+            if matched_scope not in auth_list:
+                auth_list.append(matched_scope)
+                session["authorizedDelegationScopes"] = auth_list[-32:]
+            changed = True
+    if not _is_user_rejection_error(error):
+        session["turnSubagentCount"] = int(session.get("turnSubagentCount") or 0) + 1
+        _bump_runtime_metric(session, config, "subagentDispatches")
+        _bump_runtime_metric(session, config, "turnSubagentDispatches")
+        changed = True
+
+    if tool_name == "invoke_subagent" and sub_type in ("research", "pilot-reviewer"):
+        cur_plan = str(session.get("planId") or "")
+        cur_rev = int(session.get("revision") or 0)
+        cur_target = verification.current_review_target_digest(session)
+        prev_review = verification.compact_blind_review(session.get("blindReview"))
+        prev_is_cur = _is_prev_review_current(prev_review, cur_plan, cur_rev)
+
+        if purpose == "blind_review":
+            _bump_runtime_metric(session, config, "blindReviewDispatches")
+            if _is_user_rejection_error(error):
+                # 用户拒绝派发弹窗：已清理对应起点，不覆盖既有有效盲审结论，绝不认证通过，并同步更新派发账本
+                if not prev_is_cur:
+                    session["postPlanReviewDone"] = False
+                rej_key = start_call_key or (fingerprint(tool_call_id) if tool_call_id else f"anon:{int((start_entry or {}).get('seq') or 0)}")
+                _upsert_dispatch_ledger(
+                    session,
+                    rej_key,
+                    seq=int((start_entry or {}).get("seq") or 0),
+                    revision=int((start_entry or {}).get("revision") or cur_rev),
+                    plan_id=str((start_entry or {}).get("planId") or cur_plan),
+                    target_digest=str((start_entry or {}).get("targetDigest") or cur_target),
+                    role=raw_role,
+                    step=step_int,
+                    cancelled=True,
+                    active=False,
+                    receipt_state="reconciled_with_issue",
+                    reason="user_cancelled_or_rejected",
+                    transcript_path=transcript_path,
+                )
+                changed = True
+            else:
+                raw_direct_res: Any = None
+                for rk in ("reviewResult", "structuredOutput", "result", "toolResult", "output", "response"):
+                    rv = payload.get(rk)
+                    if rv is not None and rv != "":
+                        raw_direct_res = rv
+                        break
+
+                _post_led = (session.get("dispatchLedger") or {}).get(str(start_call_key or "")) or {}
+                _post_lp = _post_led.get("lastCheckedPosition") if isinstance(_post_led.get("lastCheckedPosition"), dict) else {}
+                _post_dev = _post_lp.get("fileDev") if type(_post_lp.get("fileDev")) is int else None
+                _post_ino = _post_lp.get("fileIno") if type(_post_lp.get("fileIno")) is int else None
+                _post_size = _post_lp.get("fileSize") if type(_post_lp.get("fileSize")) is int else None
+                _post_off = _post_lp.get("offset") if type(_post_lp.get("offset")) is int else None
+
+                # 检查是否为原生异步启动回执（Created the following subagent: {"conversationId": ...}）
+                launch_sub_id = ""
+                launch_receipt_step: int | None = step_int if type(step_int) is int and step_int >= 0 else None
+                if (
+                    start_entry is not None
+                    and not error
+                    and host_status not in results.NOT_EXECUTED
+                    and host_status not in ("ERROR", "FAILED", "FAILURE")
+                ):
+                    launch_sub_id = parse_subagent_launch_receipt(raw_direct_res)
+                    if not launch_sub_id and raw_direct_res is None and transcript_path:
+                        claimed_ids = {
+                            str(v.get("subagentId") or "").strip()
+                            for v in (pbr_map or {}).values()
+                            if isinstance(v, dict) and str(v.get("subagentId") or "").strip()
+                        }
+                        launch_sub_id, found_r_step = lookup_subagent_launch_receipt(
+                            transcript_path,
+                            tool_call_id=tool_call_id,
+                            step_idx=step_int,
+                            launch_step=start_entry.get("launchStep")
+                            if type(start_entry.get("launchStep")) is int
+                            else None,
+                            sub_type=sub_type,
+                            role=raw_role,
+                            prompt=raw_prompt,
+                            task_fp=task_fp,
+                            claimed_subagent_ids=claimed_ids,
+                            prev_dev=_post_dev,
+                            prev_ino=_post_ino,
+                            prev_size=_post_size,
+                            prev_offset=_post_off,
+                        )
+                        if type(found_r_step) is int and found_r_step >= 0:
+                            launch_receipt_step = found_r_step
+
+                if launch_sub_id and start_entry is not None:
+                    # 异步启动回执：保留待核销绑定并写入子会话身份，绝不提前结案或置 passed
+                    start_entry["launched"] = True
+                    start_entry["subagentId"] = launch_sub_id[:128]
+                    if tool_call_id and not start_entry.get("callId"):
+                        start_entry["callId"] = str(tool_call_id)[:128]
+                    if type(launch_receipt_step) is int and launch_receipt_step >= 0:
+                        prev_ls = (
+                            start_entry.get("launchStep")
+                            if type(start_entry.get("launchStep")) is int
+                            else -1
+                        )
+                        start_entry["launchStep"] = max(prev_ls, launch_receipt_step)
+                    if not isinstance(session.get("pendingBlindReviews"), dict):
+                        session["pendingBlindReviews"] = {}
+                    store_key = start_call_key or f"anon:{int(start_entry.get('seq') or 0)}"
+                    session["pendingBlindReviews"][store_key] = start_entry
+                    _upsert_dispatch_ledger(
+                        session,
+                        store_key,
+                        seq=int(start_entry.get("seq") or 0),
+                        revision=int(start_entry.get("revision") or 0),
+                        plan_id=str(start_entry.get("planId") or ""),
+                        target_digest=str(start_entry.get("targetDigest") or ""),
+                        role=raw_role,
+                        subagent_id=launch_sub_id,
+                        step=launch_receipt_step,
+                        active=True,
+                        receipt_state="not_received",
+                        transcript_path=transcript_path,
+                    )
+                    if not prev_is_cur or prev_review.get("status") != "passed":
+                        session["postPlanReviewDone"] = False
+                    if post_review_tree_raw is not None:
+                        _record_worktree_sample(session, config, post_review_tree_raw)
+                        verification.apply_worktree_check(session, config, post_review_tree_raw)
+                    _reconcile_pending_blind_reviews(
+                        session,
+                        config,
+                        transcript_path,
+                        current_tree=post_review_tree_raw,
+                        allow_unverified_wait=True,
+                    )
+                    changed = True
+                else:
+                    _post_lk_limit: int | None = None
+                    if transcript_path is not None and _post_off is not None:
+                        from hooks.transcript_tail import (  # noqa: PLC0415
+                            FALLBACK_TAIL_READ_BYTES as _FB_PD,
+                            TAIL_READ_BYTES as _TAIL_PD,
+                        )
+
+                        try:
+                            _pd_fsize = transcript_path.lstat().st_size
+                        except OSError:
+                            _pd_fsize = 0
+                        if _pd_fsize > _TAIL_PD:
+                            _post_lk_limit = _FB_PD
+                    rev_status, rev_conclusion, unresolved_cnt, unresolved_summary = _extract_subagent_conclusion(
+                        payload,
+                        error=error,
+                        host_status=host_status,
+                        transcript_path=transcript_path,
+                        tool_call_id=tool_call_id,
+                        prev_dev=_post_dev,
+                        prev_ino=_post_ino,
+                        prev_size=_post_size,
+                        prev_offset=_post_off,
+                        max_bytes=_post_lk_limit,
+                    )
+
+                    if start_entry is None:
+                        # 缺失 PreToolUse 起点或匿名调用身份冲突：绝不认证通过，也绝不覆盖当前版本的有效结果
+                        if not prev_is_cur:
+                            session["blindReview"] = verification.compact_blind_review(
+                                {
+                                    "planId": cur_plan,
+                                    "revision": cur_rev,
+                                    "targetDigest": cur_target,
+                                    "purpose": "blind_review",
+                                    "agentType": sub_type,
+                                    "status": "failed" if rev_status == "failed" else "needs_human_review",
+                                    "conclusion": "failed" if rev_status == "failed" else "inconclusive",
+                                    "unresolvedCount": unresolved_cnt if rev_status == "blocked" else 0,
+                                    "unresolvedSummary": unresolved_summary if rev_status == "blocked" else [],
+                                    "checkedAt": int(time.time()),
+                                    "callKey": start_call_key,
+                                    "taskFp": task_fp,
+                                    "reason": "ambiguous_review_call" if ambiguous_start else "missing_review_start",
+                                }
+                            )
+                            session["postPlanReviewDone"] = False
+                        elif rev_status == "passed":
+                            # 缺失起点的 PASS 绝不提升或覆盖既有状态
+                            pass
+                        changed = True
+                    else:
+                        start_plan = str(start_entry.get("planId") or "")
+                        start_rev = int(start_entry.get("revision") or 0)
+                        start_target = str(start_entry.get("targetDigest") or "")
+                        start_seq = int(start_entry.get("seq") or 0)
+                        start_tree = start_entry.get("startTree") if isinstance(start_entry.get("startTree"), dict) else {}
+                        sync_has_wt = bool(start_tree or verification.has_worktree_baseline(session))
+                        sync_start_ok = bool(start_tree.get("status") == "ok" and start_tree.get("digest"))
+                        sync_post_ok = bool(post_review_tree.get("status") == "ok" and post_review_tree.get("digest"))
+                        sync_scope_diff = bool(
+                            sync_start_ok
+                            and sync_post_ok
+                            and start_tree.get("scopeId")
+                            and post_review_tree.get("scopeId")
+                            and start_tree.get("scopeId") != post_review_tree.get("scopeId")
+                        )
+                        mid_tree_changed = bool(
+                            sync_start_ok
+                            and sync_post_ok
+                            and (sync_scope_diff or start_tree.get("digest") != post_review_tree.get("digest"))
+                        )
+                        sync_tree_unverified = bool(
+                            (sync_has_wt and (not sync_start_ok or not sync_post_ok))
+                            or (
+                                isinstance(post_review_tree_raw, dict)
+                                and post_review_tree_raw.get("status") in ("unreadable", "truncated", "unstable")
+                            )
+                        )
+                        plan_changed = start_plan != cur_plan
+                        rev_or_target_changed = (
+                            start_rev != cur_rev
+                            or (bool(start_target) and bool(cur_target) and start_target != cur_target)
+                            or mid_tree_changed
+                        )
+                        is_stale_origin = plan_changed or rev_or_target_changed
+                        prev_seq = int(prev_review.get("seq") or 0) if prev_review else 0
+                        out_of_order_older = bool(
+                            prev_is_cur and (is_stale_origin or (prev_seq > start_seq))
+                        )
+                        # 若 PostToolUse 早于日志落盘（省略 result 且无启动回执/结论，但具备有效定位锚点），
+                        # 在写回保守待核对态的同时保留待补查起点，待后续 PreInvocation/Stop 安全补查。
+                        has_late_locator = bool(
+                            tool_call_id
+                            or (type(step_int) is int and step_int >= 0)
+                            or (type(start_entry.get("launchStep")) is int and start_entry["launchStep"] >= 0)
+                        )
+                        if (
+                            raw_direct_res is None
+                            and transcript_path
+                            and not error
+                            and host_status not in results.NOT_EXECUTED
+                            and host_status not in ("ERROR", "FAILED", "FAILURE")
+                            and rev_status == "needs_human_review"
+                            and has_late_locator
+                        ):
+                            start_entry["postSeen"] = True
+                            if tool_call_id and not start_entry.get("callId"):
+                                start_entry["callId"] = str(tool_call_id)[:128]
+                            if type(step_int) is int and step_int >= 0:
+                                start_entry["postStep"] = step_int
+                            if not isinstance(session.get("pendingBlindReviews"), dict):
+                                session["pendingBlindReviews"] = {}
+                            store_key = start_call_key or f"anon:{start_seq}"
+                            session["pendingBlindReviews"][store_key] = start_entry
+                            _upsert_dispatch_ledger(
+                                session,
+                                store_key,
+                                seq=start_seq,
+                                revision=start_rev,
+                                plan_id=start_plan,
+                                target_digest=start_target,
+                                role=raw_role,
+                                step=step_int,
+                                active=True,
+                                post_seen=True,
+                                receipt_state="not_received",
+                                reason="empty_post_pending_reconcile",
+                                transcript_path=transcript_path,
+                                preserve_existing_pos=True,
+                            )
+                        is_post_cancelled = bool(
+                            host_status in results.NOT_EXECUTED or failure_tracker.cancelled(error)
+                        )
+                        _sync_ck = start_call_key or f"anon:{start_seq}"
+                        _sync_tx_untrusted = False
+                        _sync_tx_replaced = False
+                        _sync_tx_reason = ""
+                        if not is_post_cancelled and transcript_path is not None and (
+                            (
+                                raw_direct_res is None
+                                and not error
+                                and host_status not in results.NOT_EXECUTED
+                                and host_status not in ("ERROR", "FAILED", "FAILURE")
+                                and rev_status == "needs_human_review"
+                                and has_late_locator
+                            )
+                            is False
+                        ):
+                            from hooks.transcript_tail import probe_transcript_position as _probe_sync  # noqa: PLC0415
+
+                            _sync_chk = _probe_sync(
+                                transcript_path,
+                                prev_dev=_post_dev,
+                                prev_ino=_post_ino,
+                                prev_size=_post_size,
+                                prev_offset=_post_off,
+                            )
+                            _sync_tx_reason = str(_sync_chk.get("reason") or "")
+                            _sync_tx_replaced = bool(_sync_chk.get("replaced") is True)
+                            _sync_tx_untrusted = bool(
+                                _sync_tx_replaced
+                                or _sync_chk.get("gap") is True
+                                or _sync_tx_reason
+                                in (
+                                    "missing_path",
+                                    "unofficial_name",
+                                    "symlink_rejected",
+                                    "not_regular_file",
+                                    "missing_file",
+                                    "io_error",
+                                    "transcript_replaced",
+                                    "transcript_window_gap",
+                                )
+                            )
+                        if is_post_cancelled:
+                            _upsert_dispatch_ledger(
+                                session,
+                                _sync_ck,
+                                seq=start_seq,
+                                revision=start_rev,
+                                plan_id=start_plan,
+                                target_digest=start_target,
+                                role=raw_role,
+                                step=step_int,
+                                cancelled=True,
+                                active=False,
+                                receipt_state="reconciled_with_issue",
+                                reason="cancelled",
+                                transcript_path=transcript_path,
+                            )
+                        elif not (
+                            raw_direct_res is None
+                            and transcript_path
+                            and not error
+                            and host_status not in results.NOT_EXECUTED
+                            and host_status not in ("ERROR", "FAILED", "FAILURE")
+                            and rev_status == "needs_human_review"
+                            and has_late_locator
+                        ):
+                            _sync_led_state = (
+                                "unknown"
+                                if (_sync_tx_untrusted and rev_status == "passed")
+                                else (
+                                    "certified"
+                                    if (not is_stale_origin and not sync_tree_unverified and not _sync_tx_untrusted and rev_status == "passed" and unresolved_cnt == 0)
+                                    else "reconciled_with_issue"
+                                )
+                            )
+                            _upsert_dispatch_ledger(
+                                session,
+                                _sync_ck,
+                                seq=start_seq,
+                                revision=start_rev,
+                                plan_id=start_plan,
+                                target_digest=start_target,
+                                role=raw_role,
+                                step=step_int,
+                                active=False,
+                                receipt_state=_sync_led_state,
+                                reason=(_sync_tx_reason or "untrusted_transcript") if (_sync_tx_untrusted and rev_status == "passed") else None,
+                                transcript_path=None if _sync_tx_untrusted else transcript_path,
+                                preserve_existing_pos=_sync_tx_untrusted,
+                            )
+                        if not out_of_order_older:
+                            final_conclusion = rev_conclusion
+                            if is_stale_origin:
+                                final_status = "stale"
+                                final_reason = (
+                                    "plan_changed"
+                                    if plan_changed
+                                    else ("worktree_changed" if mid_tree_changed else "revision_or_target_changed")
+                                )
+                            elif _sync_tx_untrusted and rev_status == "passed":
+                                final_status = "needs_human_review"
+                                final_conclusion = "inconclusive"
+                                final_reason = _sync_tx_reason or "untrusted_transcript"
+                            elif sync_tree_unverified and rev_status == "passed":
+                                final_status = "needs_human_review"
+                                final_conclusion = "inconclusive"
+                                final_reason = "unverified_worktree"
+                            else:
+                                final_status = rev_status
+                                final_reason = (
+                                    "unresolved_issues" if rev_status == "blocked" else (
+                                        "missing_structured_conclusion" if rev_status == "needs_human_review" else (
+                                            "subagent_failed" if rev_status == "failed" else ""
+                                        )
+                                    )
+                                )
+                            review_entry = verification.compact_blind_review(
+                                {
+                                    "planId": start_plan,
+                                    "revision": start_rev,
+                                    "targetDigest": start_target,
+                                    "purpose": "blind_review",
+                                    "agentType": sub_type,
+                                    "status": final_status,
+                                    "conclusion": final_conclusion,
+                                    "unresolvedCount": unresolved_cnt,
+                                    "unresolvedSummary": unresolved_summary,
+                                    "checkedAt": int(time.time()),
+                                    "seq": start_seq,
+                                    "callKey": start_call_key,
+                                    "taskFp": task_fp,
+                                    "reason": final_reason,
+                                }
+                            )
+                            session["blindReview"] = review_entry
+                            session["postPlanReviewDone"] = bool(
+                                not is_stale_origin
+                                and not sync_tree_unverified
+                                and not _sync_tx_untrusted
+                                and final_status == "passed"
+                                and unresolved_cnt == 0
+                                and bool(start_plan)
+                            )
+                            changed = True
+        elif purpose == "unknown":
+            # 未说明任务目的且无结构化结论：标为待人工核对，绝不置 postPlanReviewDone=True，且不覆盖当前已通过或阻塞结果
+            rev_status, _, _, _ = _extract_subagent_conclusion(
+                payload,
+                error=error,
+                host_status=host_status,
+                transcript_path=transcript_path,
+                tool_call_id=tool_call_id,
+            )
+            if not prev_is_cur:
+                final_unknown_status = "failed" if rev_status == "failed" else "needs_human_review"
+                final_unknown_conclusion = "failed" if rev_status == "failed" else "inconclusive"
+                session["blindReview"] = verification.compact_blind_review(
+                    {
+                        "planId": cur_plan,
+                        "revision": cur_rev,
+                        "targetDigest": cur_target,
+                        "purpose": "unknown",
+                        "agentType": sub_type,
+                        "status": final_unknown_status,
+                        "conclusion": final_unknown_conclusion,
+                        "unresolvedCount": 0,
+                        "unresolvedSummary": [],
+                        "checkedAt": int(time.time()),
+                        "callKey": start_call_key,
+                        "taskFp": task_fp,
+                        "reason": "unspecified_purpose_or_conclusion",
+                    }
+                )
+                session["postPlanReviewDone"] = False
+                changed = True
+        # purpose == "investigation"：普通调查绝不满足或覆盖完工盲审状态
+    return changed
+
+
+def _apply_post_file_write(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    args: dict[str, Any],
+    step_int: int | None,
+    transcript_path: Path | None,
+    weakening_audit: dict[str, Any] | None,
+    overrides: dict[str, Any],
+) -> tuple[bool, bool]:
+    """在 PostToolUse 锁内处理写文件后的源码版本推进、步号水位登记与反削弱断言审计。"""
+    changed = False
+    weakening_recorded = False
+    # 在 verification.edited 推进 revision 之前采集本轮活跃位置锚点，防止尾读步号误打开已替换/缩小/超窗日志
+    fw_tx_anchors = _session_active_tx_anchors(session)
+    edited = list(session.get("editedSourceFiles") or [])
+    sess_edited = list(session.get("sessionEditedFiles") or [])
+    paths = extract_file_paths(args)
+    for p in paths:
+        rel_input = is_release_input_file(p)
+        if rel_input and verification.record_release_input_change(session, rel_input):
+            changed = True
+    if any(is_source_file(p) for p in paths):
+        verification.edited(session, config)
+        # 记录本次修改的步号水位：此前启动的后台任务不得为新版本作证。
+        # 除已落盘步号外，还纳入待对账队列中已知的调用步号（其日志可能尚未落盘）
+        known_steps = [
+            s for s in (
+                step_int,
+                latest_step_index(
+                    transcript_path,
+                    tx_anchors=fw_tx_anchors,
+                    require_window_coverage=True,
+                ) if transcript_path else None,
+                *(it.get("step") for it in session.get("pendingReconciles") or []),
+            ) if type(s) is int
+        ]
+        if known_steps:
+            verification.record_revision_step(
+                session, session["revision"], max(known_steps), explicit_edit_step=step_int
+            )
+        verification.invalidate_blind_review(session, reason="edited")
+        session["lastCheckRunSig"] = ""
+        session["consecutiveNoopRuns"] = 0
+        session["lastStopEvidenceSig"] = ""
+        if len(args) > 1:
+            failure_tracker.patch(session, json.dumps(args, sort_keys=True))
+    edit_steps = session.get("turnEditSteps")
+    if not isinstance(edit_steps, dict):
+        edit_steps = session["turnEditSteps"] = {}
+    if step_int is not None:
+        edit_step: int | None = step_int
+    else:
+        # 无显式 stepIdx 时记录会话内单调递增的编辑序号，回溯重置时按真实发生顺序（而非推算步号）判定归属
+        session["editSeq"] = int(session.get("editSeq") or 0) + 1
+        edit_order = session.get("turnEditOrder")
+        if not isinstance(edit_order, dict):
+            edit_order = session["turnEditOrder"] = {}
+        for p in paths:
+            if is_source_file(p):
+                edit_order[p if safe_path(p) else "__hidden__"] = session["editSeq"]
+        if len(edit_order) > 64:
+            session["turnEditOrder"] = dict(sorted(edit_order.items(), key=lambda kv: kv[1])[-64:])
+        # 无显式 stepIdx 时，以已观测的步号水位（当前日志末步或最近 PreInvocation 起始步号）加 1 作为下界，
+        # 确保新回合启动后的无 stepIdx 编辑在晚落盘回溯重置中得以保留，而旧回合编辑仍被准确清除。
+        step_bases = [
+            s for s in (
+                latest_step_index(
+                    transcript_path,
+                    tx_anchors=fw_tx_anchors,
+                    require_window_coverage=True,
+                ) if transcript_path else None,
+                session.get("lastTurnInitialSteps"),
+            ) if type(s) is int
+        ]
+        edit_step = (max(step_bases) + 1) if step_bases else None
+    for p in paths:
+        if is_source_file(p):
+            if p not in edited:
+                edited.append(p)
+            # 会话级累计触达文件（跨轮保留，供交接卡使用）
+            if p in sess_edited:
+                sess_edited.remove(p)
+            sess_edited.append(p)
+            if edit_step is not None:
+                step_key = p if safe_path(p) else "__hidden__"
+                prev_s = edit_steps.get(step_key)
+                if type(prev_s) is not int or edit_step > prev_s:
+                    edit_steps[step_key] = edit_step
+            session["dirtySinceLastTest"] = True
+            session["sessionDirtySinceLastTest"] = True
+            changed = True
+    if len(edit_steps) > 64:
+        session["turnEditSteps"] = dict(
+            sorted(((k, v) for k, v in edit_steps.items() if type(v) is int), key=lambda kv: kv[1])[-64:]
+        )
+    session["editedSourceFiles"] = edited
+    session["sessionEditedFiles"] = sess_edited[-SESSION_EDITED_FILES_CAP:]
+
+    if weakening_audit and not overrides.get("allowTestWeakening"):
+        session["assertionFindings"] = (session["assertionFindings"] + [weakening_audit])[-10:]
+        if weakening_audit["level"] != "unknown":
+            session["testWeakeningEvents"] = (session["testWeakeningEvents"] + [weakening_audit])[-10:]
+            session["testWeakeningPrompted"] = False
+            weakening_recorded = True
+        changed = True
+    return changed, weakening_recorded
+
+
+def _evaluate_post_check_worktree(
+    session: dict[str, Any],
+    *,
+    post_is_check: bool,
+    status: str,
+    error: str,
+    post_tree_raw: dict[str, Any],
+    open_start_tree: dict[str, Any] | None,
+    post_hint_guard: tuple[Any, ...] | None,
+    mutate_entry_guard: tuple[Any, ...],
+    post_wt_invalid: str,
+    has_explicit_cwd: bool,
+    open_dir_fp: str,
+    raw_dir_fp: str,
+    revision: int,
+    call_seq: int | None,
+) -> tuple[str, dict[str, Any] | None, str, bool, dict[str, Any] | None]:
+    """核验检查命令执行前后的工作树摘要一致性，返回 (final_status, final_tree, final_reason, mid_test_changed, pending_start_tree)。"""
+    final_status = status
+    final_tree: dict[str, Any] | None = None
+    final_reason = ""
+    mid_test_changed = False
+    if post_is_check and final_status == "passed" and not error:
+        pt_st = str(post_tree_raw.get("status") or "none")
+        pt_kind = str(post_tree_raw.get("kind") or "none")
+        pt_scope = str(post_tree_raw.get("scopeId") or "")
+        pt_digest = str(post_tree_raw.get("digest") or "")
+        st_st = str((open_start_tree or {}).get("status") or "")
+        st_kind = str((open_start_tree or {}).get("kind") or "")
+        st_scope = str((open_start_tree or {}).get("scopeId") or "")
+        st_digest = str((open_start_tree or {}).get("digest") or "")
+        cur_rev = int(session.get("revision") or 0)
+        cur_seq = int(session.get("checkSeq") or 0)
+        sample_fresh = post_hint_guard is not None and mutate_entry_guard == post_hint_guard
+        if post_wt_invalid and (open_start_tree or verification.has_worktree_baseline(session)):
+            final_status = "unknown"
+            final_reason = post_wt_invalid
+        elif has_explicit_cwd and open_dir_fp and raw_dir_fp and open_dir_fp != raw_dir_fp:
+            final_status = "unknown"
+            final_reason = "scope_changed"
+        elif pt_st in ("truncated", "unreadable", "unstable"):
+            if pt_st == "truncated":
+                verification.bump_evidence_stat(session, "worktreeOverflows")
+            final_status = "unknown"
+            final_reason = str(post_tree_raw.get("reason") or pt_st)
+        elif open_start_tree and st_st in ("truncated", "unreadable", "unstable"):
+            final_status = "unknown"
+            final_reason = str(open_start_tree.get("reason") or st_st)
+        elif pt_st == "none" and (open_start_tree or verification.has_worktree_baseline(session)):
+            # 从可核验起点/基线变为缺目录或无法核验时，绝不认证通过
+            final_status = "unknown"
+            final_reason = str(post_tree_raw.get("reason") or "no_root")
+        elif pt_kind in ("git", "files") and not open_start_tree:
+            # Git 仓库或存在真实声明文件的非 Git 目录缺少 PreToolUse 起点快照时，按未核实处理
+            final_status = "unknown"
+            final_reason = "no_start_snapshot"
+        elif pt_st == "ok":
+            if open_start_tree and st_st == "ok":
+                if (st_scope and pt_scope and st_scope != pt_scope) or (st_kind and pt_kind and st_kind != pt_kind):
+                    final_status = "unknown"
+                    final_reason = "scope_changed"
+                elif not st_digest or not pt_digest:
+                    final_status = "unknown"
+                    final_reason = "unreadable"
+                elif st_digest != pt_digest:
+                    if revision == cur_rev and sample_fresh:
+                        mid_test_changed = True
+                        final_tree = worktree.compact_snapshot(open_start_tree)
+                    elif revision == cur_rev:
+                        final_status = "unknown"
+                        final_reason = "concurrent_change"
+                    else:
+                        final_tree = worktree.compact_snapshot(open_start_tree)
+                else:
+                    final_tree = worktree.compact_snapshot(post_tree_raw)
+                    prev_wt = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
+                    prev_scope = str(prev_wt.get("scopeId") or "")
+                    if (
+                        revision == cur_rev
+                        and sample_fresh
+                        and not (type(call_seq) is int and call_seq < cur_seq)
+                        and (not prev_scope or not pt_scope or prev_scope == pt_scope)
+                    ):
+                        session["worktree"] = final_tree
+            else:
+                final_status = "unknown"
+                final_reason = "no_start_snapshot"
+    pending_start_tree = _effective_start_tree(open_start_tree, post_tree_raw, session, post_is_check)
+    if post_is_check and final_status == "unknown" and not error:
+        unverified_reason = final_reason
+        if not unverified_reason and post_wt_invalid and (
+            open_start_tree or verification.has_worktree_baseline(session)
+        ):
+            unverified_reason = post_wt_invalid
+        elif not unverified_reason and has_explicit_cwd and open_dir_fp and raw_dir_fp and open_dir_fp != raw_dir_fp:
+            unverified_reason = "scope_changed"
+        elif not unverified_reason and str(post_tree_raw.get("status") or "") in (
+            "truncated",
+            "unreadable",
+            "unstable",
+        ):
+            unverified_reason = str(post_tree_raw.get("reason") or post_tree_raw.get("status") or "unreadable")
+        if unverified_reason:
+            pending_start_tree = {"status": "unreadable", "reason": unverified_reason}
+            for src_tree in (post_tree_raw, open_start_tree):
+                if isinstance(src_tree, dict) and src_tree.get("kind") in ("git", "files"):
+                    pending_start_tree["kind"] = src_tree["kind"]
+                    break
+    return final_status, final_tree, final_reason, mid_test_changed, pending_start_tree
 
 
 def _call_event_key(
@@ -1593,30 +4410,82 @@ def _handle_post_tool_use(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
     """纯本地加锁更新会话源码修改、测试状态、反削弱断言审计与失败熔断计数（子 Agent 自动跳过）。"""
-    if detect_subagent_or_swarm_worker(payload):
-        return {}
     conv_id = payload.get("conversationId")
+    transcript_path = resolve_transcript_path(payload)
+    _post_entry_hint: dict[str, Any] | None = (
+        load_session(conv_id, data_dir=data_dir) if (conv_id and transcript_path is not None) else None
+    )
+    _post_entry_anchors = _session_active_tx_anchors(_post_entry_hint)
+    # 已有主会话位置锚点且当前日志不满足主读窗覆盖（如 uncovered_gap_over_1mb）时，不再打开头部探测子代理身份，
+    # 既避免打开不可信/超窗文件，也不会误把主会话跳过门禁。
+    _skip_post_worker_probe = bool(
+        _post_entry_anchors
+        and transcript_path is not None
+        and not is_trusted_transcript_against_anchors(
+            transcript_path, _post_entry_anchors, require_window_coverage=True
+        )
+    )
+    if not _skip_post_worker_probe and detect_subagent_or_swarm_worker(
+        payload, tx_anchors=_post_entry_anchors
+    ):
+        return {}
     tool_call = payload.get("toolCall") or {}
     tool_name = normalize_tool_name(tool_call.get("name"))
     tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
     if tool_name == "apply_edits" and args.get("dryRun") is True:
         return {}
-    transcript_path = resolve_transcript_path(payload)
     cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
-    error, code, status, matched_step = results.outcome_with_step(payload, transcript_path, tool_call_id, cmd_text)
+    step = payload.get("stepIdx", payload.get("step_idx"))
+    step_int = step if type(step) is int else None
+    # 在向 results.outcome_with_step 补查日志前，对全部工具校验官方日志与可用锚点；
+    # run_command 额外透传在途/已结算调用的启动 txPos，非 run_command 工具（如 edit_file）须通过
+    # 当前会话活跃锚点（含窗口覆盖）核验后才允许读取可信拒绝/错误终态，绝不打开不可信文件。
+    _pre_tx_pos_out: dict[str, int] | None = None
+    _out_tx_path: Path | None = None
+    if transcript_path is not None:
+        if tool_name == "run_command":
+            _out_hint = _post_entry_hint if _post_entry_hint is not None else (load_session(conv_id, data_dir=data_dir) if conv_id else {})
+            _out_ek = _call_event_key(tool_call_id, step_int, tool_name, cmd_text)
+            _pre_tx_pos_out = results.lookup_open_tx_pos(_out_hint, _out_ek, tool_call_id) or results.lookup_settled_tx_pos(_out_hint, _out_ek)
+            _out_anchors_ok = is_trusted_transcript_against_anchors(
+                transcript_path, _post_entry_anchors, require_window_coverage=False
+            )
+            _out_pos_ok = is_trusted_transcript_for_read(
+                transcript_path, _pre_tx_pos_out, require_window_coverage=True
+            )
+            if _out_anchors_ok and _out_pos_ok:
+                _out_tx_path = transcript_path
+        elif is_trusted_transcript_against_anchors(
+            transcript_path, _post_entry_anchors, require_window_coverage=True
+        ):
+            _out_tx_path = transcript_path
+    error, code, status, matched_step = results.outcome_with_step(
+        payload, _out_tx_path, tool_call_id, cmd_text, tx_pos=_pre_tx_pos_out
+    )
     host_status = results.host_status(payload)
     in_progress = host_status in results.IN_PROGRESS and not error
     if in_progress and tool_name != "run_command":
         return {}
-    step = payload.get("stepIdx", payload.get("step_idx"))
-    step_int = step if type(step) is int else None
     raw_payload_error = bool(str(payload.get("error") or "").strip())
     raw_payload_code = payload.get("exitCode", payload.get("exit_code"))
     has_payload_exit_code = type(raw_payload_code) is int
+    if raw_payload_error or host_status in ("ERROR", "FAILED", "FAILURE"):
+        evidence_source = "payload_error"
+    elif has_payload_exit_code and not (raw_payload_code == 0 and (status == "failed" or error or code != 0)):
+        evidence_source = "payload"
+    elif code is not None or error:
+        evidence_source = "transcript"
+    else:
+        evidence_source = ""
     min_step = (
-        latest_step_index(transcript_path)
-        if tool_name == "run_command" and status == "unknown" and step_int is None and transcript_path
+        latest_step_index(
+            transcript_path,
+            tx_pos=_pre_tx_pos_out,
+            tx_anchors=_post_entry_anchors if not _pre_tx_pos_out else None,
+            require_window_coverage=True,
+        )
+        if tool_name == "run_command" and status == "unknown" and step_int is None and _out_tx_path is not None
         else None
     )
     event_key = _call_event_key(tool_call_id, step_int, tool_name, cmd_text)
@@ -1635,13 +4504,56 @@ def _handle_post_tool_use(
     is_write_action = (tool_name in FILE_WRITE_TOOLS) or (
         tool_name == "run_command" and not is_lock_safe_command(cmd_text, config)
     )
+    # 仅在检查命令需要结算/入队时于写锁外采样工作树摘要；普通问答与无验收活动不扫描
+    post_hint: dict[str, Any] | None = None
+    post_is_check = False
+    if tool_name == "run_command" and cmd_text:
+        post_hint = load_session(conv_id, data_dir=data_dir)
+        post_exec_dir_hint = results.resolve_exec_dir(payload, args)
+        post_anchor_hint = _effective_anchor_fp(post_hint, payload)
+        post_is_check = bool(
+            results.check_parts(cmd_text, config, exec_dir=post_exec_dir_hint, anchor_fp=post_anchor_hint)[0]
+        )
+    post_tree_raw: dict[str, Any] = {"status": "none", "kind": "none"}
+    post_hint_guard: tuple[Any, ...] | None = None
+    post_wt_invalid = ""
+    if post_is_check and status in ("passed", "unknown") and not error:
+        if post_hint is None:
+            post_hint = load_session(conv_id, data_dir=data_dir)
+        post_hint_guard = _worktree_guard_state(post_hint)
+        post_wt_exec_dir, post_wt_invalid = _resolve_worktree_exec_dir(payload, args)
+        if post_wt_invalid:
+            post_tree_raw = _invalid_exec_dir_snapshot(payload, post_hint, data_dir, post_wt_invalid)
+        else:
+            post_tree_raw = _sample_worktree_unlocked(
+                payload,
+                post_hint,
+                data_dir,
+                exec_dir=post_wt_exec_dir,
+                skip_transcript_verify=(transcript_path is not None and _out_tx_path is None),
+            )
+    post_review_tree_raw: dict[str, Any] | None = None
+    post_review_tree: dict[str, Any] = {}
+    if tool_name == "invoke_subagent" and not error:
+        rev_hint = load_session(conv_id, data_dir=data_dir)
+        if rev_hint.get("pendingBlindReviews"):
+            post_review_tree_raw = _sample_worktree_unlocked(payload, rev_hint, data_dir)
+            post_review_tree = worktree.compact_snapshot(post_review_tree_raw)
+    need_after_tree_check = False
+    after_check_guard: tuple[Any, ...] | None = None
 
     def _mutate(session: dict[str, Any]) -> bool:
         nonlocal breaker_triggered, breaker_unlocked, weakening_recorded
-        changed, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        nonlocal need_after_tree_check, after_check_guard
+        mutate_entry_guard = _worktree_guard_state(session)
+        changed, breaker_triggered = _reconcile_and_trip(
+            session, config, transcript_path, workspace_dir=_workspace_dir_from_payload(payload)
+        )
         if results.ensure_scope_anchor(session, payload):
             changed = True
         if results.ensure_project_name(session, payload):
+            changed = True
+        if verification.sync_blind_review_config(session, config):
             changed = True
         exec_dir = results.resolve_exec_dir(payload, args) if tool_name == "run_command" else ""
         anchor_fp = str(session.get("scopeAnchor") or "")
@@ -1657,6 +4569,7 @@ def _handle_post_tool_use(
         overrides = session.get("turnOverrides") or {}
         revision = session["revision"]
         call_seq: int | None = None
+        has_preregistered_seq = False
         is_not_exec = (
             failure_tracker.cancelled(error)
             or failure_tracker.limited(error)
@@ -1674,20 +4587,34 @@ def _handle_post_tool_use(
         eff_matched_step = matched_step
         if tool_name == "run_command" and not tool_call_id:
             if transcript_path:
-                for cand_s in (matched_step, step_int):
-                    if type(cand_s) is int:
-                        r_cid, r_step = lookup_step_call_info(
-                            transcript_path,
-                            cand_s,
-                            cmd_hash=cmd_hash,
-                            not_executed_only=is_not_exec,
-                        )
-                        if r_cid and results.is_ekey_cmd_compatible(session, fingerprint(r_cid), cmd_hash):
-                            eff_call_id = r_cid
-                            eff_event_key = fingerprint(r_cid)
-                            if type(r_step) is int and (eff_matched_step is None or eff_matched_step == step_int):
-                                eff_matched_step = r_step
-                            break
+                _id_cand_steps = {s for s in (matched_step, step_int) if type(s) is int}
+                _id_cand_anchors = results.collect_tx_anchors(
+                    session, steps=_id_cand_steps, cmd_hash=cmd_hash
+                )
+                _id_tx_trusted = is_trusted_transcript_against_anchors(
+                    transcript_path,
+                    _session_active_tx_anchors(session),
+                    require_window_coverage=False,
+                ) and is_trusted_transcript_against_anchors(
+                    transcript_path,
+                    _id_cand_anchors,
+                    require_window_coverage=True,
+                )
+                if _id_tx_trusted:
+                    for cand_s in (matched_step, step_int):
+                        if type(cand_s) is int:
+                            r_cid, r_step = lookup_step_call_info(
+                                transcript_path,
+                                cand_s,
+                                cmd_hash=cmd_hash,
+                                not_executed_only=is_not_exec,
+                            )
+                            if r_cid and results.is_ekey_cmd_compatible(session, fingerprint(r_cid), cmd_hash):
+                                eff_call_id = r_cid
+                                eff_event_key = fingerprint(r_cid)
+                                if type(r_step) is int and (eff_matched_step is None or eff_matched_step == step_int):
+                                    eff_matched_step = r_step
+                                break
             if not eff_call_id and (type(eff_matched_step) is int or type(step_int) is int or is_not_exec):
                 unique_open = results.find_unique_open_call(
                     session,
@@ -1703,6 +4630,62 @@ def _handle_post_tool_use(
                         eff_call_id = str(unique_open["callId"])
 
         has_eff_id = bool(eff_call_id) or (bool(eff_event_key) and eff_event_key != event_key)
+        open_start_tree = (
+            results.lookup_open_start_tree(session, eff_event_key, eff_call_id)
+            if tool_name == "run_command"
+            else None
+        )
+        open_plan_bound, open_plan_id = (
+            results.lookup_open_plan_binding(session, eff_event_key, eff_call_id)
+            if tool_name == "run_command"
+            else (False, "")
+        )
+        open_build_identity = (
+            results.lookup_open_build_identity(session, eff_event_key, eff_call_id)
+            if tool_name == "run_command"
+            else None
+        )
+        open_tx_pos = (
+            results.lookup_open_tx_pos(session, eff_event_key, eff_call_id)
+            if tool_name == "run_command"
+            else None
+        )
+        _call_tx_pos_for_guard = (
+            open_tx_pos
+            if open_tx_pos
+            else (
+                results.lookup_settled_tx_pos(session, eff_event_key)
+                if tool_name == "run_command"
+                else None
+            )
+        )
+        _post_call_tx_trusted = False
+        if tool_name == "run_command" and transcript_path is not None:
+            _sess_anchors_now = _session_active_tx_anchors(session)
+            _cand_call_anchors = (
+                [_call_tx_pos_for_guard]
+                if _call_tx_pos_for_guard
+                else results.collect_tx_anchors(
+                    session,
+                    steps={s for s in (eff_matched_step, step_int) if type(s) is int},
+                    cmd_hash=cmd_hash,
+                    event_key=eff_event_key,
+                )
+            )
+            _post_call_tx_trusted = is_trusted_transcript_against_anchors(
+                transcript_path, _sess_anchors_now, require_window_coverage=False
+            ) and is_trusted_transcript_against_anchors(
+                transcript_path, _cand_call_anchors, require_window_coverage=True
+            )
+        if tool_name == "run_command" and not open_tx_pos and in_progress and transcript_path is not None and _post_call_tx_trusted:
+            from hooks.transcript_tail import probe_transcript_position as _probe_tx_pos  # noqa: PLC0415
+
+            _raw_tp = _probe_tx_pos(transcript_path)
+            open_tx_pos = {
+                k: _raw_tp[k]
+                for k in ("fileDev", "fileIno", "fileSize", "offset")
+                if type(_raw_tp.get(k)) is int and _raw_tp[k] >= 0
+            } or None
         eff_step = eff_matched_step if type(eff_matched_step) is int else step_int
         eff_planner_step = step_int
         tx_planner_step: int | None = None
@@ -1710,7 +4693,7 @@ def _handle_post_tool_use(
         transcript_not_exec_step: int | None = None
         planner_dir_fp = ""
         earlier_planner_sibs: list[str] = []
-        if tool_name == "run_command" and transcript_path:
+        if tool_name == "run_command" and transcript_path and _post_call_tx_trusted:
             if eff_call_id:
                 # 即使回调直接提供了 exitCode 且省略 stepIdx，仍按精确 callId 从日志恢复规划步、结果步、规划目录与取消终态
                 call_tx_info = inspect_call_in_transcript(transcript_path, eff_call_id)
@@ -1779,6 +4762,7 @@ def _handle_post_tool_use(
             and eff_call_id
             and eff_event_key
             and transcript_path
+            and _post_call_tx_trusted
             and type(eff_planner_step) is int
             and cmd_hash
             and not results.has_open_call(session, eff_event_key, eff_call_id)
@@ -1845,15 +4829,29 @@ def _handle_post_tool_use(
         )
         start_step_cands = [s for s in (open_start_step, eff_planner_step, step_int) if type(s) is int]
         call_start_step = min(start_step_cands) if start_step_cands else None
-        locked_dir_fp = (
+        open_dir_fp = (
             results.lookup_open_dir_fp(session, eff_event_key, eff_call_id)
-            if (tool_name == "run_command" and not has_explicit_cwd)
+            if tool_name == "run_command"
             else ""
         )
+        locked_dir_fp = open_dir_fp if (tool_name == "run_command" and not has_explicit_cwd) else ""
         dir_fp = locked_dir_fp or raw_dir_fp
+        is_registered_plain = bool(
+            tool_name == "run_command"
+            and not known_key
+            and not results.has_open_call(session, eff_event_key, eff_call_id)
+            and results.has_plain_call(session, eff_event_key, call_id=eff_call_id)
+        )
         is_check_cmd = bool(
             tool_name == "run_command"
-            and (known_key or (cmd_text and results.check_parts(cmd_text, config)[0]))
+            and not is_registered_plain
+            and (
+                known_key
+                or (
+                    cmd_text
+                    and results.check_parts(cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp)[0]
+                )
+            )
         )
         has_open_invocation = bool(
             tool_name == "run_command"
@@ -2009,7 +5007,7 @@ def _handle_post_tool_use(
                         label=l_label,
                         event_key=eff_event_key,
                         has_call_id=has_eff_id,
-                        transcript_path=transcript_path,
+                        transcript_path=(transcript_path if _post_call_tx_trusted else None),
                         allow_legacy_fallback=is_conflict_terminal,
                         config=config,
                         anchor_fp=anchor_fp,
@@ -2023,7 +5021,7 @@ def _handle_post_tool_use(
                         event_key=eff_event_key,
                         has_call_id=has_eff_id,
                         cmd_hash=cmd_hash,
-                        transcript_path=transcript_path if is_conflict_terminal else None,
+                        transcript_path=(transcript_path if (is_conflict_terminal and _post_call_tx_trusted) else None),
                         anon_only=need_anon_reverse,
                         dir_fp=dir_fp,
                     )
@@ -2069,7 +5067,12 @@ def _handle_post_tool_use(
                     if not results.is_prior_turn_activity(
                         session, step=eff_step, start_step=call_start_step, seq=settled.get("seq")
                     ):
-                        session["pauseRetries"] = True
+                        results.mark_pause_retries(
+                            session,
+                            step=eff_step,
+                            planner_step=eff_planner_step,
+                            seq=settled.get("seq"),
+                        )
                     if not was_tripped and session.get("circuitBreakerTripped"):
                         breaker_triggered = True
                     return True
@@ -2148,11 +5151,19 @@ def _handle_post_tool_use(
                     else (min(step_cands) if step_cands else None)
                 )
                 is_tracked_cmd = bool(
-                    (cmd_text and results.check_parts(cmd_text, config)[0])
+                    (
+                        not is_registered_plain
+                        and cmd_text
+                        and results.check_parts(cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp)[0]
+                    )
                     or results.has_open_call(session, eff_event_key, eff_call_id)
                 )
                 if in_progress or defer_unverified_pass or (status == "unknown" and not is_not_exec):
                     if is_tracked_cmd:
+                        has_preregistered_seq = (
+                            results.has_preregistered_open_call(session, eff_event_key, eff_call_id)
+                            and not is_unverified_open
+                        )
                         t_key, t_label, t_mpairs, _, t_parts, _ = (
                             results.resolve_command_targets(
                                 cmd_text, config, exec_dir=exec_dir, anchor_fp=anchor_fp
@@ -2173,6 +5184,8 @@ def _handle_post_tool_use(
                             cmd_hash=cmd_hash,
                             dir_fp=dir_fp,
                         )
+                        if not has_open_invocation:
+                            results.mark_open_call_unverified_launch(session, eff_event_key)
                         if (not has_open_invocation or is_unverified_open) and not step_cands:
                             results.mark_open_call_unverified_rev(session, eff_event_key)
                     else:
@@ -2181,14 +5194,21 @@ def _handle_post_tool_use(
                         )
                         if isinstance(existing_plain, dict):
                             revision, call_seq = existing_plain["rev"], existing_plain["seq"]
+                            has_preregistered_seq = existing_plain.get("unverifiedLaunch") is not True
+                            if not open_tx_pos and isinstance(existing_plain.get("txPos"), dict) and existing_plain["txPos"]:
+                                open_tx_pos = dict(existing_plain["txPos"])
                         else:
                             pre_plain = results.pop_plain_call(
                                 session, eff_event_key, step=step_int, cmd_hash=cmd_hash, has_call_id=has_eff_id
                             )
                             if isinstance(pre_plain, dict):
                                 revision, call_seq = pre_plain["rev"], pre_plain["seq"]
+                                has_preregistered_seq = True
+                                if not open_tx_pos and isinstance(pre_plain.get("txPos"), dict) and pre_plain["txPos"]:
+                                    open_tx_pos = dict(pre_plain["txPos"])
                             else:
                                 revision, call_seq = session["revision"], verification.next_seq(session)
+                                has_preregistered_seq = False
                 else:
                     plain_hit = (
                         results.pop_plain_pending(
@@ -2203,8 +5223,15 @@ def _handle_post_tool_use(
                         )
                     if isinstance(plain_hit, dict):
                         revision, call_seq = plain_hit["rev"], plain_hit["seq"]
+                        has_preregistered_seq = plain_hit.get("unverifiedLaunch") is not True
+                        if not open_tx_pos and isinstance(plain_hit.get("txPos"), dict) and plain_hit["txPos"]:
+                            open_tx_pos = dict(plain_hit["txPos"])
                         results.touch_recent_call(session, eff_event_key)
                     else:
+                        has_preregistered_seq = (
+                            results.has_preregistered_open_call(session, eff_event_key, eff_call_id)
+                            and not is_unverified_open
+                        )
                         revision, call_seq = results.close_call_identity(
                             session, eff_event_key, step=inferred_step, call_id=eff_call_id, verify_step=step_int
                         )
@@ -2218,6 +5245,49 @@ def _handle_post_tool_use(
             changed = True
         if is_not_exec:
             verification.drop_pending_call(session, eff_call_id, eff_event_key)
+            if tool_name in SUBAGENT_DISPATCH_TOOLS:
+                # 用户拒绝/取消子代理派发时同步清理待核销起点与待授权作用域，绝不残留待许可记录或破坏既有 passed 复核
+                raw_sub_type_ne, raw_purpose_ne, raw_role_ne, _, raw_task_fp_ne = _parse_subagent_dispatch_meta(tool_name, args)
+                ne_call_key, popped_start, _ = _pop_pending_blind_review_start(
+                    session,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    raw_sub_type=raw_sub_type_ne,
+                    raw_task_fp=raw_task_fp_ne,
+                )
+                sub_type_ne = raw_sub_type_ne or str((popped_start or {}).get("agentType") or "")
+                purpose_ne = (
+                    str(popped_start["purpose"])
+                    if isinstance(popped_start, dict) and popped_start.get("purpose")
+                    else raw_purpose_ne
+                )
+                pend_scopes_ne = session.get("pendingDelegationScopes")
+                if isinstance(pend_scopes_ne, dict):
+                    scope_key_ne = _delegation_scope_key(session, tool_name, sub_type_ne, purpose_ne)
+                    pend_id_ne = ne_call_key if tool_call_id else f"scope:{scope_key_ne}"
+                    pend_scopes_ne.pop(pend_id_ne, None)
+                    pend_scopes_ne.pop(f"scope:{scope_key_ne}", None)
+                if tool_name == "invoke_subagent" and purpose_ne == "blind_review":
+                    cur_plan_ne = str(session.get("planId") or "")
+                    cur_rev_ne = int(session.get("revision") or 0)
+                    prev_rev_ne = verification.compact_blind_review(session.get("blindReview"))
+                    if not _is_prev_review_current(prev_rev_ne, cur_plan_ne, cur_rev_ne):
+                        session["postPlanReviewDone"] = False
+                    _upsert_dispatch_ledger(
+                        session,
+                        ne_call_key or (fingerprint(tool_call_id) if tool_call_id else f"anon:{int((popped_start or {}).get('seq') or 0)}"),
+                        seq=int((popped_start or {}).get("seq") or 0),
+                        revision=int((popped_start or {}).get("revision") or cur_rev_ne),
+                        plan_id=str((popped_start or {}).get("planId") or cur_plan_ne),
+                        target_digest=str((popped_start or {}).get("targetDigest") or ""),
+                        role=raw_role_ne,
+                        step=step_int,
+                        cancelled=True,
+                        active=False,
+                        receipt_state="reconciled_with_issue",
+                        reason="cancelled",
+                        transcript_path=transcript_path,
+                    )
             if tool_name == "run_command":
                 results.pop_plain_pending(session, call_id=eff_call_id, event_key=eff_event_key, step=eff_step)
                 results.pop_plain_call(
@@ -2261,7 +5331,12 @@ def _handle_post_tool_use(
             if not results.is_prior_turn_activity(
                 session, step=eff_step, start_step=call_start_step, seq=call_seq
             ):
-                session["pauseRetries"] = True
+                results.mark_pause_retries(
+                    session,
+                    step=eff_step,
+                    planner_step=eff_planner_step,
+                    seq=call_seq if tool_name == "run_command" else None,
+                )
             changed = True
             if eff_call_id and eff_call_id in session["pendingBreakerUnlockCallIds"]:
                 session["pendingBreakerUnlockCallIds"].remove(eff_call_id)
@@ -2293,11 +5368,41 @@ def _handle_post_tool_use(
                 fallback_members=known_members,
                 fallback_label=known_label,
                 fallback_member_pairs=known_mpairs if known_key else None,
-                unverified_launch=(not has_open_invocation or defer_unverified_pass),
+                unverified_launch=(not has_preregistered_seq or defer_unverified_pass),
+                evidence_source=evidence_source,
+                is_in_progress=in_progress,
+                start_tree=_effective_start_tree(open_start_tree, post_tree_raw, session, post_is_check),
+                plan_id=(open_plan_id if open_plan_bound else str(session.get("planId") or "")),
+                plan_bound=True,
+                build_identity=open_build_identity or _current_build_identity(),
+                tx_pos=open_tx_pos,
             )
+            # 本轮新启动的真实后台命令与同步命令一致：若此前仅因更早任务取消置位 pauseRetries，应恢复正常重试检查
+            if (
+                in_progress
+                and not defer_unverified_pass
+                and tool_name == "run_command"
+                and results.should_clear_pause_retries(
+                    session,
+                    tool_name=tool_name,
+                    step=eff_step,
+                    start_step=call_start_step,
+                    seq=(call_seq if has_preregistered_seq else None),
+                )
+            ):
+                results.clear_pause_retries(session)
             return True
-        if session["pauseRetries"] and tool_name in FILE_WRITE_TOOLS.union({"run_command"}):
-            session["pauseRetries"] = False
+        if (
+            tool_name in FILE_WRITE_TOOLS.union({"run_command"})
+            and results.should_clear_pause_retries(
+                session,
+                tool_name=tool_name,
+                step=eff_step,
+                start_step=call_start_step,
+                seq=(call_seq if (tool_name == "run_command" and has_preregistered_seq) else None),
+            )
+        ):
+            results.clear_pause_retries(session)
             changed = True
         rejected_breaker_ask = False
 
@@ -2332,94 +5437,61 @@ def _handle_post_tool_use(
 
         if tool_name in FILE_WRITE_TOOLS or tool_name == "run_command" or tool_name == "invoke_subagent":
             session["totalActionCount"] = int(session.get("totalActionCount") or 0) + 1
+            _bump_runtime_metric(session, config, "toolCalls")
             changed = True
 
-        if tool_name == "invoke_subagent" and not error:
-            sub_type = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
-            if sub_type in ("research", "pilot-reviewer"):
-                session["postPlanReviewDone"] = True
+        if tool_name in SUBAGENT_DISPATCH_TOOLS:
+            if _apply_post_subagent_dispatch(
+                session,
+                config,
+                payload=payload,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                args=args,
+                step_int=step_int,
+                error=error,
+                host_status=host_status,
+                transcript_path=transcript_path,
+                post_review_tree_raw=post_review_tree_raw,
+                post_review_tree=post_review_tree,
+            ):
                 changed = True
 
         if tool_name in FILE_WRITE_TOOLS and not error:
-            edited = list(session.get("editedSourceFiles") or [])
-            sess_edited = list(session.get("sessionEditedFiles") or [])
-            paths = extract_file_paths(args)
-            if any(is_source_file(p) for p in paths):
-                verification.edited(session, config)
-                # 记录本次修改的步号水位：此前启动的后台任务不得为新版本作证。
-                # 除已落盘步号外，还纳入待对账队列中已知的调用步号（其日志可能尚未落盘）
-                known_steps = [
-                    s for s in (
-                        step_int,
-                        latest_step_index(transcript_path) if transcript_path else None,
-                        *(it.get("step") for it in session.get("pendingReconciles") or []),
-                    ) if type(s) is int
-                ]
-                if known_steps:
-                    verification.record_revision_step(
-                        session, session["revision"], max(known_steps), explicit_edit_step=step_int
-                    )
-                session["postPlanReviewDone"] = False
-                if len(args) > 1:
-                    failure_tracker.patch(session, json.dumps(args, sort_keys=True))
-            edit_steps = session.get("turnEditSteps")
-            if not isinstance(edit_steps, dict):
-                edit_steps = session["turnEditSteps"] = {}
-            if step_int is not None:
-                edit_step: int | None = step_int
-            else:
-                # 无显式 stepIdx 时记录会话内单调递增的编辑序号，回溯重置时按真实发生顺序（而非推算步号）判定归属
-                session["editSeq"] = int(session.get("editSeq") or 0) + 1
-                edit_order = session.get("turnEditOrder")
-                if not isinstance(edit_order, dict):
-                    edit_order = session["turnEditOrder"] = {}
-                for p in paths:
-                    if is_source_file(p):
-                        edit_order[p if safe_path(p) else "__hidden__"] = session["editSeq"]
-                if len(edit_order) > 64:
-                    session["turnEditOrder"] = dict(sorted(edit_order.items(), key=lambda kv: kv[1])[-64:])
-                # 无显式 stepIdx 时，以已观测的步号水位（当前日志末步或最近 PreInvocation 起始步号）加 1 作为下界，
-                # 确保新回合启动后的无 stepIdx 编辑在晚落盘回溯重置中得以保留，而旧回合编辑仍被准确清除。
-                step_bases = [
-                    s for s in (
-                        latest_step_index(transcript_path) if transcript_path else None,
-                        session.get("lastTurnInitialSteps"),
-                    ) if type(s) is int
-                ]
-                edit_step = (max(step_bases) + 1) if step_bases else None
-            for p in paths:
-                if is_source_file(p):
-                    if p not in edited:
-                        edited.append(p)
-                    # 会话级累计触达文件（跨轮保留，供交接卡使用）
-                    if p in sess_edited:
-                        sess_edited.remove(p)
-                    sess_edited.append(p)
-                    if edit_step is not None:
-                        step_key = p if safe_path(p) else "__hidden__"
-                        prev_s = edit_steps.get(step_key)
-                        if type(prev_s) is not int or edit_step > prev_s:
-                            edit_steps[step_key] = edit_step
-                    session["dirtySinceLastTest"] = True
-                    session["sessionDirtySinceLastTest"] = True
-                    changed = True
-            if len(edit_steps) > 64:
-                session["turnEditSteps"] = dict(
-                    sorted(((k, v) for k, v in edit_steps.items() if type(v) is int), key=lambda kv: kv[1])[-64:]
-                )
-            session["editedSourceFiles"] = edited
-            session["sessionEditedFiles"] = sess_edited[-SESSION_EDITED_FILES_CAP:]
-
-            if weakening_audit and not overrides.get("allowTestWeakening"):
-                session["assertionFindings"] = (session["assertionFindings"] + [weakening_audit])[-10:]
-                if weakening_audit["level"] != "unknown":
-                    session["testWeakeningEvents"] = (session["testWeakeningEvents"] + [weakening_audit])[-10:]
-                    session["testWeakeningPrompted"] = False
-                    weakening_recorded = True
+            fw_changed, fw_weak = _apply_post_file_write(
+                session,
+                config,
+                args=args,
+                step_int=step_int,
+                transcript_path=(transcript_path if _out_tx_path is not None else None),
+                weakening_audit=weakening_audit,
+                overrides=overrides,
+            )
+            if fw_changed:
                 changed = True
+            if fw_weak:
+                weakening_recorded = True
 
         elif tool_name == "run_command":
             was_tripped = bool(session.get("circuitBreakerTripped"))
+            final_status, final_tree, final_reason, mid_test_changed, pending_start_tree = (
+                _evaluate_post_check_worktree(
+                    session,
+                    post_is_check=post_is_check,
+                    status=status,
+                    error=error,
+                    post_tree_raw=post_tree_raw,
+                    open_start_tree=open_start_tree,
+                    post_hint_guard=post_hint_guard,
+                    mutate_entry_guard=mutate_entry_guard,
+                    post_wt_invalid=post_wt_invalid,
+                    has_explicit_cwd=has_explicit_cwd,
+                    open_dir_fp=open_dir_fp,
+                    raw_dir_fp=raw_dir_fp,
+                    revision=revision,
+                    call_seq=call_seq,
+                )
+            )
             results.finish_command(
                 session,
                 config,
@@ -2427,7 +5499,7 @@ def _handle_post_tool_use(
                 revision,
                 error,
                 code,
-                status,
+                final_status,
                 is_readonly_shell_command(cmd_text),
                 step=step_int,
                 start_step=call_start_step,
@@ -2446,8 +5518,74 @@ def _handle_post_tool_use(
                 fallback_members=known_members,
                 fallback_label=known_label,
                 fallback_member_pairs=known_mpairs if known_key else None,
-                unverified_launch=not has_open_invocation,
+                unverified_launch=not has_preregistered_seq,
+                evidence_source=evidence_source,
+                is_in_progress=in_progress,
+                start_tree=pending_start_tree,
+                tree=final_tree,
+                reason=final_reason,
+                plan_id=(open_plan_id if open_plan_bound else str(session.get("planId") or "")),
+                plan_bound=True,
+                build_identity=open_build_identity or _current_build_identity(),
+                tx_pos=open_tx_pos,
             )
+            if mid_test_changed and post_tree_raw.get("status") == "ok":
+                verification.apply_worktree_check(session, config, post_tree_raw)
+            _record_worktree_sample(session, config, post_tree_raw)
+            _record_diagnostic_event(
+                session,
+                post_is_check=post_is_check,
+                final_status=final_status,
+                final_reason=final_reason,
+                error=error,
+                code=code,
+                cmd_text=cmd_text,
+                post_tree_raw=post_tree_raw,
+                mid_test_changed=mid_test_changed,
+                revision=revision,
+                step=step_int,
+                seq=call_seq,
+                is_in_progress=in_progress,
+            )
+            _record_command_execution_receipt(
+                session,
+                config,
+                payload=payload,
+                workspace_dir=exec_dir or _workspace_dir_from_payload(payload),
+                post_is_check=post_is_check,
+                in_progress=in_progress,
+                event_key=eff_event_key,
+                cmd_text=cmd_text,
+                final_status=final_status,
+                code=code,
+                error=error,
+                revision=revision,
+                step=step_int,
+                seq=call_seq,
+                final_tree=final_tree,
+                post_tree_raw=post_tree_raw,
+                mid_test_changed=mid_test_changed,
+                evidence_source=evidence_source,
+                launch_plan_id=open_plan_id,
+                launch_plan_bound=open_plan_bound,
+                launch_build_identity=open_build_identity,
+                transcript_path=transcript_path if _post_call_tx_trusted else None,
+                tx_pos=open_tx_pos,
+                call_id=eff_call_id,
+            )
+            if post_is_check:
+                wt_d = str((session.get("worktree") or {}).get("digest") or "")
+                is_dup = failure_tracker.record_check_run(
+                    session,
+                    revision=revision,
+                    tree_digest=wt_d,
+                    check_key=known_key or command_label(cmd_text),
+                    status=final_status,
+                    code=code,
+                    error_key=str(session.get("lastFailureKey") or ""),
+                )
+                if is_dup:
+                    _bump_runtime_metric(session, config, "duplicateCalls")
             changed = True
 
             results.trip_breaker_if_needed(session, config)
@@ -2455,9 +5593,27 @@ def _handle_post_tool_use(
                 breaker_triggered = True
                 changed = True
 
+        # 终端非只读命令或子任务返回后，若当前仍有已通过检查，则排程锁外复核工作树以提前失效
+        if (
+            (tool_name == "run_command" and not post_is_check and not is_readonly_shell_command(cmd_text))
+            or tool_name == "invoke_subagent"
+        ) and _has_current_passed_check(session):
+            need_after_tree_check = True
+            after_check_guard = _worktree_guard_state(session)
+
         return changed
 
-    update_session(conv_id, _mutate, data_dir=data_dir)
+    updated_session = update_session(conv_id, _mutate, data_dir=data_dir)
+    if need_after_tree_check:
+        after_tree = _sample_worktree_unlocked(payload, updated_session, data_dir)
+
+        def _apply_after_tree(current: dict[str, Any]) -> bool:
+            # 写回前核对会话版本、调用序号与当前 passed 快照，防止慢扫描/并发同序回调覆盖新状态
+            if after_check_guard is None or _worktree_guard_state(current) != after_check_guard:
+                return False
+            return verification.apply_worktree_check(current, config, after_tree)
+
+        update_session(conv_id, _apply_after_tree, data_dir=data_dir)
     if breaker_unlocked:
         append_audit(
             "PostToolUse",
@@ -2482,11 +5638,68 @@ def _handle_post_tool_use(
     return {}
 
 
+def _should_skip_repeated_unknown_gap(
+    session: dict[str, Any],
+    rows: list[dict[str, Any]],
+    blocking: list[str],
+    carryover_dirty: bool,
+) -> tuple[bool, bool]:
+    """核对当前阻塞项是否仅含相同 unknown 集合且此前已拉回过，返回 (should_skip, has_unknown)。"""
+    has_unknown = any(row["blocking"] and row["status"] == "unknown" for row in rows)
+    only_unknown = bool(blocking) and all(
+        row["status"] == "unknown" for row in rows if row["blocking"]
+    )
+    if only_unknown and not carryover_dirty:
+        gap_key = fingerprint(f"r{session['revision']}|" + "|".join(sorted(blocking)))
+        if session.get("lastUnknownGapKey") == gap_key:
+            return True, has_unknown
+        session["lastUnknownGapKey"] = gap_key
+    return False, has_unknown
+
+
+def _build_blind_review_pullback_message(review_view: dict[str, Any]) -> str:
+    """按完工盲审状态生成对应的拉回提示文案。"""
+    r_status = review_view.get("status")
+    if r_status == "blocked":
+        cnt = int(review_view.get("unresolvedCount") or 0)
+        items = review_view.get("unresolvedSummary") or []
+        detail = f"（{'；'.join(items[:3])}）" if items else ""
+        return (
+            f"[AGY Pilot 完工独立盲审 · 未决阻塞] 上次完工盲审报告 {cnt} 项未决问题{detail}，"
+            "请先解决未决阻塞项、重跑必需检查并重新执行带结构化结论的完工独立盲审。"
+        )
+    if r_status == "needs_human_review":
+        legacy_tip = "历史布尔标记缺少计划与版本绑定" if review_view.get("legacy") else "上次审查调用缺少结构化通过结论"
+        return (
+            f"[AGY Pilot 完工独立盲审 · 待人工核对] {legacy_tip}，当前标为待人工核对，不能视为盲审通过。"
+            "请补做 1 轮明确标注计划与 Diff 结论（PASS/BLOCKED 与未决项数）的独立盲审，或交由人工核对后再交付。"
+        )
+    if r_status == "failed":
+        return (
+            "[AGY Pilot 完工独立盲审 · 审查失败] 上次完工盲审调用未成功完成，请重试 1 轮内置只读 `research` 完工独立盲审并返回明确结论，或说明无法完成的客观原因交由人工核对。"
+        )
+    if r_status == "stale":
+        return (
+            "[AGY Pilot 完工独立盲审 · 证据已过期] 源码或计划已变更，旧版盲审结论不再适用于当前版本。"
+            "请针对当前版本补做 1 轮内置只读 `research` 完工独立盲审并给出结构化结论。"
+        )
+    return (
+        "[AGY Pilot 完工独立盲审] 已开启批准计划完工独立盲审：请先派发 1 轮内置只读 1× `research` 子 Agent，"
+        "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（优先核查测试断言变更、跨文件引用方、计划遗漏、行为回退与边界风险，并返回明确结论与未决项数），再向用户汇报最终结果。"
+    )
+
+
 def _handle_stop(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
     """在 Agent 准备结束当前回合时，执行安全刹车、反削弱核验、自动重试、交付门禁与独立盲审核验。"""
-    if detect_subagent_or_swarm_worker(payload):
+    conv_id = payload.get("conversationId")
+    transcript_path = resolve_transcript_path(payload)
+    stop_entry_hint: dict[str, Any] = (
+        load_session(conv_id, data_dir=data_dir) if (conv_id and transcript_path is not None) else {}
+    )
+    stop_entry_anchors = _session_active_tx_anchors(stop_entry_hint)
+    if detect_subagent_or_swarm_worker(payload, tx_anchors=stop_entry_anchors):
         return {}
     termination_reason = str(payload.get("terminationReason") or "")
     if termination_reason in STOP_ALLOW_REASONS:
@@ -2495,9 +5708,7 @@ def _handle_stop(
     if payload.get("fullyIdle") is False:
         return {}
 
-    conv_id = payload.get("conversationId")
-    transcript_path = resolve_transcript_path(payload)
-    brakes = inspect_stop_brakes(transcript_path)
+    brakes = inspect_stop_brakes(transcript_path, tx_anchors=stop_entry_anchors)
     # 刹车 1：命中 429 / RESOURCE_EXHAUSTED 限流时立刻放行，绝不火上浇油重试
     if brakes.get("rateLimited"):
         append_audit("Stop", "allow", "[AGY Pilot 限流刹车] 检测到 429 / RESOURCE_EXHAUSTED，停止自动拉回", conv_id, "", data_dir)
@@ -2509,20 +5720,30 @@ def _handle_stop(
     continuation_active = bool(
         payload.get("continuation_active") or payload.get("continuationActive")
     )
+    max_stop_tree_attempts = 3
+    stop_hint_guard: tuple[Any, ...] = ()
+    stop_needs_tree = False
+    stop_tree_raw: dict[str, Any] = {"status": "none", "kind": "none"}
+    attempt = 0
+    retry_stop_tree = False
     decision_payload: dict[str, Any] = {}
     audit_reason: str | None = None
     breaker_triggered = False
+    any_breaker_triggered = False
 
     def _mutate(session: dict[str, Any]) -> bool:
-        nonlocal decision_payload, audit_reason, breaker_triggered
+        nonlocal decision_payload, audit_reason, breaker_triggered, retry_stop_tree
         decision_payload = {}
         audit_reason = None
         breaker_triggered = False
+        retry_stop_tree = False
         # 若当前回合（或连续多个待补回合）的显式 USER_INPUT 行在 Stop 前刚落盘，先补齐边界链并重分账，再回填待对账调用
         caught_up_user_row = False
         stop_pending_k = len(_pending_boundary_chain(session))
         if stop_pending_k > 0 and transcript_path is not None:
-            u_rows_stop, _, _ = inspect_wakeup_user_rows(transcript_path)
+            u_rows_stop, _, _ = inspect_wakeup_user_rows(
+                transcript_path, tx_anchors=_session_active_tx_anchors(session)
+            )
             last_u_stop = session.get("lastUserInputStep")
             last_init_stop = session.get("lastTurnInitialSteps")
             u_cur_stop = (
@@ -2546,12 +5767,16 @@ def _handle_stop(
                     _catchup_pending_user_boundaries(session, config, [s for s, _ in catch_rows_stop])
                     caught_up_user_row = True
         # 先使用已落盘的 transcript.jsonl 回填延迟确认的检查项，再评估门禁与自动重试
-        reconciled, breaker_triggered = _reconcile_and_trip(session, config, transcript_path)
+        reconciled, breaker_triggered = _reconcile_and_trip(
+            session, config, transcript_path, workspace_dir=_workspace_dir_from_payload(payload)
+        )
         if caught_up_user_row:
             reconciled = True
         pending_confirm_active = bool(session.get("turnPendingConfirm"))
         if pending_confirm_active:
-            u_steps, _, _ = inspect_wakeup_details(transcript_path)
+            u_steps, _, _ = inspect_wakeup_details(
+                transcript_path, tx_anchors=_session_active_tx_anchors(session)
+            )
             latest_u = u_steps[-1] if u_steps else None
             last_u = session.get("lastUserInputStep")
             last_init = session.get("lastTurnInitialSteps")
@@ -2593,24 +5818,80 @@ def _handle_stop(
 
         def allow_stop() -> bool:
             """允许结束回合时清除尚未落定的歧义待确认标记；若拉回继续则保留，待后续事件或晚到用户行确认。"""
+            attached = _attach_stop_receipt_summary(session, config)
             if pending_confirm_active:
                 session["turnPendingConfirm"] = False
                 session["turnPendingMarks"] = []
                 return True
-            return reconciled
+            return reconciled or attached
 
+        # 最终复用通过记录前按工作树摘要核对实际文件：
+        # 若采样期间或本次延迟补证改变了 revision / checkSeq / worktree / 当前 passed 快照（含同序写回），
+        # 绝不拿旧采样覆盖回写；若仍有当前 passed 项则落盘补证后锁外重采，耗尽重试保守标 unstable。
+        cur_stop_guard = _worktree_guard_state(session)
+        stop_tree_for_review: dict[str, Any] | None = None
+        if cur_stop_guard != stop_hint_guard:
+            if _has_current_passed_check(session) or _has_pending_reconcilable_blind_review(session):
+                if attempt + 1 < max_stop_tree_attempts:
+                    retry_stop_tree = True
+                    return reconciled
+                if verification.apply_worktree_check(
+                    session, config, {"status": "unstable", "reason": "concurrent_change"}
+                ):
+                    reconciled = True
+                stop_tree_for_review = {"status": "unstable", "reason": "concurrent_change"}
+        elif stop_needs_tree:
+            _record_worktree_sample(session, config, stop_tree_raw)
+            if verification.apply_worktree_check(session, config, stop_tree_raw):
+                reconciled = True
+            stop_tree_for_review = stop_tree_raw
+
+        br_stop_changed, br_stop_unverified = _reconcile_pending_blind_reviews(
+            session,
+            config,
+            transcript_path,
+            current_tree=stop_tree_for_review,
+            allow_unverified_wait=False,
+        )
+        if br_stop_changed:
+            reconciled = True
+
+        if verification.sync_blind_review_config(session, config):
+            reconciled = True
         # 版本跟踪独立于可展示路径。旧会话仍可由可见文件或未验证标记恢复。
+        has_unverified_cur_review = bool(
+            verification.has_current_unverified_blind_review(session)
+            and not session.get("postPlanReviewPrompted")
+        )
+        has_active_pending_review = bool(
+            br_stop_unverified
+            or has_unverified_cur_review
+            or verification.has_active_pending_blind_review(session)
+        )
         has_source_edits = bool(session["turnSourceEdited"] or session["editedSourceFiles"] or session["dirtySinceLastTest"])
-        if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not has_source_edits:
+        if (overrides.get("isReadOnlyPrompt") or overrides.get("planRequested")) and not has_source_edits and not has_active_pending_review:
             return allow_stop()
         if session["pauseRetries"] or overrides.get("skipTests") or overrides.get("readOnlyOnly"):
             return allow_stop()
         total_actions = int(session.get("totalActionCount") or 0)
 
-        def pull_back(reason: str, *, audit: bool = True, audit_text: str | None = None) -> bool:
-            """拉回模型继续处理，并记录本次拉回时的动作数供无进展刹车使用（audit_text 仅落盘脱敏短标签）。"""
+        def pull_back(
+            reason: str,
+            *,
+            audit: bool = True,
+            audit_text: str | None = None,
+            is_retry: bool = False,
+        ) -> bool:
+            """拉回模型继续处理，并记录本次拉回时的动作数与证据签名供无进展/空转刹车使用（audit_text 仅落盘脱敏短标签）。"""
             nonlocal decision_payload, audit_reason
             session["lastStopActionCount"] = total_actions
+            session["lastStopEvidenceSig"] = failure_tracker.evidence_signature(
+                session, verification.snapshot(session)
+            )
+            _bump_runtime_metric(session, config, "pullBacks")
+            if is_retry:
+                _bump_runtime_metric(session, config, "retries")
+            _attach_stop_receipt_summary(session, config)
             decision_payload = {"decision": "continue", "reason": reason}
             audit_reason = (audit_text if audit_text is not None else reason) if audit else None
             return True
@@ -2663,22 +5944,83 @@ def _handle_stop(
 
         carryover_dirty = bool(session.get("compactCarryoverDirty"))
 
-        # 仅在当前回合确实修改了源码（或存在跨 /compact 延续的未验证源码修改）时触发测试门禁
-        if not has_source_edits and not carryover_dirty:
+        # 仅在当前回合确实修改了源码、存在跨 /compact 延续未验证改动、或存在待核销/未通过盲审时继续门禁检查
+        if not has_source_edits and not carryover_dirty and not has_active_pending_review:
             return allow_stop()
 
         effective_max = int(overrides["maxRetries"] if "maxRetries" in overrides else config.get("maxRetries", 3))
         current_retries = int(session.get("retryCount") or 0)
-        if current_retries >= effective_max or (continuation_active and effective_max <= 0):
+        rows = verification.snapshot(session)
+        has_open_gap = bool(
+            session.get("lastTestPassed") is False
+            or any(row["status"] == "failed" or row.get("priorFailure") or row["blocking"] for row in rows)
+            or (config.get("deliveryTestGate") and (session.get("dirtySinceLastTest") or carryover_dirty or verification.verdict(session) is not True))
+        )
+
+        # 预算停止控制（仅明确配置正数上限时生效；绝不伪造通过或绕过熔断人工解锁）
+        max_tok = int(config.get("maxTurnTokens") or 0)
+        if has_open_gap and max_tok > 0 and int(session.get("turnTokensObserved") or 0) >= max_tok:
+            session["stopSummary"] = failure_tracker.build_stop_summary(
+                session,
+                rows,
+                "token_budget_exceeded",
+                next_step="已达到本轮 Token 预算上限，请核对剩余缺口后由人工决定下一步。",
+            )
+            reconciled = True
             return allow_stop()
 
-        rows = verification.snapshot(session)
+        max_dur = int(config.get("maxTurnDurationSec") or 0)
+        turn_started = float(session.get("turnStartedAt") or 0.0)
+        if has_open_gap and max_dur > 0 and turn_started > 0 and (time.time() - turn_started) >= max_dur:
+            session["stopSummary"] = failure_tracker.build_stop_summary(
+                session,
+                rows,
+                "duration_budget_exceeded",
+                next_step="已达到本轮时长预算上限，请核对剩余缺口后由人工决定下一步。",
+            )
+            reconciled = True
+            return allow_stop()
+
+        if current_retries >= effective_max or (continuation_active and effective_max <= 0):
+            if has_open_gap:
+                session["stopSummary"] = failure_tracker.build_stop_summary(
+                    session,
+                    rows,
+                    "max_retries_reached",
+                    next_step="已达到自动重试上限，请结合失败项定位根因或由人工接管。",
+                )
+                reconciled = True
+            return allow_stop()
+
+        # 空转停止控制：已拉回至少一次后，若产生同输入无变化重跑且未产生任何新证据，停止继续空转并说明缺口
+        cur_ev_sig = failure_tracker.evidence_signature(session, rows)
+        if (
+            has_open_gap
+            and current_retries >= 1
+            and (
+                int(session.get("consecutiveNoopRuns") or 0) >= 1
+                or (bool(session.get("lastStopEvidenceSig")) and cur_ev_sig == session.get("lastStopEvidenceSig"))
+            )
+        ):
+            _bump_runtime_metric(session, config, "idleLoopStops")
+            session["stopSummary"] = failure_tracker.build_stop_summary(
+                session,
+                rows,
+                "idle_loop",
+                next_step="检测到同输入无变化重复执行，已停止自动拉回；请定位根因修改代码后重跑。",
+            )
+            reconciled = True
+            return allow_stop()
+
         blocking = [row["name"] for row in rows if row["blocking"]]
         readable_req = _readable_required_map(config)
         # 3. 最近一次测试失败 -> 拉回自动修复
         if session.get("lastTestPassed") is False or any(
             row["status"] == "failed" or row.get("priorFailure") for row in rows
         ):
+            skip_unknown, _ = _should_skip_repeated_unknown_gap(session, rows, blocking, carryover_dirty)
+            if skip_unknown:
+                return allow_stop()
             session["retryCount"] = current_retries + 1
             # 优先展示明确失败/此前失败项，避免被多条未执行必需检查截断遮挡
             blocking_rows = sorted(
@@ -2700,12 +6042,18 @@ def _handle_stop(
             return pull_back(
                 prefix + detail_readable + cfg_tip,
                 audit_text=prefix + " ".join(blocking)[:180],
+                is_retry=True,
             )
 
         # 4. 开启交付测试门禁且改完源码（含跨 /compact 延续）后尚未跑通验证 -> 拉回补跑验证
         if config.get("deliveryTestGate") and (
             session.get("dirtySinceLastTest") or carryover_dirty or verification.verdict(session) is not True
         ):
+            skip_unknown, has_unknown = _should_skip_repeated_unknown_gap(
+                session, rows, blocking, carryover_dirty
+            )
+            if skip_unknown:
+                return allow_stop()
             session["retryCount"] = current_retries + 1
             req_blocking = [row["name"] for row in rows if row["blocking"] and row["required"]]
             other_blocking = [row["name"] for row in rows if row["blocking"] and not row["required"]]
@@ -2732,37 +6080,74 @@ def _handle_stop(
             model_hint = f"（{'；'.join(model_parts)}）" if model_parts else ""
             audit_hint = f"（{'；'.join(audit_parts)}）" if audit_parts else ""
             cfg_note = "可在 `.agents/agy-pilot.json` 或面板核对必需检查；" if has_cfg_req else ""
+            ci_note = (
+                f"若宿主无法补证，可在确认同一版本 r{session['revision']} 后附外部测试/CI 证据核实；"
+                if has_unknown
+                else ""
+            )
             return pull_back(
                 f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
                 f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{model_hint}，"
-                f"{cfg_note}请补跑验证或仅简要说明无法执行的客观原因，无需重复输出此前已完整的交付总结。",
+                f"{cfg_note}{ci_note}请补跑验证或仅简要说明无法执行的客观原因，无需重复输出此前已完整的交付总结。",
                 audit_text=(
                     f"[AGY Pilot 交付测试门禁 {session['retryCount']}/{effective_max}] "
                     f"检测到本轮修改了源码但尚未在最终修改后跑通测试验证{audit_hint}，"
                     "请补跑验证或仅简要说明无法执行的客观原因，无需重复输出此前已完整的交付总结。"
                 ),
+                is_retry=True,
             )
 
-        # 5. 开启完工独立盲审且本轮在已批准计划下修改了源码、但尚未调起内置 research -> 最多补拉 1 次
+        # 5. 开启完工独立盲审（或任务明确要求复核）且本轮在已批准计划/源码改动下未完成有效盲审 -> 最多补拉 1 次
+        review_required = bool(
+            (verification.effective_blind_review_enabled(session, config) and session.get("planApproved"))
+            or session.get("explicitReviewRequired")
+        )
         if (
-            config.get("postPlanBlindReview")
-            and session.get("planApproved")
-            and has_source_edits
-            and not session.get("postPlanReviewDone")
-            and not session.get("postPlanReviewPrompted")
+            review_required
+            and (has_source_edits or has_active_pending_review)
             and not overrides.get("skipPlanReview")
             and not overrides.get("noAgents")
         ):
-            session["postPlanReviewPrompted"] = True
-            return pull_back(
-                "[AGY Pilot 完工独立盲审] 已开启批准计划完工独立盲审：请先派发 1 轮内置只读 1× `research` 子 Agent，"
-                "对照已批准计划条款与当前 Git Diff 逐条核销防跑偏（优先核查测试断言变更、跨文件引用方、计划遗漏、行为回退与边界风险；无问题时说明剩余验证风险），再向用户汇报最终结果。"
-            )
+            review_view = verification.blind_review_status(session, config)
+            if not review_view.get("verified") and not session.get("postPlanReviewPrompted"):
+                redisp_stop = execution_receipt.should_redispatch_execution(
+                    session.get("dispatchLedger"),
+                    target_digest=verification.current_review_target_digest(session),
+                )
+                session["postPlanReviewPrompted"] = True
+                _bump_runtime_metric(session, config, "blindReviewPrompts")
+                msg = _build_blind_review_pullback_message(review_view)
+                if not redisp_stop["allowDispatch"]:
+                    msg = f"{msg}（恢复动作：{redisp_stop['action']}，请勿重复派发活跃/未知/冲突子代理）"
+                return pull_back(msg)
 
         return allow_stop()
 
-    update_session(conv_id, _mutate, data_dir=data_dir)
-    if breaker_triggered:
+    for attempt in range(max_stop_tree_attempts):
+        # 仅在存在源码编辑或已通过检查/待对账检查时于写锁外采样工作树，普通问答不扫描仓库
+        stop_hint = load_session(conv_id, data_dir=data_dir)
+        stop_hint_guard = _worktree_guard_state(stop_hint)
+        stop_needs_tree = bool(
+            stop_hint.get("turnSourceEdited")
+            or stop_hint.get("editedSourceFiles")
+            or stop_hint.get("dirtySinceLastTest")
+            or stop_hint.get("pendingReconciles")
+            or _has_current_passed_check(stop_hint)
+            or _has_pending_reconcilable_blind_review(stop_hint)
+            or ((stop_hint.get("blindReview") or {}).get("status") == "passed")
+        )
+        stop_tree_raw = (
+            _sample_worktree_unlocked(payload, stop_hint, data_dir)
+            if stop_needs_tree
+            else {"status": "none", "kind": "none"}
+        )
+        retry_stop_tree = False
+        update_session(conv_id, _mutate, data_dir=data_dir)
+        if breaker_triggered:
+            any_breaker_triggered = True
+        if not retry_stop_tree:
+            break
+    if any_breaker_triggered:
         _audit_breaker_trip("Stop", config, conv_id, "", data_dir)
     if audit_reason:
         append_audit("Stop", "continue", audit_reason, conv_id, "", data_dir)

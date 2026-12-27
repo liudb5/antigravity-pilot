@@ -77,3 +77,72 @@ def guidance(session: dict) -> str:
     if session["repeatedFailures"] >= 2:
         return "相同检查重复失败，请先核对根因与失败用例，避免反复尝试同一补丁。"
     return ""
+
+
+def record_check_run(
+    session: dict,
+    *,
+    revision: int,
+    tree_digest: str,
+    check_key: str,
+    status: str,
+    code: int | None,
+    error_key: str = "",
+) -> bool:
+    """区分同输入无变化重跑（空转）与产生新证据的复跑，返回本次是否属于无变化重复调用。"""
+    sig = fingerprint(
+        f"r{revision}|t={tree_digest}|k={check_key}|st={status}|c={code}|e={error_key}"
+    )[:16]
+    prev_sig = str(session.get("lastCheckRunSig") or "")
+    session["lastCheckRunSig"] = sig
+    if status in ("failed", "unknown") and prev_sig and prev_sig == sig:
+        session["consecutiveNoopRuns"] = int(session.get("consecutiveNoopRuns") or 0) + 1
+        return True
+    session["consecutiveNoopRuns"] = 0
+    return False
+
+
+def evidence_signature(session: dict, rows: list[dict]) -> str:
+    """计算当前版本、工作树、检查快照、失败指纹与盲审状态的脱敏签名，用于判定两次拉回间有无新证据。"""
+    wt = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
+    wt_d = str(wt.get("digest") or "") if wt.get("status") == "ok" else str(wt.get("status") or "")
+    row_parts = sorted(
+        f"{r.get('name', '')}:{r.get('status', '')}:{r.get('exitCode')}:{int(bool(r.get('blocking')))}"
+        for r in rows
+    )
+    br = session.get("blindReview") if isinstance(session.get("blindReview"), dict) else {}
+    br_sig = f"{br.get('status', '')}:{br.get('unresolvedCount', 0)}:{br.get('revision', '')}"
+    raw = (
+        f"r{int(session.get('revision') or 0)}|wt={wt_d}"
+        f"|f={session.get('lastFailureKey', '')}|br={br_sig}|rows={'|'.join(row_parts)}"
+    )
+    return fingerprint(raw)[:16]
+
+
+def build_stop_summary(
+    session: dict,
+    rows: list[dict],
+    reason: str,
+    *,
+    next_step: str,
+) -> dict:
+    """构造达到空转/重试/预算上限时的脱敏停止摘要（说明已尝试、剩余缺口与下一步，绝不伪造通过）。"""
+    blocking = [
+        f"{r.get('name', '')} ({r.get('status', 'unknown')})"
+        for r in rows
+        if r.get("blocking")
+    ][:8]
+    if not blocking and session.get("dirtySinceLastTest"):
+        blocking = ["存在未验证的源码修改"]
+    return {
+        "reason": str(reason)[:48],
+        "attempted": {
+            "retries": int(session.get("retryCount") or 0),
+            "consecutiveFailures": int(session.get("consecutiveCmdFailures") or 0),
+            "noopRuns": int(session.get("consecutiveNoopRuns") or 0),
+            "subagents": int(session.get("turnSubagentCount") or 0),
+            "tokensObserved": int(session.get("turnTokensObserved") or 0),
+        },
+        "remainingGaps": blocking,
+        "nextStep": str(next_step)[:160],
+    }

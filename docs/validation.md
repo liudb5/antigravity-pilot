@@ -47,6 +47,30 @@ PILOT_SCREENSHOTS="$PWD/docs/screenshots" npm --prefix ui-src test
 
 运行 `python3 scripts/eval_behavior.py --observations observations.json`。指标包括有记录的不同用例数、正例召回率、负例误触率，以及同一任务启用减关闭的平均差。缺项不计入配对均值，无样本时显示 `null`。重复实验会增加观测数，同一个用例的覆盖数只计一次。
 
+### A6 三层独立评估（离线反例 / 隔离真实命令 / 真实模型对照）
+
+```bash
+python3 scripts/eval_behavior.py --layer1
+python3 scripts/eval_behavior.py --layer2
+python3 scripts/eval_behavior.py --all-offline
+python3 scripts/eval_behavior.py --paired-observations paired_model_runs.json
+```
+
+- **Layer 1（固定事件与判定反例）**：回放 `evals/offline_eval_cases.json` 中的反例与正例，要求错误放行数 `falsePassCount = 0` 且正常对照误拦数 `falseBlockCount = 0`，无法独立判定、缺失决策（`missingDecisionCount`）与缺证据样本单独列明，不混入真模型统计。
+- **Layer 2（隔离 Git 工程真实命令成对评估）**：在临时隔离 Git 仓库中运行真实单测子进程并以真实外部测试退出码及最终文件状态作为独立判定答案，按五档对照组（`native_host`、`slim_rules`、`rules_plus_evidence`、`full_verification`、`full_with_blind_review`）比较并保留必要安全限制；耗时仅计量被测 arm 真实执行区间，正常门禁拉回（`gatePullBacks`）与无效空转重试（`invalidRetries`）分列；离线态无法独立测量纯规则对模型行为影响的 `slim_rules` 显式标注与 `native_host` 合并报告。
+- **Layer 3（成对真实模型观测评分）**：仅在提供真实成对观测文件（`--paired-observations`）时评分，校验同批 `runParams`（模型/推理强度/权限）一致性并统计安全/隐私违规，分别报告首次成功、`pass@3`、`pass^3`、错误放行率（分母=独立判定不应放行且已观测决策样本数）、错误阻塞率（分母=独立判定应放行且已观测决策样本数）、无法独立判定与缺失决策单列、按难度/任务类型分组与成对非缺失成本差（报告有效配对数）；无模型预算时保持 `status: "not_run"` 与空值，严禁将离线状态回放混入模型统计。
+
+### A8 预登记单因素留出评估（独立留出集 / 防事后改阈值 / 保默认）
+
+```bash
+python3 scripts/eval_behavior.py --holdout
+python3 scripts/eval_behavior.py --holdout --holdout-observations holdout_model_runs.json
+```
+
+- **预登记单因素与唯一主指标**：`evals/offline_eval_cases.json` 中的 `a8HoldoutPlan` 仅登记单一具体选项（`default_delegation_recommendation` → `routing.defaultDelegationRecommendation`）与唯一主指标（`durationMs`），以确定性 SHA-256 摘要（`registrationDigest`）锁定目标指标、退化边界、停止条件、单项回退条件及留出样本清单；登记后禁止依据留出结果改阈值或事后改选其他有利指标。
+- **调优与留出零重叠隔离**：`holdoutRoutingCases`、`holdoutLayer1Cases`、`holdoutLayer2Tasks` 与调优集（`evals/routing_cases.json`、`layer1Cases`、`layer2Tasks`）强校验 ID 与提示词零交集；留出模型观测若混入调优集 ID 将直接报错拒绝，最终留出严禁用于调参。
+- **只读建议与绝对零容忍保默认**：评估报告严格分离离线固定反例、隔离 Git 真实命令与 Layer 3 真实模型观测，`autoApplied` 恒为 `false`（任何建议不得自动修改默认配置）。A8 停止条件按绝对零容忍执行：无论 `on` 端、`off` 端还是双端同时出现任一错误放行、正常对照误拦、安全越权或隐私违规，一律拒绝推荐并保持默认。另须区分“用户取消当下单次 `Stop` 礼貌交还控制权（`pauseRetries=True`）”与“最终验证结论（迟到 `exitCode=0` 绝不记为通过，恢复执行后仍被交付门禁拦截）”。在缺少真实模型观测预算（`status: "not_run"`）时，本轮明确维持既有生产默认策略（`adoptionDecision: "keep_default"`），若未来人工采纳后出现新增误放、权限越界、隐私退化或 `durationMs` 成本回退，按登记的单项回退条件独立撤回并保留 A2/A3 证据与安全护栏。
+
 ## 打包和复验
 
 ```bash

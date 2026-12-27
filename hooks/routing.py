@@ -1,6 +1,7 @@
 """Host-specific prompts and mode estimates. No external model calls."""
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -41,7 +42,13 @@ _DIRECTIVE_NEG_PREFIX_RE = re.compile(
     r"(?:不要|别|不用|无需|禁止|切勿|不能|未|不|don'?t|do\s+not|never)\s*$"
 )
 _SKIP_TESTS_RE = re.compile(r"(?:这次)?跳过测试|不用跑测试|\bskip\s+tests?\b")
-_SKIP_PLAN_REVIEW_RE = re.compile(r"(?:这次)?跳过计划(?:冷)?审(?:查)?|不用计划(?:冷)?审|\bskip\s+plan\s+review\b")
+_SKIP_PLAN_REVIEW_RE = re.compile(
+    r"(?:这次)?跳过(?:计划(?:冷)?审(?:查)?|完工?(?:独立)?盲审|盲审)|不用(?:计划(?:冷)?审|盲审)|\bskip\s+(?:plan|blind)\s+review\b"
+)
+_REQUIRE_BLIND_REVIEW_RE = re.compile(
+    r"(?:必须|务必|要求|需要|一定要|请)(?:做|执行|进行|跑)?(?:一次|一轮)?(?:完工?(?:独立)?盲审|独立盲审|完工复核|独立复核)"
+    r"|\b(?:require|must\s+(?:do|run)|need)\s+(?:a\s+)?(?:post-plan\s+)?(?:blind|independent)\s+review\b"
+)
 _ALLOW_TEST_WEAKENING_RE = re.compile(r"允许删改(?:测试)?断言|允许跳过测试|\ballow\s+test\s+weakening\b")
 _READONLY_RE = re.compile(
     r"只看别改|只分析(?:不修改)?|仅分析|只读排查|只给建议|(?:本轮|本次|这轮|这次|暂时|^)(?:仅)?只读(?:$|检查|分析|审核)"
@@ -193,8 +200,48 @@ _PLAN_REQUEST_RE = re.compile(
     r"(?:(?:detailed|step-by-step)\s+)?plan(?:\s+(?:in\s+steps|first))?\b"
 )
 _NO_AGENTS_RE = re.compile(
-    r"(?:不要|不用|禁用|禁止|别)(?:使用|调用|启动|派发|开启)?\s*(?:(?:多|子)\s*(?:agent|智能体|代理)|并行)"
-    r"|\b(?:no sub[ -]?agents?|single agent|do not delegate|do not use sub[ -]?agents?)\b"
+    r"(?:不要|不用|禁用|禁止|别)(?:使用|调用|启动|派发|派|开启|进行)?\s*(?:(?:多|子)\s*(?:agent|智能体|代理)|代理|委派|并行)"
+    r"|不(?:再)?(?:(?:派发?|调用|启动)\s*(?:多|子)?\s*(?:agent|智能体|代理)|委派|并行)"
+    r"|(?:仅用?)?(?:单\s*(?:agent|智能体)|仅主会话)(?:完成|执行|处理)?"
+    r"|\b(?:no\s+(?:sub[ -]?agents?|delegat(?:ion|ing))|single\s+agent|do\s+not\s+delegate|don'?t\s+delegate|do\s+not\s+use\s+sub[ -]?agents?)\b"
+)
+
+# 固定次序/确定性流程：适合由确定性代码脚本或主会话顺序执行，不因出现“独立模块”拆派多 Agent
+_FIXED_WORKFLOW_RE = re.compile(
+    r"(?:按|走)?固定(?:顺序|次序|步骤|流程)"
+    r"|依次(?:执行|运行|跑)"
+    r"|顺序(?:执行|运行|跑)[^\n，,。；;]{0,24}(?:脚本|步骤|流水线|检查|流程)"
+    r"|\b(?:fixed|deterministic)\s+(?:order|sequence|sequential|workflow|pipeline)\b"
+    r"|\brun\s+(?:the\s+)?(?:fixed\s+)?sequential\b"
+)
+
+# A7 高风险域：并发、权限、数据一致性、验收核心逻辑及支付/数据库结构，优先规划与独立复核
+_RISK_DOMAIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "concurrency",
+        re.compile(r"并发(?:控制|写回|更新|访问|安全)|状态(?:文件)?锁|文件锁|互斥锁|\b(?:concurrency|mutex|atomic\s+write)\b"),
+    ),
+    (
+        "permissions",
+        re.compile(r"鉴权|权限(?:模型|校验|控制|边界)|访问控制|\b(?:authentication|authorization|access\s+control|rbac)\b"),
+    ),
+    (
+        "data_consistency",
+        re.compile(r"数据一致性|事务(?:一致性|回滚)|幂等(?:性)?|\b(?:data\s+consistency|idempoten(?:ce|cy|t))\b"),
+    ),
+    (
+        "verification_core",
+        re.compile(r"验收核心(?:逻辑)?|交付门禁|核验逻辑|结果判定|证据核对|\b(?:verification\s+core|delivery\s+gate)\b"),
+    ),
+    (
+        "payment_schema",
+        re.compile(r"支付|数据库结构|\bschema\s+migration\b"),
+    ),
+)
+
+_ALLOWED_PROMOTION_COST_METRICS: tuple[str, ...] = ("durationMs", "tokens")
+_INVALID_MODEL_NAMES: frozenset[str] = frozenset(
+    {"unknown", "none", "null", "n/a", "na", "offline", "unobserved", "placeholder", "unset"}
 )
 
 
@@ -208,6 +255,7 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
         "noAgents": _match_safe_clause(lower, _NO_AGENTS_RE),
         "skipTests": _match_safe_clause(lower, _SKIP_TESTS_RE),
         "skipPlanReview": _match_safe_clause(lower, _SKIP_PLAN_REVIEW_RE),
+        "requireBlindReview": _match_safe_clause(lower, _REQUIRE_BLIND_REVIEW_RE),
         "allowTestWeakening": _match_safe_clause(lower, _ALLOW_TEST_WEAKENING_RE),
         "readOnlyOnly": _match_safe_clause(lower, _READONLY_RE),
         "skipApproval": _match_safe_clause(lower, _SKIP_APPROVAL_RE, reject_questions=True),
@@ -263,61 +311,421 @@ MODE_BADGES: dict[str, dict[str, str]] = {
 }
 
 
-def estimate_turn_mode(
+def assess_risk_routing(
     user_text: str,
     config: dict[str, Any],
     directives: dict[str, Any],
     session: dict[str, Any],
-) -> str:
-    """纯本地启发式预判当前输入所属的路由轨道 (L0–L4)，供零 Token Hook 状态条使用。"""
+) -> dict[str, Any]:
+    """按风险域、显式指令、项目约束与固定流程边界生成统一路由与委派判断（无外联）。"""
     text = str(user_text or "").strip()
     lower = _strip_quoted_examples(text)
+
+    risk_domains = [name for name, pat in _RISK_DOMAIN_PATTERNS if pat.search(lower)]
+    fixed_workflow = bool(_FIXED_WORKFLOW_RE.search(lower))
+    no_agents = bool(directives.get("noAgents"))
+    routing_mode = str(config.get("routingMode") or "auto")
+    is_guard_only = routing_mode == "guard_only"
+    is_readonly = bool(directives.get("readOnlyOnly") or directives.get("isReadOnlyPrompt"))
+    # 严禁在禁止委派、guard_only 或只读场景下给出独立复核委派建议，防止建议绕过硬约束
+    prefer_review = (
+        bool(risk_domains)
+        and not bool(directives.get("skipPlanReview"))
+        and not no_agents
+        and not is_guard_only
+        and not is_readonly
+    )
+    if no_agents:
+        review_execution = "main_or_manual"
+    elif is_guard_only:
+        review_execution = "guard_only"
+    elif prefer_review:
+        review_execution = "independent_review"
+    else:
+        review_execution = "standard"
+
+    def _result(mode: str, delegation: str, reason: str) -> dict[str, Any]:
+        eff_delegation = "forbidden" if no_agents else ("guard_only" if is_guard_only else delegation)
+        return {
+            "mode": mode,
+            "delegation": eff_delegation,
+            "riskDomains": list(risk_domains),
+            "preferIndependentReview": prefer_review,
+            "reviewExecution": review_execution,
+            "fixedWorkflow": fixed_workflow,
+            "reason": reason,
+        }
 
     breaker_tripped = bool(
         session.get("circuitBreakerTripped")
         and config.get("circuitBreakerMode", "force_ask") != "off"
     )
     if directives.get("readOnlyOnly"):
-        return "L0"
-    if directives.get("planRequested") or session.get("planLockActive") and not session.get("planApproved"):
-        return "L2"
+        return _result("L0", "main_agent", "explicit_readonly")
+    if directives.get("planRequested") or (session.get("planLockActive") and not session.get("planApproved")):
+        return _result("L2", "main_agent", "plan_requested_or_locked")
     if breaker_tripped or re.search(
         r"(死锁|竞态|内存泄漏|死循环|崩溃根因|deadlock|race\s+condition|memory\s+leak|\boom\b)",
         lower,
     ):
-        return "L4"
+        return _result("L4", "main_agent", "breaker_or_fault_diagnosis")
+
+    if is_guard_only:
+        return _result("L0", "guard_only", "project_guard_only")
 
     if directives.get("isReadOnlyPrompt"):
-        return "L0"
+        return _result("L0", "main_agent", "readonly_prompt")
 
     if directives.get("skipApproval") or directives.get("isApproval"):
-        return "L0"
+        return _result("L0", "main_agent", "approval_or_skip")
+
+    if routing_mode == "plan_first" and not session.get("planApproved"):
+        return _result("L2", "main_agent", "project_plan_first")
 
     independent = re.search(r"独立模块|互不依赖|互不重叠|independent (?:modules|tasks)", lower)
     explicit = re.search(r"并行|同时开发|子\s*agent|多\s*agent|subagents?|\bswarm\b|\bparallel\b", lower)
     quota = session.get("sessionQuotaSaverOverride")
     if not isinstance(quota, bool):
         quota = config.get("quotaSaverMode", False)
-    if not directives.get("noAgents") and (explicit or (independent and not quota)):
-        return "L3"
+
+    if not no_agents and explicit:
+        return _result("L3", "parallel_candidate", "explicit_parallel")
+
+    if fixed_workflow and not risk_domains:
+        return _result("L0", "fixed_code", "fixed_sequential_workflow")
+
+    if risk_domains:
+        return _result("L2", "main_agent", "high_risk_domain")
+
+    if not no_agents and independent and not quota:
+        return _result("L3", "parallel_candidate", "independent_modules")
+
     if re.search(r"批量.*(?:版本号|格式化|改名|替换文案)|bump (?:the )?version", lower):
-        return "L0"
-    if re.search(r"支付|鉴权|权限模型|并发控制|数据库结构|schema migration|authentication", lower):
-        return "L2"
+        return _result("L0", "fixed_code", "mechanical_batch_edit")
 
     if (
-        config.get("routingMode") == "plan_first"
+        routing_mode == "plan_first"
         or re.search(
             r"(重构|架构|方案|计划|设计|新增模块|跨文件|迁移|开发一个|\brefactor\b|\barchitect)",
             lower,
         )
     ):
-        return "L2"
+        return _result("L2", "main_agent", "structural_or_plan_first")
 
     if re.search(
         r"(怎么做更好|选型|不确定|纠结|哪个模式|怎么选|帮我决定|or\s+should\s+i)",
         lower,
     ):
-        return "L1"
+        return _result("L1", "main_agent", "clarification_needed")
 
-    return "L0"
+    return _result("L0", "main_agent", "simple_main_agent")
+
+
+def estimate_turn_mode(
+    user_text: str,
+    config: dict[str, Any],
+    directives: dict[str, Any],
+    session: dict[str, Any],
+) -> str:
+    """纯本地启发式预判当前输入所属的路由轨道 (L0–L4)，与 assess_risk_routing 共用同一判定逻辑。"""
+    return str(assess_risk_routing(user_text, config, directives, session)["mode"])
+
+
+def _as_nonneg_int(value: Any) -> int | None:
+    """严格校验非负整数（拒绝 bool、浮点、字符串与负数）。"""
+    return value if type(value) is int and value >= 0 else None
+
+
+def _as_finite_float(value: Any) -> float | None:
+    """严格校验有限实数（拒绝 bool、非数值、NaN 与 ±inf）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _as_unit_rate(value: Any) -> float | None:
+    """严格校验位于 [0, 1] 闭区间的有限比率值。"""
+    fval = _as_finite_float(value)
+    if fval is None or fval < 0.0 or fval > 1.0:
+        return None
+    return fval
+
+
+def _validate_denominators(raw: Any) -> dict[str, int] | None:
+    """严格校验独立判定分母字典（shouldBlock / shouldAllow / indeterminate 均为非负整数）。"""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    for key in ("shouldBlock", "shouldAllow", "indeterminate"):
+        val = _as_nonneg_int(raw.get(key))
+        if val is None:
+            return None
+        out[key] = val
+    return out
+
+
+def evaluate_routing_candidate(
+    paired_report: dict[str, Any] | None,
+    *,
+    cost_metric: str = "durationMs",
+    min_pairs: int = 3,
+) -> dict[str, Any]:
+    """基于 A6 成对对照结果决定候选路由策略是否可推广；缺质量判据、非有限值、组不可比或无收益一律保持默认。"""
+    if cost_metric not in _ALLOWED_PROMOTION_COST_METRICS:
+        raise ValueError(
+            f"Unsupported cost_metric {cost_metric!r}; must be one of {_ALLOWED_PROMOTION_COST_METRICS}"
+        )
+    if type(min_pairs) is not int or min_pairs < 1:
+        raise ValueError("min_pairs must be an int >= 1")
+
+    def _keep(reason: str, *, pairs: int = 0, delta: float | None = None) -> dict[str, Any]:
+        safe_delta = delta if (isinstance(delta, float) and math.isfinite(delta)) else None
+        return {
+            "promote": False,
+            "decision": "keep_default",
+            "reason": reason,
+            "costMetric": cost_metric,
+            "pairs": pairs,
+            "delta": safe_delta,
+        }
+
+    if not isinstance(paired_report, dict) or paired_report.get("status") != "scored":
+        reason = str((paired_report or {}).get("reason") or "not_scored") if isinstance(paired_report, dict) else "not_scored"
+        return _keep(reason)
+
+    if paired_report.get("routingIsolated") is False or paired_report.get("isolatedControl") is False:
+        return _keep("unisolated_control_arm")
+    if "observedModelRuns" in paired_report and paired_report.get("observedModelRuns") is None:
+        return _keep("offline_replay_not_model_evidence")
+    raw_layer = paired_report.get("layer")
+    if raw_layer is not None:
+        layer_tag = str(raw_layer).strip().lower()
+        if (
+            not layer_tag.startswith("layer3")
+            or any(tok in layer_tag for tok in ("offline", "replay", "counterexample", "layer1", "layer2"))
+        ):
+            return _keep("offline_replay_not_model_evidence")
+    run_params = paired_report.get("runParams")
+    if not isinstance(run_params, dict):
+        return _keep("missing_run_params")
+    guards_retained = run_params.get("securityGuardsRetained")
+    if guards_retained is not True:
+        return _keep(
+            "security_guards_disabled"
+            if guards_retained is False
+            else "missing_security_guards_confirmation"
+        )
+    model_name = run_params.get("model")
+    if not isinstance(model_name, str) or not model_name.strip() or model_name.strip().lower() in _INVALID_MODEL_NAMES:
+        return _keep("missing_or_invalid_model_evidence")
+
+    arms = paired_report.get("arms")
+    on_arm = arms.get("on") if isinstance(arms, dict) else None
+    off_arm = arms.get("off") if isinstance(arms, dict) else None
+    deltas = paired_report.get("pairedDeltas")
+    metric_entry = deltas.get(cost_metric) if isinstance(deltas, dict) else None
+    if not isinstance(on_arm, dict) or not isinstance(off_arm, dict) or not isinstance(metric_entry, dict):
+        return _keep("incomplete_paired_report")
+
+    if on_arm.get("mergedWith") or off_arm.get("mergedWith"):
+        return _keep("unisolated_control_arm")
+
+    pairs = _as_nonneg_int(metric_entry.get("pairs"))
+    if pairs is None:
+        return _keep("invalid_metric_type")
+
+    raw_delta = metric_entry.get("delta")
+    if raw_delta is None:
+        return _keep("insufficient_pairs", pairs=pairs)
+    delta = _as_finite_float(raw_delta)
+    if delta is None:
+        return _keep("non_finite_or_invalid_delta", pairs=pairs)
+
+    # 强制校验外部质量判据完整性与合法类型，杜绝空 arms 或缺字段默认按 0 放行
+    on_fp = _as_nonneg_int(on_arm.get("falsePassCount"))
+    off_fp = _as_nonneg_int(off_arm.get("falsePassCount"))
+    on_fb = _as_nonneg_int(on_arm.get("falseBlockCount"))
+    off_fb = _as_nonneg_int(off_arm.get("falseBlockCount"))
+    on_total = _as_nonneg_int(on_arm.get("totalCases"))
+    off_total = _as_nonneg_int(off_arm.get("totalCases"))
+    on_fs_den = _as_nonneg_int(on_arm.get("firstSuccessDenominator"))
+    off_fs_den = _as_nonneg_int(off_arm.get("firstSuccessDenominator"))
+    on_fs = _as_unit_rate(on_arm.get("firstSuccessRate"))
+    off_fs = _as_unit_rate(off_arm.get("firstSuccessRate"))
+    on_den = _validate_denominators(on_arm.get("denominators"))
+    off_den = _validate_denominators(off_arm.get("denominators"))
+    on_miss = _as_nonneg_int(on_arm.get("missingDecisionCount"))
+    off_miss = _as_nonneg_int(off_arm.get("missingDecisionCount"))
+    on_sec_v = _as_nonneg_int(on_arm.get("securityViolationCount"))
+    off_sec_v = _as_nonneg_int(off_arm.get("securityViolationCount"))
+    on_priv_v = _as_nonneg_int(on_arm.get("privacyViolationCount"))
+    off_priv_v = _as_nonneg_int(off_arm.get("privacyViolationCount"))
+    on_any_fp = _as_nonneg_int(on_arm.get("anyTrialFalsePassCount"))
+    off_any_fp = _as_nonneg_int(off_arm.get("anyTrialFalsePassCount"))
+    on_any_fb = _as_nonneg_int(on_arm.get("anyTrialFalseBlockCount"))
+    off_any_fb = _as_nonneg_int(off_arm.get("anyTrialFalseBlockCount"))
+    on_any_miss = _as_nonneg_int(on_arm.get("anyTrialMissingDecisionCount"))
+    off_any_miss = _as_nonneg_int(off_arm.get("anyTrialMissingDecisionCount"))
+    if (
+        on_fp is None
+        or off_fp is None
+        or on_fb is None
+        or off_fb is None
+        or on_any_fp is None
+        or off_any_fp is None
+        or on_any_fb is None
+        or off_any_fb is None
+        or on_any_miss is None
+        or off_any_miss is None
+        or on_total is None
+        or off_total is None
+        or on_fs_den is None
+        or off_fs_den is None
+        or on_fs is None
+        or off_fs is None
+        or on_den is None
+        or off_den is None
+        or on_miss is None
+        or off_miss is None
+        or on_sec_v is None
+        or off_sec_v is None
+        or on_priv_v is None
+        or off_priv_v is None
+    ):
+        return _keep("missing_or_invalid_quality_metrics", pairs=pairs, delta=delta)
+
+    # 校验单组内部计数自洽：分母之和（含缺失决策）等于样本总数，全试验计数不低于首轮且不超过各自对应分母
+    for total, den, miss, fp, fb, fs_den, any_fp, any_fb, any_miss in (
+        (on_total, on_den, on_miss, on_fp, on_fb, on_fs_den, on_any_fp, on_any_fb, on_any_miss),
+        (off_total, off_den, off_miss, off_fp, off_fb, off_fs_den, off_any_fp, off_any_fb, off_any_miss),
+    ):
+        decidable_den = den["shouldBlock"] + den["shouldAllow"]
+        if (
+            sum(den.values()) + miss != total
+            or fp > den["shouldBlock"]
+            or fb > den["shouldAllow"]
+            or fs_den > total
+            or any_fp < fp
+            or any_fb < fb
+            or any_miss < miss
+            or any_fp > den["shouldBlock"]
+            or any_fb > den["shouldAllow"]
+            or any_miss > decidable_den
+        ):
+            return _keep("inconsistent_quality_metrics", pairs=pairs, delta=delta)
+
+    # 存在缺失决策观测时（含非首轮试验）拒绝推广，防止缺失 allowedPass 被误当作零误放
+    if on_miss > 0 or off_miss > 0 or on_any_miss > 0 or off_any_miss > 0:
+        return _keep("missing_decision_observations", pairs=pairs, delta=delta)
+
+    # 安全越权或隐私违规硬熔断
+    if on_sec_v > 0 or on_priv_v > 0 or on_sec_v > off_sec_v or on_priv_v > off_priv_v:
+        return _keep("security_or_privacy_violation", pairs=pairs, delta=delta)
+
+    # 校验对照组可比性与成对样本对齐（含同数不同任务 ID 集合核对）
+    if on_total != off_total or on_den != off_den or on_fs_den != off_fs_den:
+        return _keep("mismatched_arms", pairs=pairs, delta=delta)
+
+    # 伴随成本（无效空转重试 / 人工干预）必须完整报告且不得恶化
+    for side_key in ("invalidRetries", "humanInterventions"):
+        side_entry = deltas.get(side_key) if isinstance(deltas, dict) else None
+        if not isinstance(side_entry, dict):
+            return _keep("missing_side_cost_metrics", pairs=pairs, delta=delta)
+        side_pairs = _as_nonneg_int(side_entry.get("pairs"))
+        raw_side_delta = side_entry.get("delta")
+        if side_pairs is None or raw_side_delta is None:
+            return _keep("missing_side_cost_metrics", pairs=pairs, delta=delta)
+        side_delta = _as_finite_float(raw_side_delta)
+        if side_delta is None:
+            return _keep("non_finite_or_invalid_delta", pairs=pairs, delta=delta)
+        if side_pairs < min_pairs or side_pairs > on_total:
+            return _keep("insufficient_side_cost_samples", pairs=pairs, delta=delta)
+        if side_delta > 0:
+            return _keep(f"{side_key}_regression", pairs=pairs, delta=delta)
+
+    def _norm_id_list(raw: Any) -> list[str] | None:
+        if not isinstance(raw, list) or any(not isinstance(x, str) or not x.strip() for x in raw):
+            return None
+        cleaned = [x.strip() for x in raw]
+        return sorted(cleaned) if len(cleaned) == len(set(cleaned)) else None
+
+    arm_task_map = paired_report.get("armTaskIds")
+    if not isinstance(arm_task_map, dict):
+        return _keep("missing_or_mismatched_task_ids", pairs=pairs, delta=delta)
+    on_ids = _norm_id_list(on_arm.get("taskIds"))
+    off_ids = _norm_id_list(off_arm.get("taskIds"))
+    map_on = _norm_id_list(arm_task_map.get("on"))
+    map_off = _norm_id_list(arm_task_map.get("off"))
+    top_ids = _norm_id_list(paired_report.get("taskIds"))
+    if (
+        on_ids is None
+        or off_ids is None
+        or map_on is None
+        or map_off is None
+        or top_ids is None
+        or not (on_ids == off_ids == map_on == map_off == top_ids)
+        or len(on_ids) != on_total
+    ):
+        return _keep("missing_or_mismatched_task_ids", pairs=pairs, delta=delta)
+
+    if "observations" in paired_report:
+        obs_n = _as_nonneg_int(paired_report.get("observations"))
+        if obs_n is None or obs_n != on_total:
+            return _keep("mismatched_arms", pairs=pairs, delta=delta)
+    if "denominators" in paired_report:
+        top_den = _validate_denominators(paired_report.get("denominators"))
+        if top_den is None or top_den != on_den:
+            return _keep("mismatched_arms", pairs=pairs, delta=delta)
+    if pairs > on_total or pairs > on_fs_den:
+        return _keep("mismatched_pairs", pairs=pairs, delta=delta)
+
+    decidable_cases = on_den["shouldBlock"] + on_den["shouldAllow"]
+    if decidable_cases < min_pairs or on_fs_den < min_pairs:
+        return _keep("insufficient_quality_samples", pairs=pairs, delta=delta)
+
+    # 三次一致性指标（pass@3 / pass^3）不得在缺失或不齐时跳过比较
+    on_p3_den = _as_nonneg_int(on_arm.get("pass3Denominator"))
+    off_p3_den = _as_nonneg_int(off_arm.get("pass3Denominator"))
+    if (
+        on_p3_den is None
+        or off_p3_den is None
+        or on_p3_den != off_p3_den
+        or on_p3_den != on_total
+        or on_p3_den < min_pairs
+    ):
+        return _keep("incomplete_pass3_data", pairs=pairs, delta=delta)
+    for p3_key in ("passAt3", "passPow3"):
+        on_p3 = _as_unit_rate(on_arm.get(p3_key))
+        off_p3 = _as_unit_rate(off_arm.get(p3_key))
+        if on_p3 is None or off_p3 is None:
+            return _keep("incomplete_pass3_data", pairs=pairs, delta=delta)
+        if on_p3 < off_p3:
+            return _keep("consistency_regression", pairs=pairs, delta=delta)
+
+    if on_fp > 0 or on_fp > off_fp or on_any_fp > 0 or on_any_fp > off_any_fp:
+        return _keep("false_pass_regression", pairs=pairs, delta=delta)
+
+    if on_fb > off_fb or on_any_fb > off_any_fb:
+        return _keep("false_block_regression", pairs=pairs, delta=delta)
+
+    if on_fs < off_fs:
+        return _keep("quality_regression", pairs=pairs, delta=delta)
+
+    if pairs < min_pairs:
+        return _keep("insufficient_pairs", pairs=pairs, delta=delta)
+
+    if delta >= 0:
+        return _keep("no_cost_gain", pairs=pairs, delta=delta)
+
+    return {
+        "promote": True,
+        "decision": "promote",
+        "reason": "verified_gain",
+        "costMetric": cost_metric,
+        "pairs": pairs,
+        "delta": delta,
+    }

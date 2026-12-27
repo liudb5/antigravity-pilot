@@ -29,7 +29,8 @@ class TestV13DeepGuards(unittest.TestCase):
         self._tmp.cleanup()
 
     def _write_transcript(self, name: str, records: list[dict]) -> str:
-        tp = self.root / f"{name}.jsonl"
+        tp = self.root / name / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
         return str(tp)
 
@@ -395,7 +396,7 @@ class TestV13DeepGuards(unittest.TestCase):
             data_dir=self.data_dir,
         )
         process_hook_event(
-            {"hookEventName": "PostToolUse", "conversationId": conv, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}},
+            {"hookEventName": "PostToolUse", "conversationId": conv, "exitCode": 0, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}},
             data_dir=self.data_dir,
         )
         self.assertFalse(load_session(conv, data_dir=self.data_dir)["compactCarryoverDirty"])

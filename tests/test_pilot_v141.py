@@ -774,7 +774,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_transcript_flush_reconciles_on_stop_without_exit_code(self):
         """模拟真实宿主 PostToolUse 无 exitCode 且日志延迟落盘：Stop 自动回填翻绿并放行。"""
         self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
-        tp = self.root / "real_host.jsonl"
+        tp = self.root / "real_host" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复接口"},
             {"step_index": 11, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
@@ -799,7 +800,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_transcript_reconcile_catches_failure_and_blocks_stop(self):
         """延迟落盘的真实非零退出码应在 Stop 自动翻红并触发拉回修复。"""
         self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
-        tp = self.root / "real_fail.jsonl"
+        tp = self.root / "real_fail" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复接口"},
         ])
@@ -819,7 +821,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_reconcile_respects_revision_and_masked_commands(self):
         """旧版本延迟结果不得认证新版本，掩盖退出码的命令绝不得因回填翻绿。"""
         self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
-        tp = self.root / "rev_guard.jsonl"
+        tp = self.root / "rev_guard" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "迭代"},
         ])
@@ -849,7 +852,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_reconcile_supports_background_task_completion(self):
         """超时转为后台任务的测试在 SYSTEM_MESSAGE 落盘完成后应自动回填翻绿。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
-        tp = self.root / "bg_task.jsonl"
+        tp = self.root / "bg_task" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "跑单测"},
             {"step_index": 34, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
@@ -872,7 +876,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_reconcile_handles_planner_step_offset_and_missing_step_idx(self):
         """stepIdx 指向 PLANNER_RESPONSE 时按唯一命令指纹偏移回填；省略 stepIdx 且无调用 ID 时保守保持 unknown。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"])
-        tp = self.root / "planner_offset.jsonl"
+        tp = self.root / "planner_offset" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "并行检查"},
         ])
@@ -903,7 +908,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_reconcile_resolves_prior_failure_and_and_chain(self):
         """先失败后重跑未落盘期间保留失败状态，落盘成功后再翻绿；AND 链回填后展开为各成员通过。"""
         self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd="npm run lint && npm test")
-        tp = self.root / "chain_recover.jsonl"
+        tp = self.root / "chain_recover" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "复验"},
         ])
@@ -929,7 +935,8 @@ class DelayedReconcileTests(ReconcileCase):
     def test_delayed_reconcile_missing_step_idx_with_faster_parallel_tool_and_retry_meta_reset(self):
         """连续两次重跑独立入队：带 stepIdx 的 c42a 正常结算并认领步号，省略 stepIdx 且无 ID 的 c44 保守滞留不放行。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
-        tp = self.root / "parallel_min_step.jsonl"
+        tp = self.root / "parallel_min_step" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "并行验证"},
             {"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
@@ -1018,7 +1025,8 @@ class HealthCheckRegressionTests(ReconcileCase):
     def test_stale_background_job_cannot_certify_newer_revision(self):
         """r1 启动的后台任务在源码改到 r2 后才完成，且 r2 重跑缺少 stepIdx：不得把 r1 结果记到 r2。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
-        tp = self.root / "stale_bg.jsonl"
+        tp = self.root / "stale_bg" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
         ])
@@ -1046,7 +1054,8 @@ class HealthCheckRegressionTests(ReconcileCase):
     def test_background_job_started_after_edit_stays_unknown_without_step_idx(self):
         """修改之后启动但宿主省略 stepIdx 且日志无调用 ID 的后台任务，无法确认归属须保持 unknown；带 stepIdx 时正常通过。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
-        tp = self.root / "fresh_bg.jsonl"
+        tp = self.root / "fresh_bg" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
         ])
@@ -1073,7 +1082,8 @@ class HealthCheckRegressionTests(ReconcileCase):
             with self.subTest(step_idx=step_idx):
                 self.cid = f"fresh-bg-{step_idx}"
                 self.save(deliveryTestGate=True, requiredChecks=["npm test"])
-                tp = self.root / f"fresh_bg_{step_idx}.jsonl"
+                tp = self.root / f"fresh_bg_{step_idx}" / "transcript.jsonl"
+                tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(tp, [
                     {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
                 ])
@@ -1097,7 +1107,8 @@ class HealthCheckRegressionTests(ReconcileCase):
     def test_late_chain_success_cannot_override_newer_single_failure(self):
         """组合检查结果延迟落盘，期间单项明确失败：旧组合结果不得覆盖较新的单项失败。"""
         self.save(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"])
-        tp = self.root / "late_chain.jsonl"
+        tp = self.root / "late_chain" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
         ])
@@ -1122,7 +1133,8 @@ class HealthCheckRegressionTests(ReconcileCase):
                 self.cid = f"breaker-{late}"
                 self.save(deliveryTestGate=True, requiredChecks=["npm test"],
                           circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
-                tp = self.root / f"breaker_{late}.jsonl"
+                tp = self.root / f"breaker_{late}" / "transcript.jsonl"
+                tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(tp, [
                     {"step_index": 0, "type": "USER_INPUT", "content": "修复接口"},
                 ])
@@ -1250,7 +1262,8 @@ class QueueCase(ReconcileCase):
 
     def setUp(self):
         super().setUp()
-        self.tp = self.root / "queue.jsonl"
+        self.tp = self.root / "queue" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
         self.save(deliveryTestGate=True, requiredChecks=["npm test"],
                   circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
@@ -1529,7 +1542,8 @@ class CallLifecycleTests(QueueCase):
         for explicit_final in (False, True):
             with self.subTest(explicit_final=explicit_final):
                 self.cid = f"late-final-{explicit_final}"
-                self.tp = self.root / f"late_final_{explicit_final}.jsonl"
+                self.tp = self.root / f"late_final_{explicit_final}" / "transcript.jsonl"
+                self.tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
                 self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
                 self._edit("e1")
@@ -1554,7 +1568,8 @@ class CallLifecycleTests(QueueCase):
         for transcript_first in (False, True):
             with self.subTest(transcript_first=transcript_first):
                 self.cid = f"dup-cb-{transcript_first}"
-                self.tp = self.root / f"dup_cb_{transcript_first}.jsonl"
+                self.tp = self.root / f"dup_cb_{transcript_first}" / "transcript.jsonl"
+                self.tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
                 self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
                 self._edit("e1")
@@ -1589,7 +1604,8 @@ class AccountingAndRecoveryTests(QueueCase):
         for delay in (False, True):
             with self.subTest(delay=delay):
                 self.cid = f"retry-after-edit-{delay}"
-                self.tp = self.root / f"retry_after_edit_{delay}.jsonl"
+                self.tp = self.root / f"retry_after_edit_{delay}" / "transcript.jsonl"
+                self.tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
                 self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
                 self._edit("e1")
@@ -1612,7 +1628,8 @@ class AccountingAndRecoveryTests(QueueCase):
         for batched in (False, True):
             with self.subTest(batched=batched):
                 self.cid = f"mixed-{batched}"
-                self.tp = self.root / f"mixed_{batched}.jsonl"
+                self.tp = self.root / f"mixed_{batched}" / "transcript.jsonl"
+                self.tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
                 self.event("PreInvocation", lastUserInput="修复接口", transcriptPath=str(self.tp))
                 self._edit("e1")
@@ -1776,7 +1793,9 @@ class RandomizedDifferentialTests(unittest.TestCase):
             cfg = dict(deliveryTestGate=True, requiredChecks=required,
                        circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
             # 1. 同步即时基准
-            ref_data, ref_tp = root / "ref_data", root / "ref.jsonl"
+            ref_data = root / "ref_data"
+            ref_tp = root / "ref" / "transcript.jsonl"
+            ref_tp.parent.mkdir(parents=True, exist_ok=True)
             save_config(cfg, ref_data)
             ref_tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "fix"}) + "\n", encoding="utf-8")
             process_hook_event(dict(hookEventName="PreInvocation", conversationId="demo",
@@ -1809,7 +1828,9 @@ class RandomizedDifferentialTests(unittest.TestCase):
             ref = capture(ref_data)
 
             # 2. 异步、乱序、混合回调与后台任务扰动运行
-            alt_data, alt_tp = root / "alt_data", root / "alt.jsonl"
+            alt_data = root / "alt_data"
+            alt_tp = root / "alt" / "transcript.jsonl"
+            alt_tp.parent.mkdir(parents=True, exist_ok=True)
             save_config(cfg, alt_data)
 
             def append(rec: dict) -> None:
@@ -2013,7 +2034,9 @@ class RandomizedDifferentialTests(unittest.TestCase):
         """差分测试发现：较晚组合检查通过弹出占位后，较早组合失败迟到不得复活占位导致误判失败。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            data, tp = root / "data", root / "t.jsonl"
+            data = root / "data"
+            tp = root / "t" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True, exist_ok=True)
             save_config(dict(deliveryTestGate=True, requiredChecks=["npm run lint", "npm test"],
                              circuitBreakerThreshold=3, circuitBreakerMode="force_ask"), data)
             tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "fix"}) + "\n", encoding="utf-8")
@@ -2040,7 +2063,9 @@ class RandomizedDifferentialTests(unittest.TestCase):
         """差分测试发现：后台任务完成通知先于 RUNNING 行写入日志时，倒序扫描仍应完整匹配退出码。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            data, tp = root / "data", root / "t.jsonl"
+            data = root / "data"
+            tp = root / "t" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True, exist_ok=True)
             save_config(dict(deliveryTestGate=True, requiredChecks=["npm test"],
                              circuitBreakerThreshold=3, circuitBreakerMode="force_ask"), data)
             tp.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "fix"}) + "\n", encoding="utf-8")
@@ -2146,7 +2171,8 @@ class FourthRoundAuditRegressionTests(QueueCase):
 
     def _reset_case(self, tag: str, required: list[str] | None = None) -> None:
         self.cid = f"r4-{tag}"
-        self.tp = self.root / f"r4_{tag}.jsonl"
+        self.tp = self.root / f"r4_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             requiredChecks=required if required is not None else ["npm test"],
@@ -2387,7 +2413,8 @@ class FifthRoundAuditRegressionTests(QueueCase):
 
     def _reset_case(self, tag: str, required: list[str] | None = None) -> None:
         self.cid = f"r5-{tag}"
-        self.tp = self.root / f"r5_{tag}.jsonl"
+        self.tp = self.root / f"r5_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             requiredChecks=required if required is not None else ["npm test"],
@@ -2642,7 +2669,8 @@ class _AuditRegressionBase(QueueCase):
 
     def _reset_case(self, tag: str, required: list[str] | None = None) -> None:
         self.cid = f"r6-{tag}"
-        self.tp = self.root / f"r6_{tag}.jsonl"
+        self.tp = self.root / f"r6_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             requiredChecks=required if required is not None else ["npm test"],
@@ -4146,7 +4174,8 @@ class TenthRoundAuditRegressionTests(_AuditRegressionBase):
             for action in ("nothing", "pwd", "git status", "read_file"):
                 with self.subTest(wd=wd, action=action):
                     self.cid = f"r10-d-{wd}-{action.replace(' ', '_')}"
-                    tp = self.root / f"{self.cid}.jsonl"
+                    tp = self.root / f"{self.cid}" / "transcript.jsonl"
+                    tp.parent.mkdir(parents=True, exist_ok=True)
                     self._append_jsonl(tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
                     child = self.workspace / "beta"
                     child.mkdir(exist_ok=True)
@@ -4178,7 +4207,8 @@ class TenthRoundAuditRegressionTests(_AuditRegressionBase):
 
         # 对照：已登记检查（带检查键的结算记录）后，目录锚点仍保持锁定不升级
         self.cid = "r10-d-check-locks"
-        tp = self.root / f"{self.cid}.jsonl"
+        tp = self.root / f"{self.cid}" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         child = self.workspace / "beta"
         process_hook_event(dict(hookEventName="PreInvocation", conversationId=self.cid, cwd=str(child),
                                 transcriptPath=str(tp), lastUserInput="修复接口"), self.data)
@@ -4195,7 +4225,8 @@ class TenthRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _turn_case(self, tag: str) -> None:
         self.cid = f"r10-{tag}"
-        self.tp = self.root / f"r10_{tag}.jsonl"
+        self.tp = self.root / f"r10_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(deliveryTestGate=True, requiredChecks=[self.TEST],
                   circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
         self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
@@ -4452,7 +4483,8 @@ class EleventhRoundAuditRegressionTests(_AuditRegressionBase):
         for init_dir, where, roots in (("child", "child", 1), ("child", "root", 1), ("child", "child", 2), ("child", "root", 2), ("other", "other", 2)):
             with self.subTest(init_dir=init_dir, where=where, roots=roots):
                 self.cid = f"r11-c-{init_dir}-{where}-{roots}"
-                tp = self.root / f"{self.cid}.jsonl"
+                tp = self.root / f"{self.cid}" / "transcript.jsonl"
+                tp.parent.mkdir(parents=True, exist_ok=True)
                 save_config(dict(deliveryTestGate=True, requiredChecks=[test]), data_dir=self.data)
 
                 def send(name, cwd, ws=True, **kw):
@@ -4523,7 +4555,8 @@ class EleventhRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _turn_case(self, tag: str) -> None:
         self.cid = f"r11-{tag}"
-        self.tp = self.root / f"r11_{tag}.jsonl"
+        self.tp = self.root / f"r11_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(deliveryTestGate=True, requiredChecks=[self.TEST],
                   circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
         self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "content": "修复接口"}])
@@ -4755,7 +4788,8 @@ class TwelfthRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _r12_turn_case(self, tag: str) -> None:
         self.cid = f"r12-{tag}"
-        self.tp = self.root / f"r12_{tag}.jsonl"
+        self.tp = self.root / f"r12_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(deliveryTestGate=True, requiredChecks=[self.TEST],
                   circuitBreakerThreshold=3, circuitBreakerMode="force_ask")
         self._append_jsonl(self.tp, [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
@@ -4890,7 +4924,8 @@ class ThirteenthRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _r13_turn_case(self, tag: str) -> None:
         self.cid = f"r13-{tag}"
-        self.tp = self.root / f"r13_{tag}.jsonl"
+        self.tp = self.root / f"r13_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             requiredChecks=[self.TEST],
@@ -6778,7 +6813,8 @@ class EighteenthRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _fresh_case(self, tag: str) -> None:
         self.cid = f"r18-{tag}"
-        self.tp = self.root / f"r18_{tag}.jsonl"
+        self.tp = self.root / f"r18_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             deliveryTestCmd=f"{self.LINT} && {self.TEST}",
@@ -7137,7 +7173,8 @@ class NineteenthRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _fresh_case(self, tag: str, *, threshold: int = 3) -> None:
         self.cid = f"r19-{tag}"
-        self.tp = self.root / f"r19_{tag}.jsonl"
+        self.tp = self.root / f"r19_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             deliveryTestCmd=f"{self.LINT} && {self.TEST}",
@@ -7506,7 +7543,8 @@ class TwentiethRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _fresh_case(self, tag: str) -> None:
         self.cid = f"r20-{tag}"
-        self.tp = self.root / f"r20_{tag}.jsonl"
+        self.tp = self.root / f"r20_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             deliveryTestCmd=f"{self.LINT} && {self.TEST}",
@@ -7815,7 +7853,8 @@ class TwentyFirstRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _fresh_case(self, tag: str) -> None:
         self.cid = f"r21-{tag}"
-        self.tp = self.root / f"r21_{tag}.jsonl"
+        self.tp = self.root / f"r21_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             deliveryTestCmd=f"{self.LINT} && {self.TEST}",
@@ -8174,7 +8213,8 @@ class TwentySecondRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _fresh_case(self, tag: str) -> None:
         self.cid = f"r22-{tag}"
-        self.tp = self.root / f"r22_{tag}.jsonl"
+        self.tp = self.root / f"r22_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             deliveryTestCmd=self.TEST,
@@ -8463,7 +8503,8 @@ class TwentyThirdRoundAuditRegressionTests(_AuditRegressionBase):
 
     def _fresh_case(self, tag: str) -> None:
         self.cid = f"r23-{tag}"
-        self.tp = self.root / f"r23_{tag}.jsonl"
+        self.tp = self.root / f"r23_{tag}" / "transcript.jsonl"
+        self.tp.parent.mkdir(parents=True, exist_ok=True)
         self.save(
             deliveryTestGate=True,
             deliveryTestCmd=self.TEST,
@@ -8718,7 +8759,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         """旧源码版本在临时 worktree 中遗留的非必需普通 unknown，在最终版本跑通正式测试后不再死锁 Stop。"""
         self.cid = "stale-worktree-unknown"
         self.save(deliveryTestGate=True, requiredChecks=[])
-        tp = self.root / "wt.jsonl"
+        tp = self.root / "wt" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复并验收"}])
         self.event("PreInvocation", lastUserInput="修复并验收", transcriptPath=str(tp))
         self._edit("e1", tp=tp, step=1)
@@ -8776,7 +8818,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         # (b) 当前版本 rev 仍在途的非必需 unknown 依然阻塞
         self.cid = "redline-current-rev-unknown"
         self.save(deliveryTestGate=True, requiredChecks=[])
-        tp = self.root / "cur_rev.jsonl"
+        tp = self.root / "cur_rev" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
         self.event("PreInvocation", lastUserInput="修复", transcriptPath=str(tp))
         self._edit("e1", tp=tp, step=1)
@@ -8822,7 +8865,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         self.save(deliveryTestGate=True, requiredChecks=[])
         self.event("PreInvocation", lastUserInput="修复")
         self._edit("e1")
-        tp_h2 = self.root / "h2.jsonl"
+        tp_h2 = self.root / "h2" / "transcript.jsonl"
+        tp_h2.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp_h2, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
         self.command("go test ./core/...", "PostToolUse", "h2_1", transcriptPath=str(tp_h2), stepIdx=2)
         self._edit("e2")
@@ -8850,7 +8894,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
             with self.subTest(old_rev_evict=old_rev_evict):
                 self.cid = f"h1-overflow-{old_rev_evict}"
                 self.save(deliveryTestGate=True, requiredChecks=[])
-                tp = self.root / f"h1_{old_rev_evict}.jsonl"
+                tp = self.root / f"h1_{old_rev_evict}" / "transcript.jsonl"
+                tp.parent.mkdir(parents=True, exist_ok=True)
                 self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
                 self.event("PreInvocation", lastUserInput="修复", transcriptPath=str(tp))
                 self._edit("e1", tp=tp, step=1)
@@ -8928,7 +8973,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         # 3. [M1] _downgrade_damaged 必须同时把原本已是 unknown 的检查项打上 hardBlock=True
         self.cid = "m1-damaged-unknown"
         self.save(deliveryTestGate=True, requiredChecks=[])
-        tp_m1 = self.root / "m1.jsonl"
+        tp_m1 = self.root / "m1" / "transcript.jsonl"
+        tp_m1.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp_m1, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
         self.event("PreInvocation", lastUserInput="修复", transcriptPath=str(tp_m1))
         self._edit("e1", tp=tp_m1, step=1)
@@ -8952,7 +8998,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         # 1. 256KB~1MB 区间内的已匿名取消调用，在 pending 结算时必须靠 1MB 兜底找回规划步并拦截，绝不误结算为 passed
         self.cid = "h4-cancel-beyond-256kb"
         self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
-        tp1 = self.root / "h4_cancel.jsonl"
+        tp1 = self.root / "h4_cancel" / "transcript.jsonl"
+        tp1.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp1, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "验收"},
         ])
@@ -8992,7 +9039,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         # 2. 规划步在 r1（>256KB 外）、结果步在 r2（末尾 256KB 内）的 unverifiedLaunch：必须找回规划步并改绑回 r1，绝不认证 r2
         self.cid = "h4-rebind-cross-256kb"
         self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
-        tp2 = self.root / "h4_rebind.jsonl"
+        tp2 = self.root / "h4_rebind" / "transcript.jsonl"
+        tp2.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp2, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "验收"},
         ])
@@ -9022,7 +9070,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         """超过 256KB 尾读窗但在 1MB 兜底窗内的待对账结果，Stop 应通过兜底尾读成功结算放行。"""
         self.cid = "large-tail-reconcile"
         self.save(deliveryTestGate=True, requiredChecks=["pytest -q"])
-        tp = self.root / "large_tail.jsonl"
+        tp = self.root / "large_tail" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [
             {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "长会话验收"},
         ])
@@ -9051,7 +9100,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         """交付测试门禁拉回文案应区分必需检查与待确认项，并提示无需重复输出完整交付总结。"""
         self.cid = "gate-prompt-clarity"
         self.save(deliveryTestGate=True, requiredChecks=["npm test"])
-        tp = self.root / "prompt.jsonl"
+        tp = self.root / "prompt" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修改接口"}])
         self.event("PreInvocation", lastUserInput="修改接口", transcriptPath=str(tp))
         self._edit("e1", tp=tp, step=1)
@@ -9162,7 +9212,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         self.event("PreInvocation", lastUserInput="修复")
         self._edit("e1")
         self.command("go test ./k/...", "PostToolUse", "k1", exitCode=0)
-        tp = self.root / "r2_h2.jsonl"
+        tp = self.root / "r2_h2" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修复"}])
         self.command("go test ./k/...", "PostToolUse", "k2", transcriptPath=str(tp), stepIdx=5)
         # 模拟篡改 hardBlock 后经 fail-closed 恢复为 hardBlock=True，随后取消 k2 降级为 seq=0
@@ -9293,7 +9344,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         # 3. 含上下文切换的整链必需检查：2 次失败 -> 通过清零 repeatedFailures/editFailCycles -> 取消恢复失败计数
         self.cid = "ctx-chain-revoke-fail"
         self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd=luobo_cmd, circuitBreakerThreshold=3)
-        tp = self.root / "ctx_revoke.jsonl"
+        tp = self.root / "ctx_revoke" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "修 bug"}])
         self.event("PreInvocation", lastUserInput="修 bug", transcriptPath=str(tp))
         self._edit("e1", tp=tp, step=1)
@@ -9327,7 +9379,8 @@ class OptionalUnknownGateConvergenceTests(ReconcileCase):
         # 4. 覆盖 _recompute_keys 的必需 chain_pass 回退分支：r1 通过 -> r2 两次通过 -> 依次取消
         self.cid = "ctx-chain-recompute-pass"
         self.save(deliveryTestGate=True, requiredChecks=[], deliveryTestCmd=luobo_cmd)
-        tp2 = self.root / "ctx_pass.jsonl"
+        tp2 = self.root / "ctx_pass" / "transcript.jsonl"
+        tp2.parent.mkdir(parents=True, exist_ok=True)
         self._append_jsonl(tp2, [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "迭代"}])
         self.event("PreInvocation", lastUserInput="迭代", transcriptPath=str(tp2))
         self._edit("e1", tp=tp2, step=1)

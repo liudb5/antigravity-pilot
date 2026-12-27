@@ -35,9 +35,10 @@ class TestReleaseEvidence(unittest.TestCase):
         }, data_dir=self.data)
 
     def record(self, command, error=""):
+        extra = {} if error else {"exitCode": 0}
         self.send("PostToolUse", error=error, toolCall={
             "name": "run_command", "args": {"CommandLine": command}
-        })
+        }, **extra)
 
     def stop(self):
         return self.send("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True)

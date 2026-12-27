@@ -94,6 +94,19 @@ class TestSkillsEvalSuite(unittest.TestCase):
         self.assertIn("## `session-handoff`", matrix)
         self.assertIn("## `outer-loop-learn`", matrix)
 
+    def test_a7_dispatch_skill_risk_and_minimal_context_contract(self) -> None:
+        """A7 委派 Skill 必须明示固定流程归代码、高风险优先独立复核、无实测收益保持默认及极简上下文边界。"""
+        skill_path = PLUGIN_ROOT / "skills" / "pilot-multi-agent-dispatch" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        self.assertLess(len(text), 2152, "委派 Skill 不得超过 A5 精简字符上限")
+        self.assertLessEqual(len(text.splitlines()), 60, "委派 Skill 不得超过 60 行预算")
+        self.assertIn("固定", text, "应明确固定次序/流程交给代码，不拆多 Agent")
+        self.assertIn("数据一致性", text, "应覆盖并发/权限/数据一致性/验收核心逻辑优先独立复核")
+        self.assertIn("验收核心", text, "应覆盖验收核心逻辑优先独立复核")
+        self.assertIn("可写范围", text, "应明确委派仅传目标、必要上下文、可写范围与验收条件")
+        self.assertIn("验收条件", text, "应明确委派上下文包含验收条件")
+        self.assertIn("实测收益", text, "应明确无实测收益保持默认策略，不以角色数代替质量")
+
 
 if __name__ == "__main__":
     unittest.main()

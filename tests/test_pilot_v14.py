@@ -211,7 +211,8 @@ class PilotEvents(unittest.TestCase):
         self.assertFalse(self.state()["planLockActive"])
 
     def test_transcript_failure_matches_call(self):
-        tp = self.root / "events.jsonl"
+        tp = self.root / "events" / "transcript.jsonl"
+        tp.parent.mkdir(parents=True, exist_ok=True)
         tp.write_text(json.dumps({"toolCallId": "test-call", "status": "failed"}), encoding="utf-8")
         self.command("npm test", "test-call", transcriptPath=str(tp))
         self.assertEqual(self.rows()["npm test"], "failed")

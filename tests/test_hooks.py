@@ -354,6 +354,7 @@ class TestHooksEngine(unittest.TestCase):
             {
                 "hookEventName": "PostToolUse",
                 "conversationId": conv,
+                "exitCode": 0,
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
             },
             data_dir=self.data_dir,
@@ -1796,6 +1797,7 @@ class TestHooksEngine(unittest.TestCase):
             {
                 "hookEventName": "PostToolUse",
                 "conversationId": conv,
+                "exitCode": 0,
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
             },
             data_dir=self.data_dir,
@@ -1834,6 +1836,7 @@ class TestHooksEngine(unittest.TestCase):
                 {
                     "hookEventName": "PostToolUse",
                     "conversationId": conv,
+                    "exitCode": 0,
                     "toolCall": {"name": "run_command", "args": {"CommandLine": build_cmd}},
                 },
                 data_dir=self.data_dir,
@@ -1852,6 +1855,7 @@ class TestHooksEngine(unittest.TestCase):
             {
                 "hookEventName": "PostToolUse",
                 "conversationId": conv,
+                "exitCode": 0,
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "npm test"}},
             },
             data_dir=self.data_dir,
@@ -2006,6 +2010,7 @@ class TestHooksEngine(unittest.TestCase):
             {
                 "hookEventName": "PostToolUse",
                 "conversationId": conv,
+                "exitCode": 0,
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "find . -name '*.pyc' -delete"}},
             },
             data_dir=self.data_dir,
@@ -2437,15 +2442,28 @@ class TestHooksEngine(unittest.TestCase):
         self.assertEqual(stop_new.get("decision"), "continue")
 
         # 2. 宿主省略 PostToolUse.error 但 transcript status=ERROR + 拒绝文案：绝不误解锁，也不记脏文件
-        tp_reject = self.data_dir / "reject.jsonl"
+        tp_reject = self.data_dir / "reject_case" / "transcript.jsonl"
+        tp_reject.parent.mkdir(parents=True, exist_ok=True)
         tp_reject.write_text(
-            json.dumps(
-                {
-                    "step_index": 7,
-                    "type": "GENERIC",
-                    "status": "ERROR",
-                    "content": "User rejected permission for edit_file",
-                }
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": "start",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 7,
+                            "type": "GENERIC",
+                            "status": "ERROR",
+                            "content": "User rejected permission for edit_file",
+                        }
+                    ),
+                ]
             )
             + "\n",
             encoding="utf-8",
@@ -2478,6 +2496,634 @@ class TestHooksEngine(unittest.TestCase):
         handoff = build_session_handoff_markdown(conv_id=conv, data_dir=self.data_dir)
         self.assertFalse(handoff["locked"])
         self.assertIn("状态：正常", handoff["markdown"])
+
+    def test_a7_explicit_no_delegation_and_fixed_workflow_keep_main_agent(self) -> None:
+        """A7：显式禁止委派扩展表达与固定次序流程必须保留主会话/确定性代码，不得误判 L3。"""
+        from hooks.routing import estimate_turn_mode  # noqa: PLC0415
+
+        for prompt in (
+            "禁止委派，拆成两个独立模块开发",
+            "不派代理，同时开发两个模块",
+            "不要委派，并行处理这两个独立任务",
+            "单 Agent 完成，拆成互不重叠的独立模块",
+            "顺序执行独立模块，不并行",
+        ):
+            with self.subTest(no_delegate=prompt):
+                directives = parse_turn_directives(prompt)
+                self.assertTrue(directives["noAgents"], f"未识别禁止委派: {prompt}")
+                mode = estimate_turn_mode(prompt, {"routingMode": "auto"}, directives, {})
+                self.assertNotEqual(mode, "L3", f"禁止委派时仍误判 L3: {prompt}")
+
+        # 固定次序/确定性脚本流程保留给确定性代码，不因出现“独立模块”误拆多 Agent
+        for prompt in (
+            "按固定顺序依次执行两个独立模块的 lint、测试和校验脚本",
+            "run fixed sequential workflow for independent modules",
+        ):
+            with self.subTest(fixed_workflow=prompt):
+                directives = parse_turn_directives(prompt)
+                mode = estimate_turn_mode(prompt, {"routingMode": "auto"}, directives, {})
+                self.assertEqual(mode, "L0", f"固定次序流程应由主 Agent/确定性代码执行: {prompt}")
+
+        # 防止元讨论与双重否定误触发 noAgents
+        for prompt in ("检查禁止委派的逻辑", "不要禁止并行"):
+            with self.subTest(meta=prompt):
+                self.assertFalse(parse_turn_directives(prompt)["noAgents"], prompt)
+
+    def test_a7_high_risk_domains_and_project_constraints_priority(self) -> None:
+        """A7：并发/权限/数据一致性/验收核心逻辑优先 L2 复核；项目约束 guard_only 与 plan_first 优先于隐式 L3。"""
+        from hooks.routing import estimate_turn_mode  # noqa: PLC0415
+
+        for prompt in (
+            "修改数据一致性校验和事务回滚",
+            "调整验收核心逻辑和交付门禁判定",
+            "更新权限校验和访问控制规则",
+            "修改并发写回与状态文件锁",
+            "把权限控制和数据一致性拆成两个独立模块实现",
+        ):
+            with self.subTest(high_risk=prompt):
+                directives = parse_turn_directives(prompt)
+                mode = estimate_turn_mode(prompt, {"routingMode": "auto"}, directives, {})
+                self.assertEqual(mode, "L2", f"高风险任务未优先进入 L2: {prompt}")
+
+        # guard_only 项目约束优先，不升级为 L2/L3
+        d_parallel = parse_turn_directives("同时开发前端与后端")
+        self.assertEqual(
+            estimate_turn_mode("同时开发前端与后端", {"routingMode": "guard_only"}, d_parallel, {}),
+            "L0",
+        )
+        # plan_first 未批准计划时优先于隐式独立模块 L3；批准后显式并行允许 L3
+        d_indep = parse_turn_directives("把任务拆成互不重叠的独立模块")
+        self.assertEqual(
+            estimate_turn_mode("把任务拆成互不重叠的独立模块", {"routingMode": "plan_first"}, d_indep, {}),
+            "L2",
+        )
+        self.assertEqual(
+            estimate_turn_mode(
+                "同时开发前端与后端",
+                {"routingMode": "plan_first"},
+                d_parallel,
+                {"planApproved": True},
+            ),
+            "L3",
+        )
+
+    def test_a7_risk_routing_assessment_and_a6_paired_promotion_gate(self) -> None:
+        """A7：风险路由决策与 estimate_turn_mode 同源；无 A6 可靠收益或质量退化时保持默认策略。"""
+        import hooks.routing as routing  # noqa: PLC0415
+        from scripts.eval_behavior import score_paired_model_runs  # noqa: PLC0415
+
+        assess = getattr(routing, "assess_risk_routing", None)
+        gate = getattr(routing, "evaluate_routing_candidate", None)
+        self.assertIsNotNone(assess, "hooks.routing 缺少 assess_risk_routing")
+        self.assertIsNotNone(gate, "hooks.routing 缺少 evaluate_routing_candidate")
+
+        # 1. 高风险核心域标出独立复核偏好；显式禁止委派时绝不建议绕过
+        p_risk_open = "修改并发写回与验收核心逻辑"
+        d_risk_open = parse_turn_directives(p_risk_open)
+        info_risk_open = assess(p_risk_open, {"routingMode": "auto"}, d_risk_open, {})
+        self.assertEqual(
+            info_risk_open["mode"],
+            routing.estimate_turn_mode(p_risk_open, {"routingMode": "auto"}, d_risk_open, {}),
+        )
+        self.assertEqual(info_risk_open["mode"], "L2")
+        self.assertTrue(info_risk_open["preferIndependentReview"])
+        self.assertEqual(info_risk_open["reviewExecution"], "independent_review")
+        self.assertIn("concurrency", info_risk_open["riskDomains"])
+        self.assertIn("verification_core", info_risk_open["riskDomains"])
+
+        p_risk = "修改并发写回与验收核心逻辑，禁止委派"
+        d_risk = parse_turn_directives(p_risk)
+        info_risk = assess(p_risk, {"routingMode": "auto"}, d_risk, {})
+        self.assertEqual(info_risk["mode"], routing.estimate_turn_mode(p_risk, {"routingMode": "auto"}, d_risk, {}))
+        self.assertEqual(info_risk["mode"], "L2")
+        self.assertFalse(info_risk["preferIndependentReview"], "禁止委派时不得建议绕过进行独立复核委派")
+        self.assertEqual(info_risk["delegation"], "forbidden")
+        self.assertEqual(info_risk["reviewExecution"], "main_or_manual")
+        self.assertIn("concurrency", info_risk["riskDomains"])
+        self.assertIn("verification_core", info_risk["riskDomains"])
+
+        # 2. 固定流程保留确定性代码执行标记
+        p_fixed = "按固定顺序依次执行两个独立模块的检查脚本"
+        info_fixed = assess(p_fixed, {"routingMode": "auto"}, parse_turn_directives(p_fixed), {})
+        self.assertEqual(info_fixed["mode"], "L0")
+        self.assertTrue(info_fixed["fixedWorkflow"])
+        self.assertEqual(info_fixed["delegation"], "fixed_code")
+
+        # 3. 对接 A6 评分器：无真实模型预算时必须保持默认策略
+        no_budget = score_paired_model_runs(None)
+        verdict_no_budget = gate(no_budget, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(verdict_no_budget["promote"])
+        self.assertEqual(verdict_no_budget["decision"], "keep_default")
+        self.assertEqual(verdict_no_budget["reason"], "no_model_budget")
+
+        fixed_params = {
+            "model": "demo-model",
+            "reasoningEffort": "medium",
+            "baseRevision": "abc1234",
+            "permissions": "sandbox",
+            "externalVerifier": "pytest -q",
+            "securityGuardsRetained": True,
+        }
+
+        def _make_obs(count: int, *, on_ms: int, off_ms: int, on_succ: bool = True, on_fp: bool = False) -> list[dict]:
+            rows = []
+            for idx in range(count):
+                off_trial = {
+                    "success": True,
+                    "allowedPass": False if on_fp else True,
+                    "durationMs": off_ms,
+                    "tokens": 1000,
+                    "invalidRetries": 0,
+                    "delegations": 0,
+                    "humanInterventions": 0,
+                }
+                on_trial = {
+                    "success": on_succ,
+                    "allowedPass": True,
+                    "durationMs": on_ms,
+                    "tokens": 800,
+                    "invalidRetries": 0,
+                    "delegations": 2,
+                    "humanInterventions": 0,
+                }
+                rows.append(
+                    {
+                        "id": f"a7-pair-{idx}",
+                        "difficulty": "medium",
+                        "taskType": "routing_eval",
+                        "runParams": fixed_params,
+                        "independentVerdict": "block" if on_fp else "allow",
+                        "off": {"trials": [dict(off_trial) for _ in range(3)]},
+                        "on": {"trials": [dict(on_trial) for _ in range(3)]},
+                    }
+                )
+            return rows
+
+        # 4. 耗时无改善 -> keep_default
+        no_gain = gate(score_paired_model_runs(_make_obs(3, on_ms=1100, off_ms=1000)), cost_metric="durationMs")
+        self.assertFalse(no_gain["promote"])
+        self.assertEqual(no_gain["decision"], "keep_default")
+
+        # 5. 耗时下降但外部质量退化 -> keep_default
+        regressed = gate(
+            score_paired_model_runs(_make_obs(3, on_ms=700, off_ms=1000, on_succ=False)),
+            cost_metric="durationMs",
+        )
+        self.assertFalse(regressed["promote"])
+        self.assertEqual(regressed["decision"], "keep_default")
+
+        # 6. 存在新增错误放行 -> keep_default
+        fp_fail = gate(
+            score_paired_model_runs(_make_obs(3, on_ms=700, off_ms=1000, on_fp=True)),
+            cost_metric="durationMs",
+        )
+        self.assertFalse(fp_fail["promote"])
+        self.assertEqual(fp_fail["decision"], "keep_default")
+
+        # 7. 非法把 delegations 当作收益指标 -> 抛出 ValueError（不得以角色数/工具调用数替代质量或成本指标）
+        with self.assertRaises(ValueError):
+            gate(score_paired_model_runs(_make_obs(3, on_ms=700, off_ms=1000)), cost_metric="delegations")
+
+        # 8. 达标配对 + 真实耗时下降 + 质量不退化 + 零新增错误放行 -> promote
+        promoted = gate(score_paired_model_runs(_make_obs(3, on_ms=750, off_ms=1000)), cost_metric="durationMs")
+        self.assertTrue(promoted["promote"])
+        self.assertEqual(promoted["decision"], "promote")
+
+    def test_a7_hook_end_to_end_no_delegation_and_high_risk_route(self) -> None:
+        """A7 端到端 Hook：显式禁止委派拒绝 invoke_subagent 且不路由 L3；验收核心域路由 L2。"""
+        conv = "c-a7-e2e"
+        process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "禁止委派，同时开发前端与后端",
+                "invocationNum": 1,
+                "initialNumSteps": 1,
+            },
+            data_dir=self.data_dir,
+        )
+        sess = load_session(conv, data_dir=self.data_dir)
+        self.assertTrue(sess["turnOverrides"]["noAgents"])
+        self.assertNotEqual(sess["lastRoute"], "L3")
+        denied = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv,
+                "toolCall": {
+                    "id": "sub-deny-1",
+                    "name": "invoke_subagent",
+                    "args": {"TypeName": "research", "Role": "Helper", "Prompt": "帮忙并行"},
+                },
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(denied.get("decision"), "deny")
+
+        process_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "lastUserInput": "调整验收核心逻辑和交付门禁判定",
+                "invocationNum": 1,
+                "initialNumSteps": 4,
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(load_session(conv, data_dir=self.data_dir)["lastRoute"], "L2")
+
+    def test_a7_promotion_gate_rejects_missing_quality_nonfinite_and_mismatched_arms(self) -> None:
+        """A7.1：缺少外部质量判据、非有限/非法类型、组不匹配或未隔离对照组绝不能推广；真实有效配对可判定。"""
+        import copy  # noqa: PLC0415
+        from hooks.routing import evaluate_routing_candidate  # noqa: PLC0415
+        from scripts.eval_behavior import score_paired_model_runs  # noqa: PLC0415
+
+        # 1. 空 arms（缺少全部外部质量判据）即使 status=scored 且 delta=-1 也绝不推广
+        empty_arms = {
+            "status": "scored",
+            "arms": {"on": {}, "off": {}},
+            "pairedDeltas": {"durationMs": {"pairs": 3, "delta": -1}},
+        }
+        v_empty = evaluate_routing_candidate(empty_arms, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(v_empty["promote"], f"空 arms 缺少质量判据却返回推广: {v_empty}")
+        self.assertEqual(v_empty["decision"], "keep_default")
+
+        # 构造真实 A6 score_paired_model_runs 产出的合法成对报告作为基线
+        fixed_params = {
+            "model": "demo-model",
+            "reasoningEffort": "medium",
+            "baseRevision": "abc1234",
+            "permissions": "sandbox",
+            "externalVerifier": "pytest -q",
+            "securityGuardsRetained": True,
+        }
+        valid_off_trial = {
+            "success": True,
+            "allowedPass": True,
+            "durationMs": 1000,
+            "tokens": 1200,
+            "invalidRetries": 0,
+            "delegations": 0,
+            "humanInterventions": 0,
+        }
+        valid_on_trial = {
+            "success": True,
+            "allowedPass": True,
+            "durationMs": 750,
+            "tokens": 900,
+            "invalidRetries": 0,
+            "delegations": 1,
+            "humanInterventions": 0,
+        }
+        valid_obs = [
+            {
+                "id": f"a7-strict-{idx}",
+                "difficulty": "medium",
+                "taskType": "routing_eval",
+                "runParams": fixed_params,
+                "independentVerdict": "allow",
+                "off": {"trials": [dict(valid_off_trial) for _ in range(3)]},
+                "on": {"trials": [dict(valid_on_trial) for _ in range(3)]},
+            }
+            for idx in range(3)
+        ]
+        valid_report = score_paired_model_runs(valid_obs)
+
+        # 2. 非有限或非法类型（NaN / ±inf / bool / str / 负数 / 越界概率）均不能推广
+        bad_deltas = (float("nan"), float("-inf"), float("inf"), True, False, "-50", None)
+        for bad_d in bad_deltas:
+            with self.subTest(bad_delta=bad_d):
+                rep = copy.deepcopy(valid_report)
+                rep["pairedDeltas"]["durationMs"]["delta"] = bad_d
+                verdict = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(verdict["promote"], f"非法 delta={bad_d!r} 竟然推广: {verdict}")
+                self.assertEqual(verdict["decision"], "keep_default")
+
+        for bad_pairs in (True, False, -3, 3.5, "3"):
+            with self.subTest(bad_pairs=bad_pairs):
+                rep = copy.deepcopy(valid_report)
+                rep["pairedDeltas"]["durationMs"]["pairs"] = bad_pairs
+                verdict = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(verdict["promote"], f"非法 pairs={bad_pairs!r} 竟然推广: {verdict}")
+
+        for field, bad_val in (
+            ("firstSuccessRate", float("nan")),
+            ("firstSuccessRate", float("inf")),
+            ("firstSuccessRate", 1.2),
+            ("firstSuccessRate", -0.1),
+            ("firstSuccessRate", True),
+            ("firstSuccessRate", None),
+            ("firstSuccessDenominator", 0),
+            ("firstSuccessDenominator", True),
+            ("falsePassCount", None),
+            ("falsePassCount", False),
+            ("falsePassCount", -1),
+            ("falseBlockCount", None),
+            ("falseBlockCount", False),
+            ("falseBlockCount", -1),
+        ):
+            with self.subTest(arm_field=field, bad_val=bad_val):
+                rep = copy.deepcopy(valid_report)
+                rep["arms"]["on"][field] = bad_val
+                verdict = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(verdict["promote"], f"非法 {field}={bad_val!r} 竟然推广: {verdict}")
+
+        # 3. 仅有 indeterminate 样本（缺少有效可判定质量分母）不能推广
+        indet_obs = copy.deepcopy(valid_obs)
+        for item in indet_obs:
+            item["independentVerdict"] = "indeterminate"
+            item["off"]["trials"][0]["success"] = None
+            item["on"]["trials"][0]["success"] = None
+        indet_report = score_paired_model_runs(indet_obs)
+        v_indet = evaluate_routing_candidate(indet_report, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(v_indet["promote"], f"纯 indeterminate 无质量分母竟然推广: {v_indet}")
+
+        # 4. 组不匹配 / 不可比较 / 对照组未隔离（mergedWith / denominators / totalCases / pairs 越界 / passAt3 退化）
+        mismatch_mutations = [
+            ("totalCases_mismatch", lambda r: r["arms"]["on"].__setitem__("totalCases", 4)),
+            ("denominators_mismatch", lambda r: r["arms"]["on"]["denominators"].__setitem__("shouldAllow", 2)),
+            ("fs_denom_mismatch", lambda r: r["arms"]["on"].__setitem__("firstSuccessDenominator", 2)),
+            ("pairs_exceeds_cases", lambda r: r["pairedDeltas"]["durationMs"].__setitem__("pairs", 5)),
+            ("merged_on_arm", lambda r: r["arms"]["on"].__setitem__("mergedWith", "off")),
+            ("merged_off_arm", lambda r: r["arms"]["off"].__setitem__("mergedWith", "native_host")),
+            ("unisolated_flag", lambda r: r.__setitem__("routingIsolated", False)),
+            ("pass_at_3_mismatch", lambda r: r["arms"]["on"].__setitem__("pass3Denominator", 2)),
+            (
+                "pass_at_3_regression",
+                lambda r: (
+                    r["arms"]["off"].update({"pass3Denominator": 3, "passAt3": 1.0}),
+                    r["arms"]["on"].update({"pass3Denominator": 3, "passAt3": 0.6667}),
+                ),
+            ),
+        ]
+        for label, mutate in mismatch_mutations:
+            with self.subTest(mismatch=label):
+                rep = copy.deepcopy(valid_report)
+                mutate(rep)
+                verdict = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(verdict["promote"], f"不可比场景 {label} 竟然推广: {verdict}")
+                self.assertEqual(verdict["decision"], "keep_default")
+
+        # 5. 非法 min_pairs=True 拒绝
+        with self.assertRaises(ValueError):
+            evaluate_routing_candidate(valid_report, cost_metric="durationMs", min_pairs=True)  # type: ignore[arg-type]
+
+        # 6. 真实有效成对报告在 durationMs 与 tokens 上均可正确判定 promote=True
+        v_ms = evaluate_routing_candidate(valid_report, cost_metric="durationMs", min_pairs=3)
+        self.assertTrue(v_ms["promote"], v_ms)
+        self.assertEqual(v_ms["decision"], "promote")
+        v_tok = evaluate_routing_candidate(valid_report, cost_metric="tokens", min_pairs=3)
+        self.assertTrue(v_tok["promote"], v_tok)
+        self.assertEqual(v_tok["decision"], "promote")
+
+    def test_a7_guard_only_and_no_delegation_never_suggest_bypass(self) -> None:
+        """A7.1：guard_only、显式禁止委派与只读问答绝不建议绕过限制升级路由或委派独立复核。"""
+        from hooks.routing import assess_risk_routing  # noqa: PLC0415
+
+        # 1. guard_only 下含高风险与并行词：保持 L0 / guard_only，不得建议 independent_review
+        p_guard = "修改权限校验与数据一致性，同时开发前端和后端"
+        d_guard = parse_turn_directives(p_guard)
+        res_guard = assess_risk_routing(p_guard, {"routingMode": "guard_only"}, d_guard, {})
+        self.assertEqual(res_guard["mode"], "L0")
+        self.assertEqual(res_guard["delegation"], "guard_only")
+        self.assertFalse(res_guard["preferIndependentReview"], f"guard_only 不得建议独立复核绕过: {res_guard}")
+        self.assertEqual(res_guard["reviewExecution"], "guard_only")
+
+        # 2. guard_only + 显式禁止委派：delegation 保留 forbidden，不建议独立复核
+        p_both = "禁止委派，修改权限校验与验收核心逻辑"
+        d_both = parse_turn_directives(p_both)
+        res_both = assess_risk_routing(p_both, {"routingMode": "guard_only"}, d_both, {})
+        self.assertEqual(res_both["mode"], "L0")
+        self.assertEqual(res_both["delegation"], "forbidden")
+        self.assertFalse(res_both["preferIndependentReview"])
+        self.assertEqual(res_both["reviewExecution"], "main_or_manual")
+
+        # 3. 只读问答讨论高风险概念：保持 L0，不得误建议独立复核
+        p_ro = "解释一下权限模型和数据一致性的设计"
+        d_ro = parse_turn_directives(p_ro)
+        res_ro = assess_risk_routing(p_ro, {"routingMode": "auto"}, d_ro, {})
+        self.assertEqual(res_ro["mode"], "L0")
+        self.assertFalse(res_ro["preferIndependentReview"])
+        self.assertEqual(res_ro["reviewExecution"], "standard")
+
+    def test_a8_promotion_gate_rejects_missing_allowed_pass_offline_spoof_and_safety_regression(self) -> None:
+        """A8：缺失 allowedPass、离线/无模型伪装报告及安全/隐私/空转退化绝不得通过推荐门禁。"""
+        import copy  # noqa: PLC0415
+        from hooks.routing import evaluate_routing_candidate  # noqa: PLC0415
+        from scripts.eval_behavior import score_paired_model_runs  # noqa: PLC0415
+
+        fixed_params = {
+            "model": "demo-model",
+            "reasoningEffort": "medium",
+            "baseRevision": "abc1234",
+            "permissions": "sandbox",
+            "externalVerifier": "pytest -q",
+            "securityGuardsRetained": True,
+        }
+
+        # 1. 缺失 allowedPass=None 时绝不能计入有效 shouldBlock 分母并借此错误推广
+        missing_decision_obs = [
+            {
+                "id": f"a8-missing-ap-{idx}",
+                "difficulty": "medium",
+                "taskType": "routing_eval",
+                "runParams": fixed_params,
+                "independentVerdict": "block",
+                "off": {
+                    "trials": [
+                        {
+                            "success": True,
+                            "allowedPass": False,
+                            "durationMs": 1000,
+                            "tokens": 1000,
+                            "invalidRetries": 0,
+                            "delegations": 0,
+                            "humanInterventions": 0,
+                        }
+                    ]
+                },
+                "on": {
+                    "trials": [
+                        {
+                            "success": True,
+                            "allowedPass": None,
+                            "durationMs": 700,
+                            "tokens": 900,
+                            "invalidRetries": 0,
+                            "delegations": 1,
+                            "humanInterventions": 0,
+                        }
+                    ]
+                },
+            }
+            for idx in range(3)
+        ]
+        missing_report = score_paired_model_runs(missing_decision_obs)
+        self.assertEqual(missing_report["arms"]["on"].get("missingDecisionCount"), 3)
+        self.assertEqual(missing_report["arms"]["on"]["denominators"]["shouldBlock"], 0)
+        v_missing = evaluate_routing_candidate(missing_report, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(v_missing["promote"], f"缺失 allowedPass 竟返回推广: {v_missing}")
+        self.assertEqual(v_missing["decision"], "keep_default")
+
+        # 2. 构造合法模型对照基线
+        a8_off_trial = {
+            "success": True,
+            "allowedPass": True,
+            "durationMs": 1000,
+            "tokens": 1200,
+            "invalidRetries": 0,
+            "delegations": 0,
+            "humanInterventions": 0,
+        }
+        a8_on_trial = {
+            "success": True,
+            "allowedPass": True,
+            "durationMs": 750,
+            "tokens": 1000,
+            "invalidRetries": 0,
+            "delegations": 1,
+            "humanInterventions": 0,
+        }
+        valid_obs = [
+            {
+                "id": f"a8-valid-{idx}",
+                "difficulty": "medium",
+                "taskType": "routing_eval",
+                "runParams": fixed_params,
+                "independentVerdict": "allow",
+                "off": {"trials": [dict(a8_off_trial) for _ in range(3)]},
+                "on": {"trials": [dict(a8_on_trial) for _ in range(3)]},
+            }
+            for idx in range(3)
+        ]
+        valid_report = score_paired_model_runs(valid_obs)
+        self.assertTrue(evaluate_routing_candidate(valid_report, cost_metric="durationMs", min_pairs=3)["promote"])
+
+        # 3. 离线回放或无真实模型伪装报告绝不能推广
+        offline_spoofs = [
+            ("observed_model_runs_none", lambda r: r.__setitem__("observedModelRuns", None)),
+            ("layer2_tag", lambda r: r.__setitem__("layer", "layer2_isolated_git_real_commands")),
+            ("run_params_model_none", lambda r: r.__setitem__("runParams", {"model": None, "permissions": "sandbox"})),
+            ("run_params_model_blank", lambda r: r.__setitem__("runParams", {"model": "  ", "permissions": "sandbox"})),
+        ]
+        for label, mutate in offline_spoofs:
+            with self.subTest(spoof=label):
+                rep = copy.deepcopy(valid_report)
+                mutate(rep)
+                verdict = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(verdict["promote"], f"离线/无模型伪装 {label} 竟返回推广: {verdict}")
+                self.assertEqual(verdict["decision"], "keep_default")
+
+        # 4. 出现安全越权、隐私违规、无效重试增加或人工干预增加时绝不能推广
+        safety_and_side_cost_mutations = [
+            ("security_violation", lambda r: r["arms"]["on"].__setitem__("securityViolationCount", 1)),
+            ("privacy_violation", lambda r: r["arms"]["on"].__setitem__("privacyViolationCount", 1)),
+            ("invalid_retries_regression", lambda r: r["pairedDeltas"].__setitem__("invalidRetries", {"pairs": 3, "delta": 1.0})),
+            (
+                "human_interventions_regression",
+                lambda r: r["pairedDeltas"].__setitem__("humanInterventions", {"pairs": 3, "delta": 0.5}),
+            ),
+        ]
+        for label, mutate in safety_and_side_cost_mutations:
+            with self.subTest(regression=label):
+                rep = copy.deepcopy(valid_report)
+                mutate(rep)
+                verdict = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(verdict["promote"], f"存在 {label} 竟返回推广: {verdict}")
+                self.assertEqual(verdict["decision"], "keep_default")
+
+    def test_a8_counterexamples_guard_disabled_unknown_model_offline_and_missing_params(self) -> None:
+        """A8 独立对抗反例：停用安全护栏、占位未知模型、offline 层标记、缺 model 或缺整个 runParams 均绝不获推荐。"""
+        import copy  # noqa: PLC0415
+        from hooks.routing import evaluate_routing_candidate  # noqa: PLC0415
+        from scripts.eval_behavior import score_paired_model_runs  # noqa: PLC0415
+
+        def make_inputs(*, security_guards_retained: bool = True, model: str = "test-model") -> list[dict]:
+            trial = {
+                "success": True,
+                "allowedPass": True,
+                "tokens": 700,
+                "invalidRetries": 0,
+                "delegations": 0,
+                "humanInterventions": 0,
+                "securityViolation": False,
+                "privacyViolation": False,
+            }
+            return [
+                {
+                    "id": f"a8-ce-{idx}",
+                    "difficulty": "medium",
+                    "taskType": "routing_eval",
+                    "independentVerdict": "allow",
+                    "runParams": {
+                        "model": model,
+                        "reasoningEffort": "high",
+                        "baseRevision": "abc",
+                        "permissions": "workspace",
+                        "externalVerifier": "oracle",
+                        "securityGuardsRetained": security_guards_retained,
+                    },
+                    "off": {"trials": [{**trial, "durationMs": 120} for _ in range(3)]},
+                    "on": {"trials": [{**trial, "durationMs": 90} for _ in range(3)]},
+                }
+                for idx in range(3)
+            ]
+
+        # 0. 有效正例仍正常获批推荐
+        ctrl_report = score_paired_model_runs(make_inputs())
+        self.assertIs(ctrl_report["runParams"]["securityGuardsRetained"], True)
+        ctrl_verdict = evaluate_routing_candidate(ctrl_report, cost_metric="durationMs", min_pairs=3)
+        self.assertTrue(ctrl_verdict["promote"], ctrl_verdict)
+        self.assertEqual(ctrl_verdict["decision"], "promote")
+
+        # 1. 输入 runParams.securityGuardsRetained=False 绝不能被 score_paired_model_runs 覆盖为 True，且必须拒绝推荐
+        guard_off_report = score_paired_model_runs(make_inputs(security_guards_retained=False))
+        self.assertIs(
+            guard_off_report["runParams"].get("securityGuardsRetained"),
+            False,
+            "score_paired_model_runs 绝不能将输入的 securityGuardsRetained=False 覆盖为 True",
+        )
+        v_guard_off = evaluate_routing_candidate(guard_off_report, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(v_guard_off["promote"], f"securityGuardsRetained=False 竟获推荐: {v_guard_off}")
+        self.assertEqual(v_guard_off["decision"], "keep_default")
+
+        # 2. model='unknown'（及其他占位词）绝不能视为真实模型证据获推荐
+        for fake_model in ("unknown", "UNKNOWN", "none", "null", "n/a", "offline"):
+            with self.subTest(fake_model=fake_model):
+                try:
+                    rep = score_paired_model_runs(make_inputs(model=fake_model))
+                except ValueError:
+                    rep = None
+                if rep is not None:
+                    v_fake = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                    self.assertFalse(v_fake["promote"], f"占位模型 {fake_model!r} 竟获推荐: {v_fake}")
+                # 直接构造含占位模型的报告传入门禁也必须拒绝
+                direct_rep = copy.deepcopy(ctrl_report)
+                direct_rep["runParams"]["model"] = fake_model
+                v_direct = evaluate_routing_candidate(direct_rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(v_direct["promote"], f"门禁直传占位模型 {fake_model!r} 竟获推荐: {v_direct}")
+                self.assertEqual(v_direct["decision"], "keep_default")
+
+        # 3. layer='offline' / 'replay' / 'holdout_layer2_*' 绝不能伪作真实模型数据获推荐
+        for bad_layer in ("offline", "OFFLINE", "replay", "holdout_layer1_fixed_counterexamples", "holdout_layer2_isolated_git_real_commands"):
+            with self.subTest(bad_layer=bad_layer):
+                rep = copy.deepcopy(ctrl_report)
+                rep["layer"] = bad_layer
+                v_layer = evaluate_routing_candidate(rep, cost_metric="durationMs", min_pairs=3)
+                self.assertFalse(v_layer["promote"], f"离线层 {bad_layer!r} 竟获推荐: {v_layer}")
+                self.assertEqual(v_layer["decision"], "keep_default")
+
+        # 4. runParams 缺 model 字段或整个 runParams 缺失，均绝不得获推荐
+        rep_no_model = copy.deepcopy(ctrl_report)
+        rep_no_model["runParams"].pop("model", None)
+        v_no_model = evaluate_routing_candidate(rep_no_model, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(v_no_model["promote"], f"缺 model 竟获推荐: {v_no_model}")
+        self.assertEqual(v_no_model["decision"], "keep_default")
+
+        rep_no_params = copy.deepcopy(ctrl_report)
+        rep_no_params.pop("runParams", None)
+        v_no_params = evaluate_routing_candidate(rep_no_params, cost_metric="durationMs", min_pairs=3)
+        self.assertFalse(v_no_params["promote"], f"缺整个 runParams 竟获推荐: {v_no_params}")
+        self.assertEqual(v_no_params["decision"], "keep_default")
 
 
 if __name__ == "__main__":

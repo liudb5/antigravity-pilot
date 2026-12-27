@@ -37,6 +37,12 @@ const current = 'checkout-revision-28';
 const shots = process.env.PILOT_SCREENSHOTS;
 let browser;
 let listGate = null;
+const completedCases = [];
+function recordCase(id) {
+  assert.ok(/^[a-z0-9][a-z0-9:_-]*$/.test(id), 'Invalid case id: ' + id);
+  assert.ok(!completedCases.includes(id), 'Duplicate case id: ' + id);
+  completedCases.push(id);
+}
 
 async function expectSoon(check, timeout = 4000) {
   const start = Date.now();
@@ -66,6 +72,12 @@ async function open(page, html, theme) {
   }, {html, theme});
   const view = page.frameLocator('iframe');
   await view.locator('#privacy-status-text').filter({hasText:/已审/}).waitFor();
+  const themeState = await view.locator('html').evaluate(el => ({
+    dataTheme: el.getAttribute('data-theme'),
+    colorScheme: getComputedStyle(el).colorScheme,
+  }));
+  assert.equal(themeState.dataTheme, theme, 'Expected iframe html data-theme=' + theme + ', got ' + themeState.dataTheme);
+  assert.equal(themeState.colorScheme, theme, 'Expected iframe computed colorScheme=' + theme + ', got ' + themeState.colorScheme);
   return view;
 }
 
@@ -91,6 +103,8 @@ try {
   const html = response.result.contents[0].text;
   let view = await open(page, html, 'light');
   assert.match(await view.locator('#home-proof').innerText(), /首次会话/);
+  recordCase('theme:light');
+  recordCase('interaction:first-session-and-privacy-ready');
   execFileSync(python, ['-c', `
 import sys
 from hooks.engine import process_hook_event as run
@@ -118,6 +132,7 @@ for conv, proj, prompt in (
   await view.locator('#btn-refresh').click();
   await view.locator('#home-proof').filter({hasText: '有检查失败'}).waitFor();
   assert.match(await view.locator('#home-session').innerText(), /\[shop-backend\].*重构订单计算模块/);
+  recordCase('interaction:refresh-session-overview');
   const shot = async name => {
     if (!shots) return;
     mkdirSync(shots, {recursive:true});
@@ -126,18 +141,24 @@ for conv, proj, prompt in (
   };
   await shot('overview');
   await view.locator('[data-open=verify]').click();
+  const scopeText = await view.locator('#scope-list').innerText();
+  for (const label of ['开发范围', '交付范围', '发布范围']) assert.ok(scopeText.includes(label), scopeText);
+  assert.ok(!scopeText.includes('发布通过'), scopeText);
   const text = await view.locator('#check-list').innerText();
   for (const label of ['通过', '失败', '已过期', '未执行']) assert.ok(text.includes(label), text);
   assert.match(await view.locator('#finding-list').innerText(), /预期变化 1/);
+  recordCase('interaction:verify-scopes-and-findings');
   await shot('verification');
   await view.locator('#btn-report').click();
   await view.locator('#report-text').filter({hasText:'npm test'}).waitFor();
   await view.locator('#verify-session').selectOption('docs-update');
   assert.ok(await view.locator('#report-box').isHidden());
+  recordCase('interaction:report-export-and-session-switch');
   await view.locator('[data-tab=guard]').click();
   await view.locator('#cfg-requiredChecks').fill('npm test\nnpm run lint');
   await view.locator('#btn-save-required').click();
   await view.locator('#toast-bar').filter({hasText:'已更新必需检查'}).waitFor();
+  recordCase('interaction:save-required-checks');
   await view.locator('[data-tab=config]').click();
   await view.locator('#cfg-auditRetentionDays').fill('91');
   await view.locator('#btn-save-days').click();
@@ -145,6 +166,7 @@ for conv, proj, prompt in (
   await view.locator('#cfg-auditRetentionDays').fill('14');
   await view.locator('#btn-save-days').click();
   await view.locator('#toast-bar').filter({hasText:'已保存'}).waitFor();
+  recordCase('interaction:validate-and-save-retention-days');
   // 首次保存响应返回前连续添加两条白名单规则，重载后两条都必须保留
   let release;
   listGate = {seen: [], wait: new Promise(resolve => { release = resolve; })};
@@ -163,9 +185,12 @@ for conv, proj, prompt in (
   await view.locator('#allowlist-tags .tag-item').filter({hasText:'panel-first.key'}).locator('.tag-remove').click();
   await view.locator('#allowlist-tags .tag-item').filter({hasText:'panel-first.key'}).waitFor({state:'detached'});
   assert.deepEqual(await allowlist(), ['panel-second.key']);
+  recordCase('interaction:allowlist-concurrent-add-and-remove');
   view = await open(page, html, 'dark');
   assert.equal(await view.locator('#cfg-requiredChecks').inputValue(),'npm test\nnpm run lint');
   assert.equal(await view.locator('#cfg-auditRetentionDays').inputValue(),'14');
+  recordCase('theme:dark');
+  recordCase('interaction:config-persistence-after-reload');
   await view.locator('[data-tab=verify]').click();
   await shot('verification-dark');
   for (const width of [320, 390, 720]) {
@@ -174,7 +199,9 @@ for conv, proj, prompt in (
       await view.locator('[data-tab=' + tab + ']').click();
       const overflow = await view.locator('html').evaluate(el => el.scrollWidth - el.clientWidth);
       assert.ok(overflow < 2, tab + ' overflow ' + overflow + 'px at ' + width);
+      recordCase('width:' + width + ':tab:' + tab);
     }
+    recordCase('width:' + width);
   }
   await view.locator('[data-tab=sessions]').click();
   assert.match(await view.locator('.session-item').first().innerText(), /shop-backend/);
@@ -184,8 +211,10 @@ for conv, proj, prompt in (
   assert.match(await view.locator('.session-item').first().innerText(), /更新接口文档/);
   await view.locator('#session-project-filters button', {hasText: '全部'}).click();
   assert.equal(await view.locator('.session-item').count(), 2);
+  recordCase('interaction:sessions-sort-and-project-filter');
   await view.locator('.session-item').first().getByText('交接卡').click();
   await view.locator('#handoff-preview-text').filter({hasText:'npm test'}).waitFor();
+  recordCase('interaction:session-handoff-preview');
   await view.locator('.session-item').last().getByText('清理').click();
   await view.locator('#confirm-dialog button[value=cancel]').click();
   assert.equal(await view.locator('.session-item').count(), 2);
@@ -193,10 +222,14 @@ for conv, proj, prompt in (
   await view.locator('#confirm-ok').click();
   await view.locator('.session-item').nth(1).waitFor({state:'detached'});
   assert.equal(await view.locator('.session-item').count(), 1);
+  recordCase('interaction:session-delete-cancel-and-confirm');
   await view.locator('#btn-run-privacy').click();
   await view.locator('#toast-bar').filter({hasText:'自检通过'}).waitFor();
+  recordCase('interaction:privacy-self-check');
   assert.deepEqual(requests, []);
   assert.deepEqual(errors, []);
+  recordCase('invariant:zero-external-requests-and-console-errors');
+  console.log('PILOT_CASES_V1 ' + JSON.stringify({passed: true, skipped: 0, cases: completedCases}));
   console.log('Panel passed: 7 tabs, 3 widths, light/dark, state, handoff, export, confirmation and privacy.');
 } catch (e) {
   console.error({requests, errors});
