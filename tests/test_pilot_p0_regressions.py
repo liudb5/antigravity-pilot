@@ -742,8 +742,6 @@ class TestA3WorktreeBinding(_P0BaseTest):
 
     def test_agy01_git_stop_scope_change_or_git_removed_cannot_keep_passed(self) -> None:
         """Git 工作区通过后，Stop 切换到另一仓库或删除 .git 不得沿用旧 passed。"""
-        import shutil
-
         # 切换到另一 Git 仓库
         self._pass_initial_test(conv="agy01-stop-scope", init_git=True)
         other = self.workspace.parent / "other-repo"
@@ -759,9 +757,11 @@ class TestA3WorktreeBinding(_P0BaseTest):
         self.assertEqual(dec.get("decision"), "continue")
         self.assertEqual(self.check_status(), "unknown")
 
-        # .git 被删除降级为 files
+        # 移出工作区使采样降级为 files，交给 TemporaryDirectory 清理 Windows 上只读的 Git 对象。
         self._pass_initial_test(conv="agy01-stop-nogit", init_git=True)
-        shutil.rmtree(self.workspace / ".git")
+        git_dir = self.workspace / ".git"
+        git_dir.rename(self.workspace.parent / "detached-git")
+        self.assertFalse(git_dir.exists())
         dec2 = self.stop()
         self.assertEqual(dec2.get("decision"), "continue")
         self.assertEqual(self.check_status(), "unknown")

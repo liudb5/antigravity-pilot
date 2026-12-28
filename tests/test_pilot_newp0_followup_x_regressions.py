@@ -90,11 +90,9 @@ def _cand_fn_from_real_compute(snaps: list[dict], builds: list[dict] | None = No
     def _fn() -> str:
         cur_snap = next(snap_it)
         cur_bi = next(build_it) if build_it is not None else fixed_bi
-        with (
-            mock.patch.object(execution_receipt, "compute_build_identity", return_value=cur_bi),
-            mock.patch.object(worktree, "snapshot_worktree", return_value=cur_snap),
-        ):
-            return diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT)
+        with mock.patch.object(execution_receipt, "compute_build_identity", return_value=cur_bi):
+            with mock.patch.object(worktree, "snapshot_worktree", return_value=cur_snap):
+                return diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT)
 
     return _fn
 

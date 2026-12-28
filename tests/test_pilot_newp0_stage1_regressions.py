@@ -161,11 +161,9 @@ class Stage1PreflightAndAttributionTests(unittest.TestCase):
                     )
                 return st
 
-            with (
-                mock.patch("builtins.open", side_effect=open_then_mark),
-                mock.patch("core.worktree.os.lstat", side_effect=racing_lstat),
-            ):
-                race_snap = worktree.snapshot_worktree(repo)
+            with mock.patch("builtins.open", side_effect=open_then_mark):
+                with mock.patch("core.worktree.os.lstat", side_effect=racing_lstat):
+                    race_snap = worktree.snapshot_worktree(repo)
             self.assertEqual(race_snap["status"], "unstable")
             self.assertGreaterEqual(race_snap["concurrentChanges"], 1)
 

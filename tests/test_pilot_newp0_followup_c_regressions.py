@@ -196,10 +196,9 @@ class FollowupCPreflightAndBoundaryTests(unittest.TestCase):
                 touched.append(str(self_path))
                 return orig_read_bytes(self_path)
 
-            with (
-                mock.patch("core.execution_receipt.os.walk", side_effect=AssertionError("存在 checks manifest 时严禁盲目 os.walk")),
-                mock.patch.object(Path, "read_bytes", tracking_read),
-            ):
+            with mock.patch(
+                "core.execution_receipt.os.walk", side_effect=AssertionError("存在 checks manifest 时严禁盲目 os.walk")
+            ), mock.patch.object(Path, "read_bytes", tracking_read):
                 dig = execution_receipt.compute_workspace_artifact_digests(repo)
 
             self.assertTrue(dig["testsDigest"])

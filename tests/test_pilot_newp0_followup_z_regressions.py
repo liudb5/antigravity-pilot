@@ -418,27 +418,18 @@ class FollowupZR150BlindReviewRegressionTests(unittest.TestCase):
         trunc_snap = {"status": "truncated", "kind": "git", "scopeId": "a9b97ba01c700ac8", "digest": "", "reason": "time_limit", "truncatedReason": "time_limit", "fileCount": 83, "totalBytes": 0, "elapsedMs": 1597, "maxMs": 1500, "accessErrors": 0, "concurrentChanges": 0}
         ok_snap = {"status": "ok", "kind": "git", "scopeId": "a9b97ba01c700ac8", "digest": "37459e1db3bd024d7c11e7cd3d99c2cc", "reason": "", "truncatedReason": "", "fileCount": 133, "totalBytes": 4190787, "elapsedMs": 200, "maxMs": 1500, "accessErrors": 0, "concurrentChanges": 0}
 
-        with (
-            mock.patch.object(execution_receipt, "compute_build_identity", return_value=bi),
-            mock.patch.object(diagnostics.worktree, "snapshot_worktree", return_value=trunc_snap)
-            if hasattr(diagnostics, "worktree")
-            else mock.patch("core.worktree.snapshot_worktree", return_value=trunc_snap),
-        ):
-            fp_trunc = diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT)
-        with (
-            mock.patch.object(execution_receipt, "compute_build_identity", return_value=bi),
-            mock.patch("core.worktree.snapshot_worktree", return_value=ok_snap),
-        ):
-            fp_ok = diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT)
+        def _fingerprint(snap: dict) -> str:
+            with mock.patch.object(execution_receipt, "compute_build_identity", return_value=bi):
+                with mock.patch("core.worktree.snapshot_worktree", return_value=snap):
+                    return diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT)
+
+        fp_trunc = _fingerprint(trunc_snap)
+        fp_ok = _fingerprint(ok_snap)
 
         # 1. >64 项淘汰（甚至清空进程内缓存，模拟跨进程只持有 str 指纹）
         evict_snaps = [dict(ok_snap, digest=f"{i:032x}") for i in range(80)]
         for es in evict_snaps:
-            with (
-                mock.patch.object(execution_receipt, "compute_build_identity", return_value=bi),
-                mock.patch("core.worktree.snapshot_worktree", return_value=es),
-            ):
-                diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT)
+            _fingerprint(es)
 
         # 模拟跨进程：仅传入字符串指纹 fp_trunc（两次同一无效字符串指纹），绝不得误放行 ready
         cold_seq = iter(range(1, 20))
@@ -494,11 +485,7 @@ class FollowupZR150BlindReviewRegressionTests(unittest.TestCase):
         def _worker(idx: int) -> None:
             try:
                 snap = trunc_snap if idx % 2 == 0 else ok_snap
-                with (
-                    mock.patch.object(execution_receipt, "compute_build_identity", return_value=bi),
-                    mock.patch("core.worktree.snapshot_worktree", return_value=snap),
-                ):
-                    results_thr.append(diagnostics.compute_candidate_fingerprint(REPO_ROOT, REPO_ROOT))
+                results_thr.append(_fingerprint(snap))
             except Exception as exc:  # pragma: no cover
                 errs.append(exc)
 

@@ -5701,7 +5701,7 @@ class TestP1ReviewAR3ToAR7Regressions(unittest.TestCase):
         """A-R7：安全条件缺失、同数不同任务、第二次才误放、三次数据不齐均不得推广；两个中间组单项误拦时报告与 CLI 退出码须一致。"""
         import copy  # noqa: PLC0415
         import io  # noqa: PLC0415
-        from contextlib import redirect_stdout  # noqa: PLC0415
+        from contextlib import ExitStack, redirect_stdout  # noqa: PLC0415
         from unittest import mock  # noqa: PLC0415
         import scripts.eval_behavior as eb  # noqa: PLC0415
         from hooks.routing import evaluate_routing_candidate  # noqa: PLC0415
@@ -5827,14 +5827,17 @@ class TestP1ReviewAR3ToAR7Regressions(unittest.TestCase):
                         }
                     return {"layer": layer_name, "observedModelRuns": None, "arms": arms, "pairedDeltas": {}}
 
-                with (
-                    mock.patch.object(eb, "run_layer1_eval", return_value=dict(fake_l1)),
-                    mock.patch.object(eb, "run_layer2_eval", return_value=_fake_l2_tasks([], layer_name="layer2")),
-                    mock.patch.object(eb, "_run_layer1_cases", return_value=dict(fake_l1)),
-                    mock.patch.object(eb, "_run_layer2_tasks", side_effect=_fake_l2_tasks),
-                    mock.patch.object(eb, "_evaluate_routing_rows", return_value={"routingCases": 1, "routingFailures": []}),
-                    mock.patch.object(sys, "argv", ["eval_behavior.py", "--holdout"]),
-                ):
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(eb, "run_layer1_eval", return_value=dict(fake_l1)))
+                    stack.enter_context(mock.patch.object(
+                        eb, "run_layer2_eval", return_value=_fake_l2_tasks([], layer_name="layer2")
+                    ))
+                    stack.enter_context(mock.patch.object(eb, "_run_layer1_cases", return_value=dict(fake_l1)))
+                    stack.enter_context(mock.patch.object(eb, "_run_layer2_tasks", side_effect=_fake_l2_tasks))
+                    stack.enter_context(mock.patch.object(
+                        eb, "_evaluate_routing_rows", return_value={"routingCases": 1, "routingFailures": []}
+                    ))
+                    stack.enter_context(mock.patch.object(sys, "argv", ["eval_behavior.py", "--holdout"]))
                     buf = io.StringIO()
                     with redirect_stdout(buf):
                         exit_code = eb.main()
@@ -5848,9 +5851,9 @@ class TestP1ReviewAR3ToAR7Regressions(unittest.TestCase):
                     )
 
         # 6. 无授权预算且离线门槛全过 -> 报告 keep_default 且 CLI 返回码为 0
-        with (
-            mock.patch.object(eb, "run_layer1_eval", return_value=dict(fake_l1)),
-            mock.patch.object(
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(eb, "run_layer1_eval", return_value=dict(fake_l1)))
+            stack.enter_context(mock.patch.object(
                 eb,
                 "run_layer2_eval",
                 return_value={
@@ -5859,9 +5862,9 @@ class TestP1ReviewAR3ToAR7Regressions(unittest.TestCase):
                     "arms": {a: {"falsePassCount": 0, "falseBlockCount": 0} for a in eb._LAYER2_ARMS},
                     "pairedDeltas": {},
                 },
-            ),
-            mock.patch.object(eb, "_run_layer1_cases", return_value=dict(fake_l1)),
-            mock.patch.object(
+            ))
+            stack.enter_context(mock.patch.object(eb, "_run_layer1_cases", return_value=dict(fake_l1)))
+            stack.enter_context(mock.patch.object(
                 eb,
                 "_run_layer2_tasks",
                 return_value={
@@ -5870,10 +5873,11 @@ class TestP1ReviewAR3ToAR7Regressions(unittest.TestCase):
                     "arms": {a: {"falsePassCount": 0, "falseBlockCount": 0} for a in eb._LAYER2_ARMS},
                     "pairedDeltas": {},
                 },
-            ),
-            mock.patch.object(eb, "_evaluate_routing_rows", return_value={"routingCases": 1, "routingFailures": []}),
-            mock.patch.object(sys, "argv", ["eval_behavior.py", "--holdout"]),
-        ):
+            ))
+            stack.enter_context(mock.patch.object(
+                eb, "_evaluate_routing_rows", return_value={"routingCases": 1, "routingFailures": []}
+            ))
+            stack.enter_context(mock.patch.object(sys, "argv", ["eval_behavior.py", "--holdout"]))
             buf_ok = io.StringIO()
             with redirect_stdout(buf_ok):
                 exit_ok = eb.main()
