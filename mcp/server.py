@@ -78,6 +78,21 @@ def _error(text: str) -> dict[str, Any]:
     return {"isError": True, "content": [{"type": "text", "text": text}]}
 
 
+_MIN_DESKTOP_VERSION = (2, 43, 1)
+_MAX_DESKTOP_MAJOR = 3
+
+
+def _is_supported_desktop_version(version: Any) -> bool:
+    """仅接受严格 X.Y.Z 三段版本号且落在 [2.43.1, 3.0.0) 区间内。"""
+    if not isinstance(version, str):
+        return False
+    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version)
+    if not match:
+        return False
+    parsed = tuple(int(part) for part in match.groups())
+    return _MIN_DESKTOP_VERSION <= parsed < (_MAX_DESKTOP_MAJOR, 0, 0)
+
+
 def _verified_desktop_version() -> str | None:
     """Identify the signed macOS app that launched this server, never an installed copy by name."""
     if sys.platform != "darwin":
@@ -107,10 +122,11 @@ def _verified_desktop_version() -> str | None:
             output("/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(path))
         with (contents / "Info.plist").open("rb") as stream:
             info = plistlib.load(stream)
+        raw_ver = info.get("CFBundleShortVersionString") if isinstance(info, dict) else None
         if (isinstance(info, dict) and info.get("CFBundleIdentifier") == "com.google.antigravity"
                 and info.get("CFBundleExecutable") == "Antigravity" and os.getppid() == pid
-                and info.get("CFBundleShortVersionString") == "2.43.1"):
-            return "2.43.1"
+                and _is_supported_desktop_version(raw_ver)):
+            return raw_ver
     except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
         return None
     return None

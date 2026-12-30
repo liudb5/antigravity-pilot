@@ -109,13 +109,20 @@ function createSessionGuide() {
   let source, preview, timer, deadline = 0, version = 0, sending = false;
   const status = text => { el('status').textContent = text; };
   const visible = () => !document.hidden && document.getElementById('tab-home').classList.contains('active');
-  // The installed 2.43.1 MCP App guide documents target:new and its ID receipt.
+  // Antigravity 2.43.1+ (2.x) documents target:new and its ID receipt.
   // Generic ui/message support alone could post to the current thread.
+  const isSupportedDesktopVersion = ver => {
+    const match = typeof ver === 'string' && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(ver);
+    if (!match) return false;
+    const [major, minor, patch] = match.slice(1).map(Number);
+    return major === 2 && (minor > 43 || (minor === 43 && patch >= 1));
+  };
   const desktopBridge = () => app.getHostVersion()?.version === '1.0.0' && Boolean(source?.panelBinding);
   const supported = (proof = preview) => {
     const host = app.getHostVersion();
     return Boolean(app.getHostCapabilities()?.message && /^(?:google )?antigravity(?: app)?$/i.test(host?.name)
-      && (host.version === '2.43.1' || (desktopBridge() && proof?.desktopVersion === '2.43.1')));
+      && (isSupportedDesktopVersion(host.version)
+        || (desktopBridge() && isSupportedDesktopVersion(proof?.desktopVersion))));
   };
   const reset = (note = '') => {
     ++version;

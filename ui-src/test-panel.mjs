@@ -364,11 +364,14 @@ process_hook_event(dict(hookEventName=name, conversationId=cid, lastUserInput=te
     jsonrpc:'2.0', method:'ui/notifications/tool-result', params:result
   }, '*'), bridge.result);
   await guide('open').click();
-  for (const version of ['', '2.43.10']) {
+  for (const version of ['', '1.0.0', '2.42.9', '2.43.0', '3.0.0', '2.43.1-beta']) {
     previewDesktop = version;
     await analyze(task);
-    assert.ok(await guide('launch').isHidden());
+    assert.ok(await guide('launch').isHidden(), `Unsupported version ${version} must remain hidden`);
   }
+  previewDesktop = '2.44.0';
+  await analyze(task);
+  assert.ok(await guide('launch').isVisible(), 'Verified 2.x >= 2.43.1 desktop must support bridge 1.0.0');
   previewDesktop = '2.43.1';
   await analyze(task);
   assert.ok(await guide('launch').isVisible(), 'Verified desktop must support bridge 1.0.0');

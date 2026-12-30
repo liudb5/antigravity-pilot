@@ -762,9 +762,20 @@ class TestSessionTransition(unittest.TestCase):
                 self.assertFalse(preview().get("desktopVersion"))
             with mock.patch.object(sys, "platform", "linux"):
                 self.assertFalse(preview().get("desktopVersion"))
-            for field, wrong in (("CFBundleIdentifier", "other"), ("CFBundleShortVersionString", "2.43.10")):
+            for field, wrong in (
+                ("CFBundleIdentifier", "other"),
+                ("CFBundleShortVersionString", ""),
+                ("CFBundleShortVersionString", "1.0.0"),
+                ("CFBundleShortVersionString", "2.42.9"),
+                ("CFBundleShortVersionString", "2.43.0"),
+                ("CFBundleShortVersionString", "3.0.0"),
+                ("CFBundleShortVersionString", "2.43.1-beta"),
+            ):
                 plist.write_bytes(plistlib.dumps({**metadata, field: wrong}))
-                self.assertFalse(preview().get("desktopVersion"))
+                self.assertFalse(preview().get("desktopVersion"), (field, wrong))
+            for ok_ver in ("2.43.1", "2.43.2", "2.43.10", "2.44.0"):
+                plist.write_bytes(plistlib.dumps({**metadata, "CFBundleShortVersionString": ok_ver}))
+                self.assertEqual(preview().get("desktopVersion"), ok_ver)
             plist.write_bytes(plistlib.dumps(metadata))
             for failure in (PermissionError(), subprocess.TimeoutExpired("ps", 1),
                             subprocess.CalledProcessError(1, "codesign")):
