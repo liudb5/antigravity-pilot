@@ -20,6 +20,31 @@ FILE_WRITE_TOOLS: frozenset[str] = frozenset({
     "edit_file", "write_file", "apply_edits", "replace_file_content", "multi_replace_file_content"
 })
 SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
+SWARM_READONLY_ACTIONS: frozenset[str] = frozenset({"status", "models"})
+SWARM_DISPATCH_ACTIONS: frozenset[str] = frozenset({"add"})
+SWARM_DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset({"kill"})
+
+
+def swarm_action(args: dict[str, Any] | None) -> str:
+    """提取 swarm 工具的规范化动作名（兼容 action / Action 及引号包裹）。"""
+    if not isinstance(args, dict):
+        return ""
+    raw = args.get("action")
+    if raw is None:
+        raw = args.get("Action")
+    return str(raw or "").strip().strip('"').lower()
+
+
+def is_swarm_readonly(args: dict[str, Any] | None) -> bool:
+    return swarm_action(args) in SWARM_READONLY_ACTIONS
+
+
+def is_swarm_dispatch(args: dict[str, Any] | None) -> bool:
+    return swarm_action(args) in SWARM_DISPATCH_ACTIONS
+
+
+def is_swarm_destructive(args: dict[str, Any] | None) -> bool:
+    return swarm_action(args) in SWARM_DESTRUCTIVE_ACTIONS
 
 # 文档或纯说明文件扩展名（不触发源码交付测试门禁）
 NON_SOURCE_EXTENSIONS: frozenset[str] = frozenset({
@@ -374,6 +399,63 @@ def is_sensitive_path(
                     continue
             return True
     return False
+
+
+def is_artifact_only_path(
+    path_str: str,
+    workspace_paths: list[str] | None,
+    artifact_dir: str | None = None,
+    cwd: str | None = None,
+) -> bool:
+    """判断路径是否仅落在当前会话 Artifact 目录内且严格位于所有工作区目录之外（防符号链接穿透工作区）。"""
+    if not path_str or not path_str.strip() or not artifact_dir or not artifact_dir.strip():
+        return False
+    raw = path_str.strip()
+    is_explicit_abs = (
+        raw.startswith("/")
+        or raw.startswith("~")
+        or bool(re.match(r"^[a-zA-Z]:[/\\]", raw))
+        or raw.startswith("\\\\")
+    )
+    try:
+        if is_explicit_abs:
+            target = Path(raw).expanduser().resolve(strict=False)
+        else:
+            base_dir = (
+                cwd.strip()
+                if isinstance(cwd, str) and cwd.strip()
+                else (
+                    str(workspace_paths[0]).strip()
+                    if isinstance(workspace_paths, list) and workspace_paths and isinstance(workspace_paths[0], str)
+                    else ""
+                )
+            )
+            if not base_dir:
+                return False
+            target = (Path(base_dir).expanduser() / raw).resolve(strict=False)
+        art_root = Path(artifact_dir.strip()).expanduser().resolve(strict=False)
+        target.relative_to(art_root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+    ws_candidates: list[str] = []
+    if isinstance(workspace_paths, list):
+        ws_candidates.extend(w for w in workspace_paths if isinstance(w, str) and w.strip())
+    if isinstance(cwd, str) and cwd.strip() and cwd.strip() not in ws_candidates:
+        ws_candidates.append(cwd.strip())
+    # 缺失工作区与 cwd 基准时按 fail-closed 保守不豁免，防止无法确认路径位于工作区之外
+    if not ws_candidates:
+        return False
+    for ws in ws_candidates:
+        try:
+            ws_root = Path(ws).expanduser().resolve(strict=False)
+            target.relative_to(ws_root)
+            return False
+        except ValueError:
+            continue
+        except (OSError, RuntimeError):
+            return False
+    return True
 
 
 def is_outside_workspace(

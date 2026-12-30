@@ -5,6 +5,288 @@ import math
 import re
 from typing import Any
 
+# TypeName selects a real plugin agent. Depth is a work instruction, never a
+# native model override or evidence that the host used a particular model.
+AUTO_ROLE_PREFIX = "pilot-auto/"
+AUTO_EXECUTORS = {
+    "pilot-scout": ("flash_lite", ("low",), "批量核对"),
+    "pilot-explorer": ("flash", ("medium",), "独立检索"),
+    "pilot-implementer": ("flash", ("medium",), "常规实现"),
+    "pilot-architect": ("pro", ("high", "xhigh"), "复杂设计或诊断，只读"),
+    "pilot-deep-implementer": ("pro", ("high", "xhigh"), "复杂实现"),
+}
+
+# The desktop's invoke_subagent Model menu accepts named options. The YAML
+# model field only has coarse tiers. Never infer actual usage from the role.
+DEEP_AGENT = "pilot-deep"
+TASK_AGENT_NAMES = frozenset((DEEP_AGENT, "pilot-quick", "pilot-standard"))
+EFFORT_LABELS = {"low": "低", "medium": "中", "high": "高", "xhigh": "极高"}
+TASK_MODELS = {
+    "medium": ("Gemini Helium (Medium)", "多条件实现、边界处理"),
+    "high": ("Gemini Helium (High)", "疑难诊断、算法或架构权衡"),
+    "xhigh": ("Gemini Helium (XHigh)", "跨系统故障与多重不变量证明"),
+}
+PRO_ULTRA_TASK_MODELS = {
+    **TASK_MODELS,
+    "xhigh": ("Gemini Neon (XHigh)", "跨系统故障与多重不变量证明"),
+}
+_EFFORTS = ("low", *TASK_MODELS)
+
+
+def effective_account_tier(config: dict[str, Any] | None) -> str:
+    """自动选型仅采信个人全局 accountTier，防止不可信工作区提升免费账号配额消耗。"""
+    if not isinstance(config, dict):
+        return "free"
+    tier = config.get("_trustedAccountTier", config.get("accountTier", "free"))
+    return "pro_ultra" if tier == "pro_ultra" else "free"
+
+
+def task_models_for_tier(account_tier: str = "free") -> dict[str, tuple[str, str]]:
+    """按账号档位返回方案 A1 的按需升档模型映射。"""
+    return PRO_ULTRA_TASK_MODELS if account_tier == "pro_ultra" else TASK_MODELS
+
+
+def desktop_models_for_tier(account_tier: str = "free") -> dict[str, tuple[str, str]]:
+    """按账号档位返回方案 A1 的桌面主模型映射（默认全档 Gemini Helium，pro_ultra 仅极高升 Neon）。"""
+    xhigh_family = "Gemini Neon" if account_tier == "pro_ultra" else "Gemini Helium"
+    return {
+        "low": ("Gemini Helium", "低"),
+        "medium": ("Gemini Helium", "中"),
+        "high": ("Gemini Helium", "高"),
+        "xhigh": (xhigh_family, "极高"),
+    }
+_DEEP_SUBJECT = re.compile(
+    r"并发|竞态|死锁|分布式|跨(?:区|机房|服务|系统)|网络分区|幂等|一致性|分片|容灾|架构|事务|故障恢复"
+    r"|锁顺序|内存泄漏|竞争条件|数据迁移|回滚|性能瓶颈|状态机|故障重试"
+    r"|\b(?:concurren(?:t|cy)|deadlock|race condition|distributed|partition|idempoten\w*|consistency|architecture|migration)\b"
+)
+_DEEP_REQUEST = re.compile(
+    r"证明|论证|反例|不变量|推演|根因|最小复现|权衡|取舍|正确性|能否同时|恰好一次|定位|排查|回滚方案|最小修复"
+    r"|\b(?:prove|proof|counterexample|invariant|root cause|trade-?offs?|exactly.once|correctness|diagnose|debug)\b"
+)
+_DISTRIBUTED = re.compile(
+    r"分布式|网络分区|跨(?:区|服务|机房|系统)|多机房|双写|多活|第三方|异步复制|分区读写"
+    r"|\b(?:distributed|partition|multi.region|cross.service|third.party)\b"
+)
+_STRICT_GUARANTEE = re.compile(
+    r"反例|不变量|证明|论证|恰好一次|能否同时|不可兼得|线性一致|绝不|一致性保证"
+    r"|\b(?:prove|proof|counterexample|invariant|exactly.once|linearizability)\b"
+)
+_IMPLEMENTATION = re.compile(
+    r"函数|接口|代码|脚本|查询|算法|实现|解析器|正则|编写|\b(?:sql|python|javascript|function|implement|query|parser)\b"
+)
+_BOUNDARIES = re.compile(
+    r"去重|合并|排序|分组|并列|保留|空值|缺失|边界|异常|复杂度|断言|测试用例|时区|重叠|校验"
+    r"|\b(?:deduplicate|merge|ties|sort|group by|null|edge cases?|complexity|assertions?|validation)\b"
+)
+_TEXT_TRANSFORM = re.compile(
+    r"^(?:请|帮我|麻烦|仅|只需|只|\s)*(?:翻译|润色|改写|摘录|提取|转写|排版|校对|复述|总结|概括|摘要"
+    r"|translate\b|rewrite\b|summari[sz]e\b|reformat\b|proofread\b)"
+)
+_DIRECT = re.compile(
+    r"换算|是多少秒|是多少分钟|多少厘米|只回(?:复)?数字|只给(?:出)?数字|什么是|是什么[？?。]?$|解释一下|一句话解释"
+    r"|\b(?:convert|what is|define)\b|^[\d\s()+*/=.%?？×÷-]+$"
+)
+_SNIPPET = re.compile(r"函数|\bfunction\b")
+_REPLY_CODE = re.compile(
+    r"(?:仅|只)(?:在回复中|在对话中)?(?:给出?|提供|输出|回复|返回|要)?(?:一段)?代码"
+    r"|\b(?:code only|only (?:return|output) code)\b"
+)
+_COMPLEX_CODE = re.compile(
+    r"跨文件|多文件|数据库|持久化|递归|异步|多线程|流式|复杂度|优化|原子|权限|安全|密码|鉴权|加密"
+    r"|改动文件|改文件|写入|仓库|部署|不要只|不能只|不只|别只|多个函数|算法|动态规划|最短路"
+    r"|\b(?:sql|async|streaming|recursive|complexity|security|auth|atomic|optimi[sz]e|deploy|algorithm|repository)\b"
+)
+_OUTPUT_RULE = "用户限定格式、篇幅或只要结果时，仅交付正文，省去徽章、预测和附言。"
+MAIN_ONLY_MESSAGE = "[AGY Pilot 本轮自动选型限主会话] 直接完成，遵守现有限制，不委派。" + _OUTPUT_RULE
+
+
+def desktop_output_rule(text: str) -> str:
+    """Build a turn-local constraint without copying any user prose into a system step."""
+    task = _strip_quoted_examples(text)
+    rules = []
+    if _REPLY_CODE.search(task) and not re.search(r"不要只|不能只|不只|别只", task):
+        rules.append("仅输出代码，样例写在代码内，代码结束立即停止。")
+    elif re.search(r"(?:只|仅)(?:回复|给出?|输出|返回)数字(?:和|与|及|\+)单位", task):
+        rules.append("仅输出数字和单位，不加标点。")
+    elif re.search(r"(?:只|仅)(?:回复|给出?|输出|返回)(?:有效的?|合法的?)?\s*json\b|\bjson only\b", task):
+        rules.append("只输出合法 JSON，不加代码围栏。")
+    elif re.search(r"(?:只|仅)(?:回复|输出|返回|给出?)(?:数字|结果|答案|正文|译文|一行)", task):
+        rules.append("只输出原题指定的结果。")
+
+    caps = re.findall(r"(?:限|不超过|至多|最多|控制在)\s*(\d{1,5})\s*字(?!节)"
+                      r"|(?<!\d)(\d{1,5})\s*字以?内", task)
+    if len(caps) == 1:
+        limit = int(caps[0][0] or caps[0][1])
+        if limit:
+            rules.append(f"整条答复最多{limit}字符，标点、空格、换行、Markdown都计入。"
+                         f"保留全部必答点，尽量控制在{max(1, limit * 3 // 4)}字符内，"
+                         "用紧凑短句，输出前在内部核对并压缩，不调用工具计数。")
+    if not rules:
+        return ""
+    return ("[仅限本轮最终答复] " + "".join(rules)
+            + "本轮严格格式是默认落款规则的例外。除原题明确要求外，禁止附信心指数、"
+              "低信心标签、徽章、预测或任何附言。必要的不确定性在允许的正文中说明。")
+
+
+def task_level_hint(text: str, *, save_quota: bool = False, child: bool = False) -> str:
+    """Recognize clear cases locally. Leave uncertain work to the active model."""
+    task = _strip_quoted_examples(text).strip()
+    transform = _TEXT_TRANSFORM.match(task)
+    if transform and not child:
+        return "low"
+    if _DEEP_REQUEST.search(task) and _DEEP_SUBJECT.search(task):
+        if _DISTRIBUTED.search(task) and _STRICT_GUARANTEE.search(task):
+            return "xhigh"
+        return "high"
+    # 子任务开头的摘要要求不能盖掉后续证明或诊断。
+    if transform:
+        return "low"
+    # A small self-contained snippet rarely repays a second context.
+    if (save_quota and len(text) <= 320 and "```" not in text
+            and _SNIPPET.search(task) and _REPLY_CODE.search(task)
+            and not (_DEEP_SUBJECT.search(task) or _DEEP_REQUEST.search(task)
+                     or _COMPLEX_CODE.search(task))):
+        return "low"
+    if _IMPLEMENTATION.search(task) and len(set(_BOUNDARIES.findall(task))) >= 2:
+        return "medium"
+    if len(task) <= 100 and _DIRECT.search(task):
+        return "low"
+    if child:
+        return "high" if _DEEP_SUBJECT.search(task) else "medium"
+    return "auto"
+
+
+def subagent_model_override(args: dict[str, Any], *, account_tier: str = "free") -> dict[str, str]:
+    """Pick for a fresh child from its own prompt, independently of the parent."""
+    fields = {key.lower(): key for key in args}
+    # Workspace、工具权限等附加参数原样交给宿主，仅排除续接或歧义字段。
+    if len(fields) != len(args) or any(k.startswith(("resume", "continue")) or k.endswith("id") for k in fields):
+        return {}
+    prompt = args.get(fields.get("prompt", "Prompt"))
+    key = fields.get("model", "model" if fields.get("prompt") == "prompt" else "Model")
+    model = args.get(key, "")
+    if not isinstance(model, str) or model.strip().strip('"').lower() not in ("", "auto", "inherit", "default"):
+        return {}
+    if not isinstance(prompt, str) or len(prompt) > 32768:
+        return {}
+    if prompt.startswith('"') and prompt.endswith('"'):
+        import json
+        try:
+            prompt = json.loads(prompt)
+        except ValueError:
+            return {}
+    if not prompt.strip():
+        return {}
+    level = task_level_hint(prompt, child=True)
+    models = task_models_for_tier(account_tier)
+    return {key: "Gemini Helium (Low)" if level == "low" else models[level][0]}
+
+
+def _above_main(level: str, model: str) -> bool:
+    suffix = re.search(r"(?:^|[-_ (])(xhigh|high|medium|low)\)?$", str(model or "").lower())
+    current = suffix[1] if suffix else "low"
+    return level in TASK_MODELS and _EFFORTS.index(level) > _EFFORTS.index(current)
+
+
+def _task_option(level: str, turn: str, models: dict[str, tuple[str, str]]) -> str:
+    return f"TypeName={DEEP_AGENT}, Model={models[level][0]}, Role={AUTO_ROLE_PREFIX}{level}/{turn}"
+
+
+def task_model_message(
+    turn: str,
+    text: str,
+    model: str,
+    *,
+    save_quota: bool = False,
+    account_tier: str = "free",
+) -> tuple[str, dict[str, Any] | None]:
+    tier = "pro_ultra" if account_tier == "pro_ultra" else "free"
+    models = task_models_for_tier(tier)
+    hint = task_level_hint(text, save_quota=save_quota)
+    levels = [k for k in models if hint in ("auto", k) and _above_main(k, model)]
+    if not levels:
+        # 常规低风险且无需升档时避免向 trajectory 持久化写入冗余系统消息；
+        # 仅当用户对本轮输出有明确格式/篇幅硬约束时保留精简输出约束。
+        return ("[AGY Pilot 输出约束] " + _OUTPUT_RULE) if desktop_output_rule(text) else "", None
+    if hint == "auto":
+        # No extra classifier call. Give the current model only reachable upgrades.
+        options = "\n".join(f"{models[k][1]}：{_task_option(k, turn, models)}" for k in levels)
+        prompt = (
+            "[AGY Pilot 本轮自动选型] 简单和常规任务直接完成，禁止为分类另调模型。"
+            "仅确需升档时直接调用一次 invoke_subagent，选最低足够档：\n" + options
+        )
+    else:
+        prompt = (
+            f"[AGY Pilot 本轮自动升档] 不预解，第一步必须直接调用一次 invoke_subagent，原样传入：{_task_option(hint, turn, models)}"
+        )
+    return (
+        prompt + "\nPrompt 仅摘录脱敏题意和输出约束，不扩题。静候成稿，不报进度。"
+        "核对关键事实和要求，合格直接交付，不重解、不另写总结。操作和审批留主会话。失败自行处理，不重派、不问选档。"
+        + _OUTPUT_RULE,
+        {"key": turn, "levels": levels, "tier": tier},
+    )
+
+
+def task_dispatch_matches(
+    args: dict[str, Any], ticket: Any, model: str, *, account_tier: str = "free",
+) -> bool:
+    """Recheck the specific offered model/role pair, including quoted host arguments."""
+    if not isinstance(ticket, dict) or not isinstance(ticket.get("levels"), list):
+        return False
+    turn = ticket.get("key")
+    if not isinstance(turn, str) or not re.fullmatch(r"[a-f0-9]{10}", turn):
+        return False
+    tier = "pro_ultra" if account_tier == "pro_ultra" else "free"
+    ticket_tier = ticket.get("tier")
+    if ticket_tier is not None and ticket_tier != tier:
+        return False
+    models = task_models_for_tier(tier)
+    fields = {}
+    for key, value in args.items():
+        k = key.lower()
+        if k not in ("typename", "model", "role", "prompt") or k in fields or not isinstance(value, str):
+            return False
+        if value.startswith('"') and value.endswith('"'):
+            import json
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return False
+        fields[k] = value
+    return bool(
+        fields.get("typename") == DEEP_AGENT and fields.get("prompt", "").strip()
+        and any(
+            level in ticket["levels"] and _above_main(level, model)
+            and fields.get("model") == option[0]
+            and fields.get("role") == f"{AUTO_ROLE_PREFIX}{level}/{turn}"
+            for level, option in models.items()
+        )
+    )
+
+
+def model_routing_message(*, main_only: bool) -> str:
+    """Give the current model the decision, without replaying user input as policy."""
+    instruction = (
+        "[AGY Pilot 本轮自动选型] 你是默认模型。先结合用户原意、上下文和风险静默判断执行模型与推理深度，"
+        "直接做任务，不让用户选档、确认选型或重发。尊重明确指定和原有审批，续接沿用原决定。"
+        "简单问答 low 直答，常规 medium 验证主路径，复杂 high 检查边界与反例，"
+        "证据冲突才用 xhigh 交叉验证。深度是工作要求，不代表已改宿主设置。"
+    )
+    if main_only:
+        return instruction + "本轮自动选型限主会话，按所需深度自行完成，不为换档委派。"
+    profiles = "、".join(
+        f"{name}({tier},{'/'.join(depths)},{purpose})"
+        for name, (tier, depths, purpose) in AUTO_EXECUTORS.items()
+    )
+    return (
+        instruction
+        + "默认自己做。仅当独立部分交给其他档位有明确收益且允许委派时，直接用 invoke_subagent，"
+        + f"TypeName 选 {profiles}。Role 填 {AUTO_ROLE_PREFIX}<深度>，Prompt 写明深度要求、目标、授权边界和验收。"
+        + "主会话复验结果。角色或参数不可用、需要额外确认时留在主会话，禁止重复派发。"
+    )
+
+
 _PREDICTIONS_OFF_RE = re.compile(
     r"(?:关闭|关掉|停用|禁用|取消)(?:下一条|下条|消息|输入)?(?:消息)?预测"
     r"|(?:不要|别|不用|无需|停止|不再)(?:开启|打开|启用)(?:下一条|下条|消息|输入)?(?:消息)?预测"
@@ -205,6 +487,11 @@ _NO_AGENTS_RE = re.compile(
     r"|(?:仅用?)?(?:单\s*(?:agent|智能体)|仅主会话)(?:完成|执行|处理)?"
     r"|\b(?:no\s+(?:sub[ -]?agents?|delegat(?:ion|ing))|single\s+agent|do\s+not\s+delegate|don'?t\s+delegate|do\s+not\s+use\s+sub[ -]?agents?)\b"
 )
+_KEEP_MODEL_RE = re.compile(
+    r"(?:不要|禁止|别|不)(?:自动)?(?:切换?|换|改|调整)(?:当前)?(?:模型|推理强度|智能等级|档位)"
+    r"|(?:保持|沿用|仅用|只用)(?:当前|默认|原有)模型"
+    r"|\b(?:keep (?:the )?(?:current|default) |(?:do not|don't) (?:change|switch) (?:the )?(?:current )?)model\b"
+)
 
 # 固定次序/确定性流程：适合由确定性代码脚本或主会话顺序执行，不因出现“独立模块”拆派多 Agent
 _FIXED_WORKFLOW_RE = re.compile(
@@ -253,6 +540,7 @@ def parse_turn_directives(user_text: str) -> dict[str, Any]:
     directives: dict[str, Any] = {
         "planRequested": _match_safe_clause(lower, _PLAN_REQUEST_RE),
         "noAgents": _match_safe_clause(lower, _NO_AGENTS_RE),
+        "keepModel": _match_safe_clause(lower, _KEEP_MODEL_RE, reject_questions=True),
         "skipTests": _match_safe_clause(lower, _SKIP_TESTS_RE),
         "skipPlanReview": _match_safe_clause(lower, _SKIP_PLAN_REVIEW_RE),
         "requireBlindReview": _match_safe_clause(lower, _REQUIRE_BLIND_REVIEW_RE),

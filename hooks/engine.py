@@ -33,6 +33,7 @@ from hooks.guards import (  # noqa: E402
     extract_command_line,
     extract_file_paths,
     extract_search_targets,
+    is_artifact_only_path,
     is_outside_workspace,
     is_protected_guard_config_path,
     is_lock_safe_command,
@@ -40,7 +41,10 @@ from hooks.guards import (  # noqa: E402
     is_release_input_file,
     is_sensitive_path,
     is_source_file,
+    is_swarm_destructive,
+    is_swarm_dispatch,
     normalize_tool_name,
+    swarm_action,
 )
 from hooks.state import (  # noqa: E402
     SESSION_ADVICE_TURN_LIMIT,
@@ -127,11 +131,35 @@ _USER_REJECT_ERROR_RE = re.compile(
 # 新一轮用户输入时重置的回合级标量状态（列表字段在调用处单独新建，避免共享可变对象）
 _TURN_RESET: dict[str, Any] = {
     "turnSourceEdited": False,
+    "turnMutatingAction": False,
     "dirtySinceLastTest": False, "lastTestPassed": None, "testWeakeningPrompted": False,
     "lastStopActionCount": -1, "pauseRetries": False, "pauseRetriesStep": None, "pauseRetriesSeq": 0,
     "postPlanReviewDone": False,
     "postPlanReviewPrompted": False,
 }
+
+# 纯只读或独立沙箱/桌面型子代理：不直接修改项目仓库源码，返回后不置本轮写操作标记
+_NON_MUTATING_SUBAGENT_TYPES: frozenset[str] = frozenset({
+    "research",
+    "pilot-explorer",
+    "pilot-scout",
+    "pilot-architect",
+    "pilot-reviewer",
+    "browser",
+    "cua-desktop-operator",
+    "image-generator",
+})
+
+
+def _has_turn_mutation_context(session: dict[str, Any]) -> bool:
+    """判断当前回合是否已发生源码修改、跨 /compact 未验脏延续或非只读/可写派发动作。"""
+    return bool(
+        session.get("turnSourceEdited")
+        or session.get("editedSourceFiles")
+        or session.get("dirtySinceLastTest")
+        or session.get("compactCarryoverDirty")
+        or session.get("turnMutatingAction")
+    )
 
 STOP_ALLOW_REASONS: frozenset[str] = frozenset(
     {
@@ -667,11 +695,17 @@ def _classify_subagent_purpose(sub_type: str, args: dict[str, Any]) -> str:
 def _parse_subagent_dispatch_meta(
     tool_name: str, args: dict[str, Any]
 ) -> tuple[str, str, str, str, str]:
-    """标准化提取子代理/工作流派发参数为 (sub_type, purpose, role, prompt, task_fp)。"""
-    sub_type = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
-    purpose = _classify_subagent_purpose(sub_type, args) if tool_name == "invoke_subagent" else "workflow"
-    role_txt = str(args.get("Role") or args.get("role") or "").strip()
-    prompt_txt = str(args.get("Prompt") or args.get("prompt") or "").strip()
+    """标准化提取子代理/工作流/Swarm 派发参数为 (sub_type, purpose, role, prompt, task_fp)。"""
+    if tool_name == "swarm":
+        sub_type = swarm_action(args)
+        purpose = "swarm_add" if sub_type == "add" else "swarm"
+        role_txt = str(args.get("name") or args.get("Name") or "").strip()
+        prompt_txt = str(args.get("brief") or args.get("Brief") or "").strip()
+    else:
+        sub_type = str(args.get("TypeName") or args.get("typeName") or "").strip().lower()
+        purpose = _classify_subagent_purpose(sub_type, args) if tool_name == "invoke_subagent" else "workflow"
+        role_txt = str(args.get("Role") or args.get("role") or "").strip()
+        prompt_txt = str(args.get("Prompt") or args.get("prompt") or "").strip()
     task_fp = (
         fingerprint(f"{sub_type}|{role_txt}|{prompt_txt}")[:16]
         if (sub_type or role_txt or prompt_txt)
@@ -1831,7 +1865,7 @@ def _has_current_passed_check(session: dict[str, Any]) -> bool:
 
 
 def _worktree_guard_state(session: dict[str, Any]) -> tuple[Any, ...]:
-    """提取锁外工作树采样的乐观并发守卫键（覆盖 revision、checkSeq、worktree 及当前 passed 快照）。"""
+    """提取锁外工作树采样的乐观并发守卫键（覆盖 revision、checkSeq、worktree、当前 passed 快照及本轮写操作标志）。"""
     rev = int(session.get("revision") or 0)
     seq = int(session.get("checkSeq") or 0)
     wt = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
@@ -1856,7 +1890,7 @@ def _worktree_guard_state(session: dict[str, Any]) -> tuple[Any, ...]:
             if isinstance(e, dict) and e.get("status") == "passed" and e.get("revision") == rev
         )
     )
-    return (rev, seq, wt_sig, passed_sig)
+    return (rev, seq, wt_sig, passed_sig, bool(session.get("turnMutatingAction")))
 
 
 def _effective_start_tree(
@@ -2107,6 +2141,61 @@ def _effective_quota_saver(
     return bool(config.get("quotaSaverMode", False))
 
 
+def _nested_conversation(payload: dict[str, Any]) -> bool:
+    root = payload.get("rootConversationId")
+    return bool(root and root != payload.get("conversationId"))
+
+
+def _auto_main_only(config: dict[str, Any], session: dict[str, Any], *, text_only: bool = False) -> bool:
+    """Do not initiate a model handoff that would need an exception or confirmation."""
+    overrides = session.get("turnOverrides") or {}
+    limit = int(config.get("maxSubagentsPerTurn") or 0)
+    return bool(
+        config.get("routingMode") == "guard_only"
+        or (config.get("autoModelRouting") and config.get("desktopMainRouting"))
+        or not session.get("lastTurnInputHash")
+        or any(overrides.get(key) for key in (
+            "noAgents", "keepModel", "readOnlyOnly", "planRequested",
+        ))
+        or (not text_only and overrides.get("isReadOnlyPrompt"))
+        or _plan_locked(session, config)
+        or (session.get("circuitBreakerTripped") and _breaker_mode(config) != "off")
+        or (text_only and str(session.get("lastModelName") or "").lower().endswith("xhigh"))
+        or (session.get("sessionQuotaSaverOverride") is True if text_only else _effective_quota_saver(config, session))
+        or (limit > 0 and int(session.get("turnSubagentCount") or 0) >= limit)
+    )
+
+
+def _claim_task_model(
+    config: dict[str, Any], conv_id: str, args: dict[str, Any], data_dir: Path,
+) -> bool:
+    """Reserve one text-only executor atomically, including concurrent PreToolUse calls."""
+    from hooks.routing import effective_account_tier, task_dispatch_matches
+
+    tier = effective_account_tier(config)
+    claimed = False
+
+    def reserve(current: dict[str, Any]) -> bool:
+        nonlocal claimed
+        overrides = current.get("turnOverrides") or {}
+        if (
+            not config.get("autoModelRouting")
+            or current["sessionAdvice"]["phase"] != "running"
+            or current.get("turnSubagentCount")
+            or _auto_main_only(config, current, text_only=True)
+            or not task_dispatch_matches(
+                args, overrides.get("taskModelTurn"), current.get("lastModelName", ""), account_tier=tier
+            )
+        ):
+            return False
+        del overrides["taskModelTurn"]
+        claimed = True
+        return True
+
+    update_session(conv_id, reserve, data_dir=data_dir)
+    return claimed
+
+
 def _clip_cmd_text(text: str, limit: int = 120) -> str:
     """安全裁剪可读命令展示长度，超长时附带省略号以免被误当作完整命令。"""
     cleaned = text.strip()
@@ -2162,6 +2251,8 @@ def _policy_messages(
     account_tier = str(config.get("accountTier", "free"))
     pred_on = _effective_predictions(config, session)
     quota_on = _effective_quota_saver(config, session)
+    auto_model = config.get("autoModelRouting") and routing_mode != "guard_only"
+    child_only = config.get("subagentModelRouting") and not auto_model and routing_mode != "guard_only"
     prefer_builtin = bool(config.get("preferBuiltinSubagents", True))
     pre_plan_rev = bool(config.get("prePlanReview", False))
     post_plan_rev = bool(config.get("postPlanBlindReview", False))
@@ -2171,12 +2262,18 @@ def _policy_messages(
         f"|builtin={int(prefer_builtin)}|preplan={int(pre_plan_rev)}|postrev={int(post_plan_rev)}"
     )
     policy_key += f"|solo={int(bool((session or {}).get('turnOverrides', {}).get('noAgents')))}"
+    if auto_model:
+        policy_key += "|autoModel=desktop-main" if config.get("desktopMainRouting") else "|autoModel=effort4-compact"
+    elif child_only:
+        policy_key += "|autoModel=child-only"
     if gate_req_cmds:
         # 仅将必需检查列表的 8 位哈希编入策略指纹，绝不落盘原始命令文本
         policy_key += f"|gate={fingerprint(chr(10).join(gate_req_cmds))[:8]}"
     last_tokens = set(str((session or {}).get("lastInjectedPolicyKey") or "").split("|"))
 
     msgs: list[str] = []
+    if child_only:
+        msgs.append("[AGY Pilot 子 Agent] 保持主模型，不为选档派发任务。确需新建子 Agent 时，除非用户指定模型，否则省略 Model，由插件按子任务选档。")
     if routing_mode == "guard_only":
         msgs.append(
             "[AGY Pilot 路由策略] 当前处于 guard_only 模式：仅保留安全护栏，请按常规对话流直接响应，无需强行套用 L0–L4 路由流程或首行徽章。"
@@ -2191,7 +2288,7 @@ def _policy_messages(
 
     if account_tier == "pro_ultra":
         msgs.append(
-            "[AGY Pilot 配额档位] 当前账号为 Pro/Ultra 档位：遇疑难死锁/并发故障或熔断时可主动建议 /boost。"
+            "[AGY Pilot 配额档位] 当前账号为 Pro/Ultra 档位。不要主动要求用户切换 /boost。"
         )
 
     no_agents = (session or {}).get("turnOverrides", {}).get("noAgents", False)
@@ -2201,6 +2298,8 @@ def _policy_messages(
          "[AGY Pilot 下一条消息预测] 已开启：请在每次正式回复正文末尾，结合当前线程上下文附带 2–3 条具体可执行的下一条消息建议（编号 1/2/3，用户可直接回复数字执行）。",
          "[AGY Pilot 下一条消息预测] 已关闭：请停止在回复末尾附加下一条消息建议。"),
         (quota_on, "quota=1",
+         "[AGY Pilot 省额保缓存] 优先最低足够档。本轮选型允许时可直接升到所需档一次，不逐级试跑。其他委派仍受限。"
+         if auto_model and not config.get("desktopMainRouting") and (session or {}).get("sessionQuotaSaverOverride") is not True else
          "[AGY Pilot 省额保缓存] 已开启：优先在当前单主模型会话内按需加载 Skills（如 release-check）完成任务以吃满 Prompt Cache；避免自动派发子 Agent（规避冷启动与高倍率扣额），仅在用户显式要求或大规模独立并行任务时启用多 Agent / /swarm。",
          "[AGY Pilot 省额保缓存] 已关闭：恢复按任务规模自动路由与按需派发子 Agent（仍优先保护长上下文 Prompt Cache）。"),
         (not prefer_builtin, "builtin=0",
@@ -2264,11 +2363,9 @@ def _build_pre_invocation_notice(
         (breaker_on and not can_prompt, "🛡️ 熔断锁激活（回复「解除熔断」或在面板解锁）"),
         (plan_on, "🗺️ Plan 锁等待批准"),
         (directives.get("noAgents"), "仅主会话"),
-        # 基于 Hook 原生 modelName 字段的零 Token 缓存与档位预警
+        # 只提示实际观测到的切换，不因当前档位要求用户手调。
         (prev_model_name and model_name and model_name != prev_model_name,
          f"⚠️ 中途切模型 `{prev_model_name}` → `{model_name}`（可能重置缓存）"),
-        (mode_key == "L0" and model_name and "xhigh" in model_name.lower(),
-         "💡 L0 任务挂着 xhigh，日常可切 Medium/Orchestrator 省额"),
     )
     tags = [tag for hit, tag in candidates if hit]
     has_special_event = bool(tags)
@@ -2796,7 +2893,7 @@ def _handle_pre_invocation(
     """检测新一轮用户输入、注入零 Token 实时提示并在必要时注入最小系统约束（子 Agent 与宿主空闲通知跳过）。"""
     conv_id = payload.get("conversationId")
     transcript_path = resolve_transcript_path(payload)
-    pre_inv_hint: dict[str, Any] = load_session(conv_id, data_dir=data_dir) if (conv_id and transcript_path) else {}
+    pre_inv_hint: dict[str, Any] = load_session(conv_id, data_dir=data_dir) if conv_id else {}
     pre_inv_anchors = _session_active_tx_anchors(pre_inv_hint)
     if detect_subagent_or_swarm_worker(payload, tx_anchors=pre_inv_anchors):
         return {}
@@ -2804,7 +2901,7 @@ def _handle_pre_invocation(
     if is_host_idle_notice(user_input):
         return {}
     # 懒加载：路由正则仅新一轮用户输入时需要，避免每次工具调用都编译
-    from hooks.routing import estimate_turn_mode, parse_turn_directives  # noqa: PLC0415
+    from hooks.routing import estimate_turn_mode, model_routing_message, parse_turn_directives  # noqa: PLC0415
 
     initial_steps = payload.get("initialNumSteps")
     invocation_num = payload.get("invocationNum")
@@ -2812,13 +2909,38 @@ def _handle_pre_invocation(
     user_rows, has_system_notice_in_tail, latest_sys_step = inspect_wakeup_user_rows(
         transcript_path, tx_anchors=pre_inv_anchors
     )
+    input_hash = _hash_input(user_input)
+    if (config.get("desktopSubmitRouting") or user_input.startswith("【AGY 自动选档 · ")) and invocation_num == 0:
+        from hooks.desktop_submit import before
+
+        routed = before(payload, config, data_dir, transcript_path, user_rows, pre_inv_hint)
+        if isinstance(routed, dict):
+            return routed
+        if isinstance(routed, str):
+            # The control row occupies the native cursor, but permissions,
+            # plan checks and task instructions belong to the original prompt.
+            user_input = routed
+            user_rows = [*user_rows[:-2], (user_rows[-1][0], input_hash)]
     user_steps = [s for s, _ in user_rows]
     latest_user_step = user_steps[-1] if user_steps else None
-    input_hash = _hash_input(user_input)
     inject_steps: list[dict[str, Any]] = []
     breaker_triggered = False
+    pre_inv_need_review_tree = bool(transcript_path and _has_pending_reconcilable_blind_review(pre_inv_hint))
+    pre_inv_has_passed = bool(
+        _has_current_passed_check(pre_inv_hint)
+        or ((pre_inv_hint.get("blindReview") or {}).get("status") == "passed")
+    )
+    pre_inv_last_inv = pre_inv_hint.get("lastInvocationNum")
+    pre_inv_last_u = pre_inv_hint.get("lastUserInputStep")
+    pre_inv_likely_new_turn = bool(user_input) and (
+        input_hash != pre_inv_hint.get("lastTurnInputHash")
+        or (isinstance(invocation_num, int) and isinstance(pre_inv_last_inv, int) and invocation_num <= pre_inv_last_inv)
+        or (bool(user_steps) and type(pre_inv_last_u) is int and user_steps[-1] > pre_inv_last_u)
+    )
+    pre_inv_need_turn_tree = bool(pre_inv_has_passed and pre_inv_likely_new_turn)
+    pre_inv_guard = _worktree_guard_state(pre_inv_hint) if (pre_inv_need_review_tree or pre_inv_need_turn_tree) else None
     pre_inv_tree_raw: dict[str, Any] | None = None
-    if transcript_path and _has_pending_reconcilable_blind_review(pre_inv_hint):
+    if pre_inv_need_review_tree or pre_inv_need_turn_tree:
         pre_inv_tree_raw = _sample_worktree_unlocked(payload, pre_inv_hint, data_dir)
 
     def _mutate(session: dict[str, Any]) -> bool:
@@ -2926,10 +3048,31 @@ def _handle_pre_invocation(
         session_dirty, breaker_triggered = _reconcile_and_trip(
             session, config, transcript_path, workspace_dir=_workspace_dir_from_payload(payload)
         )
+        # 在跨回合外部工作树对齐前采样本会话自身未验脏标记（排除纯外部改盘失效态），防止误污染 /compact 延续门禁
+        prev_dirty_for_compact = bool(
+            session.get("dirtySinceLastTest")
+            or (session.get("sessionDirtySinceLastTest") and not session.get("sessionExternalOnlyDirty"))
+        )
         if pre_inv_tree_raw is not None:
-            _record_worktree_sample(session, config, pre_inv_tree_raw)
-            if verification.apply_worktree_check(session, config, pre_inv_tree_raw):
-                session_dirty = True
+            apply_for_new_turn = bool(
+                pre_inv_need_turn_tree
+                and is_new_turn
+                and (pre_inv_guard is None or _worktree_guard_state(session) == pre_inv_guard)
+            )
+            if pre_inv_need_review_tree or apply_for_new_turn:
+                _record_worktree_sample(session, config, pre_inv_tree_raw)
+                # 跨回合外部变更仅失效旧证据并同步基线，绝不将新回合误标为“本轮改源码”；
+                # 同回合唤醒且存在 turnMutatingAction 时保留基线变异检测，防止覆写基线吞掉异步改盘
+                pre_mark_dirty = (not is_new_turn) and _has_turn_mutation_context(session)
+                pre_detect_baseline = bool((not is_new_turn) and session.get("turnMutatingAction"))
+                if verification.apply_worktree_check(
+                    session,
+                    config,
+                    pre_inv_tree_raw,
+                    mark_turn_edited=pre_mark_dirty,
+                    detect_baseline_mutation=pre_detect_baseline,
+                ):
+                    session_dirty = True
         if _has_pending_reconcilable_blind_review(session):
             br_pre_changed, _ = _reconcile_pending_blind_reviews(
                 session,
@@ -2978,9 +3121,7 @@ def _handle_pre_invocation(
                     transcript_path, tx_anchors=_session_active_tx_anchors(session)
                 ).get("compactDetected")
             )
-            if is_compact_turn and (
-                session.get("dirtySinceLastTest") or session.get("sessionDirtySinceLastTest")
-            ):
+            if is_compact_turn and prev_dirty_for_compact:
                 session["compactCarryoverDirty"] = True
             advice_steps: list[int | None] = []
 
@@ -3244,7 +3385,36 @@ def _handle_pre_invocation(
                 )
 
         messages: list[str] = []
+        output_rule = ""
         overrides = session.get("turnOverrides") or {}
+        if (is_new_turn and user_input.strip() and not _nested_conversation(payload)
+                and config.get("routingMode") != "guard_only"):
+            if config.get("autoModelRouting"):
+                from hooks.routing import MAIN_ONLY_MESSAGE, effective_account_tier, task_model_message
+
+                if (conv_id and not _auto_main_only(config, session, text_only=True)
+                        and not overrides.get("isApproval") and not overrides.get("shortApproval")
+                        and not user_input.lstrip().startswith("/") and session_intent(user_input) != "continue"):
+                    turn = fingerprint(f"{conv_id}:{session['turnStartedAt']}")[:10]
+                    message, ticket = task_model_message(
+                        turn, user_input, session.get("lastModelName", ""),
+                        save_quota=_effective_quota_saver(config, session),
+                        account_tier=effective_account_tier(config),
+                    )
+                    if ticket:
+                        overrides["taskModelTurn"] = ticket
+                    else:
+                        overrides.pop("taskModelTurn", None)
+                    if message:
+                        messages.append(message)
+                else:
+                    messages.append(MAIN_ONLY_MESSAGE)
+                    if config.get("desktopMainRouting") and config.get("desktopSubmitRouting"):
+                        from hooks.routing import desktop_output_rule
+
+                        output_rule = desktop_output_rule(user_input)
+            elif not config.get("subagentModelRouting"):
+                messages.append(model_routing_message(main_only=_auto_main_only(config, session)))
         ro_active = bool(overrides.get("readOnlyOnly"))
         breaker_mode = _breaker_mode(config)
         breaker_active = bool(session.get("circuitBreakerTripped") and breaker_mode != "off")
@@ -3284,12 +3454,19 @@ def _handle_pre_invocation(
                 messages.append(plan_msg)
 
         policy_key, policy_msgs = _policy_messages(config, session)
+        if output_rule or (not is_new_turn and str(session.get("lastInjectedPolicyKey")).endswith("|strict-output")):
+            # Suppress conflicting presentation defaults for this turn only.
+            policy_key += "|strict-output"
+            policy_msgs = [m for m in policy_msgs if not m.startswith(
+                ("[AGY Pilot 徽章策略]", "[AGY Pilot 下一条消息预测]"))]
         if policy_key != session.get("lastInjectedPolicyKey"):
             session["lastInjectedPolicyKey"] = policy_key
             session_dirty = True
             if policy_msgs:
                 messages.extend(policy_msgs)
 
+        if output_rule:
+            messages.append(output_rule)
         if _record_turn_tokens(session, config, payload):
             session_dirty = True
         if messages:
@@ -3333,6 +3510,18 @@ def _handle_pre_tool_use(
         int(session.get("editFailCycles") or 0),
     )
 
+    def with_child_model(result: dict[str, Any]) -> dict[str, Any]:
+        if (tool_name == "invoke_subagent" and result["decision"] in ("allow", "ask")
+                and config.get("subagentModelRouting") and not config.get("autoModelRouting")
+                and config.get("routingMode") != "guard_only" and not overrides.get("keepModel")
+                and not overrides.get("noAgents") and not is_subagent and not _nested_conversation(payload)):
+            from hooks.routing import effective_account_tier, subagent_model_override
+
+            patch = subagent_model_override(args, account_tier=effective_account_tier(config))
+            if patch:
+                result["overwrite"] = patch
+        return result
+
     def decide(decision: str, reason: str) -> dict[str, Any]:
         if decision == "deny" and tool_name == "run_command" and tool_call_id and not is_subagent:
             key = fingerprint(tool_call_id)
@@ -3372,7 +3561,7 @@ def _handle_pre_tool_use(
 
             update_session(conv_id, _bump_confirm, data_dir=data_dir)
         append_audit("PreToolUse", decision, reason, conv_id, tool_name, data_dir)
-        return {"decision": decision, "reason": reason}
+        return with_child_model({"decision": decision, "reason": reason})
 
     def breaker_ask(target: str, extras: list[str]) -> dict[str, Any]:
         extra_hint = f"（注意：{'；'.join(extras)}）" if extras else ""
@@ -3482,7 +3671,33 @@ def _handle_pre_tool_use(
                 "（常用跨仓目录建议加入 Antigravity Multi-folder Project）。"
             ))
 
-    if not is_subagent and tool_name in SUBAGENT_DISPATCH_TOOLS:
+    task_model_claimed = False
+    if tool_name == "invoke_subagent":
+        from hooks.routing import AUTO_EXECUTORS, AUTO_ROLE_PREFIX, TASK_AGENT_NAMES  # noqa: PLC0415
+
+        role = str(args.get("Role") or args.get("role") or "").strip().strip('"').lower()
+        name = str(args.get("TypeName") or args.get("typeName") or "").strip().strip('"')
+        if name in TASK_AGENT_NAMES or (role.startswith(AUTO_ROLE_PREFIX) and role.count("/") >= 2):
+            if (is_subagent or _nested_conversation(payload) or not conv_id
+                    or not _claim_task_model(config, conv_id, args, data_dir)):
+                return decide("deny", "[AGY Pilot] 本轮自动执行不可用或已发起。不要重派，核对已有结果后在主会话继续。")
+            task_model_claimed = True
+        elif role.startswith(AUTO_ROLE_PREFIX):
+            # Recheck at dispatch. Policy may have changed since PreInvocation.
+            # A matching tag never grants permission or bypasses other guards.
+            profile = AUTO_EXECUTORS.get(name)
+            if (is_subagent or _nested_conversation(payload) or _auto_main_only(config, session) or not profile
+                    or role[len(AUTO_ROLE_PREFIX):] not in profile[1]):
+                return decide("deny", "[AGY Pilot] 本次自动选型不可委派。请在主会话继续，保留原限制，不要重派或询问选型。")
+
+    if not is_subagent and tool_name == "swarm" and is_swarm_destructive(args):
+        if read_only or plan_locked:
+            return decide(
+                "ask",
+                "[AGY Pilot Swarm 守卫] 当前处于只读或未批计划锁状态，swarm kill 会永久删除 worker 及其独立工作区，请确认是否继续。",
+            )
+
+    if not is_subagent and (tool_name in SUBAGENT_DISPATCH_TOOLS or (tool_name == "swarm" and is_swarm_dispatch(args))):
         if overrides.get("noAgents"):
             return decide("deny", "[AGY Pilot] 本轮用户已明确禁用多 Agent。")
         sub_type, purpose, pre_role, _, task_fp = _parse_subagent_dispatch_meta(tool_name, args)
@@ -3617,7 +3832,7 @@ def _handle_pre_tool_use(
             )
 
         # 3.5 省额保缓存模式下对自动派发子 Agent / 工作流执行确定性确认门禁（同一已授权范围不重复请求）
-        if _effective_quota_saver(config, session):
+        if not task_model_claimed and _effective_quota_saver(config, session):
             scope_key = _delegation_scope_key(session, tool_name, sub_type, purpose)
             authorized = session.get("authorizedDelegationScopes") or []
             if scope_key not in authorized:
@@ -3798,7 +4013,7 @@ def _handle_pre_tool_use(
     # 4. 未命中拦截规则时的精确放行：出沙箱提权命令交由宿主审批("ask")，其余安全操作明确放行("allow")
     if tool_name == "run_command" and bypass_sandbox:
         return {"decision": "ask"}
-    return {"decision": "allow"}
+    return with_child_model({"decision": "allow"})
 
 
 def _apply_post_subagent_dispatch(
@@ -3975,7 +4190,13 @@ def _apply_post_subagent_dispatch(
                         session["postPlanReviewDone"] = False
                     if post_review_tree_raw is not None:
                         _record_worktree_sample(session, config, post_review_tree_raw)
-                        verification.apply_worktree_check(session, config, post_review_tree_raw)
+                        verification.apply_worktree_check(
+                            session,
+                            config,
+                            post_review_tree_raw,
+                            mark_turn_edited=_has_turn_mutation_context(session),
+                            detect_baseline_mutation=bool(session.get("turnMutatingAction")),
+                        )
                     _reconcile_pending_blind_reviews(
                         session,
                         config,
@@ -4307,6 +4528,7 @@ def _apply_post_file_write(
     transcript_path: Path | None,
     weakening_audit: dict[str, Any] | None,
     overrides: dict[str, Any],
+    payload: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
     """在 PostToolUse 锁内处理写文件后的源码版本推进、步号水位登记与反削弱断言审计。"""
     changed = False
@@ -4315,12 +4537,25 @@ def _apply_post_file_write(
     fw_tx_anchors = _session_active_tx_anchors(session)
     edited = list(session.get("editedSourceFiles") or [])
     sess_edited = list(session.get("sessionEditedFiles") or [])
+    raw_ws = (payload or {}).get("workspacePaths")
+    cwd_val = (payload or {}).get("cwd")
+    ws_paths = raw_ws if isinstance(raw_ws, list) else ([cwd_val] if isinstance(cwd_val, str) and cwd_val else [])
+    art_val = (payload or {}).get("artifactDirectoryPath")
+    art_str = art_val if isinstance(art_val, str) else None
+    cwd_str = cwd_val if isinstance(cwd_val, str) else None
+
+    def _is_project_source(path_str: str) -> bool:
+        return is_source_file(path_str) and not is_artifact_only_path(path_str, ws_paths, art_str, cwd=cwd_str)
+
     paths = extract_file_paths(args)
     for p in paths:
+        if is_artifact_only_path(p, ws_paths, art_str, cwd=cwd_str):
+            continue
         rel_input = is_release_input_file(p)
         if rel_input and verification.record_release_input_change(session, rel_input):
             changed = True
-    if any(is_source_file(p) for p in paths):
+    has_project_source = any(_is_project_source(p) for p in paths)
+    if has_project_source:
         verification.edited(session, config)
         # 记录本次修改的步号水位：此前启动的后台任务不得为新版本作证。
         # 除已落盘步号外，还纳入待对账队列中已知的调用步号（其日志可能尚未落盘）
@@ -4350,14 +4585,14 @@ def _apply_post_file_write(
         edit_steps = session["turnEditSteps"] = {}
     if step_int is not None:
         edit_step: int | None = step_int
-    else:
-        # 无显式 stepIdx 时记录会话内单调递增的编辑序号，回溯重置时按真实发生顺序（而非推算步号）判定归属
+    elif has_project_source:
+        # 无显式 stepIdx 时仅在确有项目源码修改时递增编辑序号，避免仅写文档或 Artifact 污染 editSeq
         session["editSeq"] = int(session.get("editSeq") or 0) + 1
         edit_order = session.get("turnEditOrder")
         if not isinstance(edit_order, dict):
             edit_order = session["turnEditOrder"] = {}
         for p in paths:
-            if is_source_file(p):
+            if _is_project_source(p):
                 edit_order[p if safe_path(p) else "__hidden__"] = session["editSeq"]
         if len(edit_order) > 64:
             session["turnEditOrder"] = dict(sorted(edit_order.items(), key=lambda kv: kv[1])[-64:])
@@ -4374,8 +4609,10 @@ def _apply_post_file_write(
             ) if type(s) is int
         ]
         edit_step = (max(step_bases) + 1) if step_bases else None
+    else:
+        edit_step = None
     for p in paths:
-        if is_source_file(p):
+        if _is_project_source(p):
             if p not in edited:
                 edited.append(p)
             # 会话级累计触达文件（跨轮保留，供交接卡使用）
@@ -4389,6 +4626,7 @@ def _apply_post_file_write(
                     edit_steps[step_key] = edit_step
             session["dirtySinceLastTest"] = True
             session["sessionDirtySinceLastTest"] = True
+            session["sessionExternalOnlyDirty"] = False
             changed = True
     if len(edit_steps) > 64:
         session["turnEditSteps"] = dict(
@@ -4591,6 +4829,20 @@ def _handle_post_tool_use(
     host_status = results.host_status(payload)
     in_progress = host_status in results.IN_PROGRESS and not error
     if in_progress and tool_name != "run_command":
+        # 后台/进行中的可写子代理提前返回时也须记录 turnMutatingAction，确保 Stop 能复核其磁盘写入
+        is_swarm_add_ip = tool_name == "swarm" and is_swarm_dispatch(args)
+        if tool_name in SUBAGENT_DISPATCH_TOOLS or is_swarm_add_ip:
+            sub_type_ip, _, _, _, _ = _parse_subagent_dispatch_meta(tool_name, args)
+            if tool_name == "run_workflow" or is_swarm_add_ip or (
+                tool_name == "invoke_subagent" and sub_type_ip not in _NON_MUTATING_SUBAGENT_TYPES
+            ):
+                def _mark_ip_mutating(s: dict[str, Any]) -> bool:
+                    if s.get("turnMutatingAction"):
+                        return False
+                    s["turnMutatingAction"] = True
+                    return True
+
+                update_session(conv_id, _mark_ip_mutating, data_dir=data_dir)
         return {}
     raw_payload_error = bool(str(payload.get("error") or "").strip())
     raw_payload_code = payload.get("exitCode", payload.get("exit_code"))
@@ -4617,10 +4869,21 @@ def _handle_post_tool_use(
 
     weakening_audit: dict[str, Any] | None = None
     if tool_name in FILE_WRITE_TOOLS and not error:
-        # 懒加载：断言审计依赖 ast/textwrap，仅写文件时需要
-        from hooks.test_audit import detect_test_assertion_weakening  # noqa: PLC0415
+        raw_ws_w = payload.get("workspacePaths")
+        cwd_w = payload.get("cwd")
+        ws_paths_w = raw_ws_w if isinstance(raw_ws_w, list) else ([cwd_w] if isinstance(cwd_w, str) and cwd_w else [])
+        art_w = payload.get("artifactDirectoryPath")
+        art_str_w = art_w if isinstance(art_w, str) else None
+        cwd_str_w = cwd_w if isinstance(cwd_w, str) else None
+        write_paths_w = extract_file_paths(args)
+        only_artifact_write = bool(write_paths_w) and all(
+            is_artifact_only_path(p, ws_paths_w, art_str_w, cwd=cwd_str_w) for p in write_paths_w
+        )
+        if not only_artifact_write:
+            # 懒加载：断言审计依赖 ast/textwrap，仅项目文件写入时需要
+            from hooks.test_audit import detect_test_assertion_weakening  # noqa: PLC0415
 
-        weakening_audit = detect_test_assertion_weakening(tool_name, args)
+            weakening_audit = detect_test_assertion_weakening(tool_name, args)
 
     breaker_mode = _breaker_mode(config)
     breaker_triggered = False
@@ -5370,7 +5633,7 @@ def _handle_post_tool_use(
             changed = True
         if is_not_exec:
             verification.drop_pending_call(session, eff_call_id, eff_event_key)
-            if tool_name in SUBAGENT_DISPATCH_TOOLS:
+            if tool_name in SUBAGENT_DISPATCH_TOOLS or (tool_name == "swarm" and is_swarm_dispatch(args)):
                 # 用户拒绝/取消子代理派发时同步清理待核销起点与待授权作用域，绝不残留待许可记录或破坏既有 passed 复核
                 raw_sub_type_ne, raw_purpose_ne, raw_role_ne, _, raw_task_fp_ne = _parse_subagent_dispatch_meta(tool_name, args)
                 ne_call_key, popped_start, _ = _pop_pending_blind_review_start(
@@ -5467,6 +5730,8 @@ def _handle_post_tool_use(
                 session["pendingBreakerUnlockCallIds"].remove(eff_call_id)
             return changed
         if in_progress or defer_unverified_pass:
+            if tool_name == "run_command" and not post_is_check and not is_readonly_shell_command(cmd_text):
+                session["turnMutatingAction"] = True
             results.finish_command(
                 session,
                 config,
@@ -5560,13 +5825,21 @@ def _handle_post_tool_use(
         if rejected_breaker_ask:
             return changed
 
-        if tool_name in FILE_WRITE_TOOLS or tool_name == "run_command" or tool_name == "invoke_subagent":
+        is_swarm_add_post = tool_name == "swarm" and is_swarm_dispatch(args)
+        is_swarm_kill_post = tool_name == "swarm" and is_swarm_destructive(args)
+        if (
+            tool_name in FILE_WRITE_TOOLS
+            or tool_name == "run_command"
+            or tool_name == "invoke_subagent"
+            or is_swarm_add_post
+            or is_swarm_kill_post
+        ):
             _set_session_advice_phase(session, "running")
             session["totalActionCount"] = int(session.get("totalActionCount") or 0) + 1
             _bump_runtime_metric(session, config, "toolCalls")
             changed = True
 
-        if tool_name in SUBAGENT_DISPATCH_TOOLS:
+        if tool_name in SUBAGENT_DISPATCH_TOOLS or is_swarm_add_post:
             if _apply_post_subagent_dispatch(
                 session,
                 config,
@@ -5592,6 +5865,7 @@ def _handle_post_tool_use(
                 transcript_path=(transcript_path if _out_tx_path is not None else None),
                 weakening_audit=weakening_audit,
                 overrides=overrides,
+                payload=payload,
             )
             if fw_changed:
                 changed = True
@@ -5719,11 +5993,29 @@ def _handle_post_tool_use(
                 breaker_triggered = True
                 changed = True
 
-        # 终端非只读命令或子任务返回后，若当前仍有已通过检查，则排程锁外复核工作树以提前失效
-        if (
-            (tool_name == "run_command" and not post_is_check and not is_readonly_shell_command(cmd_text))
-            or tool_name == "invoke_subagent"
-        ) and _has_current_passed_check(session):
+        is_mutating_cmd = bool(
+            tool_name == "run_command" and not post_is_check and not is_readonly_shell_command(cmd_text)
+        )
+        is_mutating_subagent = False
+        if tool_name in SUBAGENT_DISPATCH_TOOLS or is_swarm_add_post or is_swarm_kill_post:
+            sub_type_post, _, _, _, _ = _parse_subagent_dispatch_meta(tool_name, args)
+            is_mutating_subagent = (
+                tool_name == "run_workflow"
+                or is_swarm_add_post
+                or is_swarm_kill_post
+                or (tool_name == "invoke_subagent" and sub_type_post not in _NON_MUTATING_SUBAGENT_TYPES)
+            )
+        if is_mutating_cmd or is_mutating_subagent:
+            session["turnMutatingAction"] = True
+            changed = True
+
+        # 终端非只读命令或可写子任务返回后，若当前仍有已通过检查、已通过盲审或已建立工作树基线，
+        # 则排程锁外复核工作树以检测本次写入造成的源码变更
+        if (is_mutating_cmd or is_mutating_subagent) and (
+            _has_current_passed_check(session)
+            or ((session.get("blindReview") or {}).get("status") == "passed")
+            or verification.has_worktree_baseline(session)
+        ):
             need_after_tree_check = True
             after_check_guard = _worktree_guard_state(session)
 
@@ -5737,7 +6029,13 @@ def _handle_post_tool_use(
             # 写回前核对会话版本、调用序号与当前 passed 快照，防止慢扫描/并发同序回调覆盖新状态
             if after_check_guard is None or _worktree_guard_state(current) != after_check_guard:
                 return False
-            return verification.apply_worktree_check(current, config, after_tree)
+            return verification.apply_worktree_check(
+                current,
+                config,
+                after_tree,
+                mark_turn_edited=True,
+                detect_baseline_mutation=True,
+            )
 
         update_session(conv_id, _apply_after_tree, data_dir=data_dir)
     if breaker_unlocked:
@@ -5995,6 +6293,7 @@ def _handle_stop(
                     and (session.get("dirtySinceLastTest") or session.get("compactCarryoverDirty"))
                 )
             )
+            route_closed = matches_stop_turn and overrides.pop("taskModelTurn", None) is not None
             phase_changed = matches_stop_turn and _set_session_advice_phase(
                 session, "idle" if normal_stop and not still_blocked else "blocked"
             )
@@ -6003,26 +6302,45 @@ def _handle_stop(
                 session["turnPendingConfirm"] = False
                 session["turnPendingMarks"] = []
                 return True
-            return reconciled or attached or phase_changed
+            return reconciled or attached or phase_changed or route_closed
 
         # 最终复用通过记录前按工作树摘要核对实际文件：
         # 若采样期间或本次延迟补证改变了 revision / checkSeq / worktree / 当前 passed 快照（含同序写回），
         # 绝不拿旧采样覆盖回写；若仍有当前 passed 项则落盘补证后锁外重采，耗尽重试保守标 unstable。
         cur_stop_guard = _worktree_guard_state(session)
+        stop_mark_turn_edited = _has_turn_mutation_context(session)
+        stop_detect_baseline = bool(session.get("turnMutatingAction"))
         stop_tree_for_review: dict[str, Any] | None = None
         if cur_stop_guard != stop_hint_guard:
-            if _has_current_passed_check(session) or _has_pending_reconcilable_blind_review(session):
+            if (
+                _has_current_passed_check(session)
+                or _has_pending_reconcilable_blind_review(session)
+                or ((session.get("blindReview") or {}).get("status") == "passed")
+                or (stop_detect_baseline and verification.has_worktree_baseline(session))
+            ):
                 if attempt + 1 < max_stop_tree_attempts:
                     retry_stop_tree = True
                     return reconciled
                 if verification.apply_worktree_check(
-                    session, config, {"status": "unstable", "reason": "concurrent_change"}
+                    session,
+                    config,
+                    {"status": "unstable", "reason": "concurrent_change"},
+                    mark_turn_edited=stop_mark_turn_edited,
+                    detect_baseline_mutation=stop_detect_baseline,
+                    fail_closed_on_unverified=True,
                 ):
                     reconciled = True
                 stop_tree_for_review = {"status": "unstable", "reason": "concurrent_change"}
         elif stop_needs_tree:
             _record_worktree_sample(session, config, stop_tree_raw)
-            if verification.apply_worktree_check(session, config, stop_tree_raw):
+            if verification.apply_worktree_check(
+                session,
+                config,
+                stop_tree_raw,
+                mark_turn_edited=stop_mark_turn_edited,
+                detect_baseline_mutation=stop_detect_baseline,
+                fail_closed_on_unverified=True,
+            ):
                 reconciled = True
             stop_tree_for_review = stop_tree_raw
 
@@ -6317,6 +6635,7 @@ def _handle_stop(
             or _has_current_passed_check(stop_hint)
             or _has_pending_reconcilable_blind_review(stop_hint)
             or ((stop_hint.get("blindReview") or {}).get("status") == "passed")
+            or (bool(stop_hint.get("turnMutatingAction")) and verification.has_worktree_baseline(stop_hint))
         )
         stop_tree_raw = (
             _sample_worktree_unlocked(payload, stop_hint, data_dir)

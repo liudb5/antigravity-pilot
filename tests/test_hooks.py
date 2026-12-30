@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 import json
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hooks.config import load_config, resolve_data_dir, save_config
+from hooks import desktop_router as dr
 from hooks.engine import process_hook_event, session_intent
 from hooks.guards import is_protected_guard_config_path, is_sensitive_path, is_source_file
 from hooks.routing import parse_turn_directives
@@ -421,7 +424,9 @@ class TestHooksEngine(unittest.TestCase):
             data_dir=self.data_dir,
         )
         pre_steps = pre1.get("injectSteps") or []
-        self.assertEqual(len(pre_steps), 1)
+        self.assertEqual(len(pre_steps), 2)
+        self.assertIn("本轮自动选型", pre_steps[1]["systemMessage"]["systemMessage"])
+        self.assertNotIn("metadata", pre_steps[1]["systemMessage"])
         self.assertEqual(pre_steps[0]["systemMessage"]["systemMessage"], "")
         md = pre_steps[0]["systemMessage"]["metadata"]["user_markdown"]
         self.assertIn("🧩 [AGY Pilot · L3 多Agent]", md)
@@ -448,7 +453,10 @@ class TestHooksEngine(unittest.TestCase):
             },
             data_dir=self.data_dir,
         )
-        self.assertEqual(pre_quiet, {})
+        quiet_steps = pre_quiet["injectSteps"]
+        self.assertEqual(len(quiet_steps), 1)
+        self.assertNotIn("metadata", quiet_steps[0]["systemMessage"])
+        self.assertIn("本轮自动选型", quiet_steps[0]["systemMessage"]["systemMessage"])
 
         pre_event = process_hook_event(
             {
@@ -2115,9 +2123,9 @@ class TestHooksEngine(unittest.TestCase):
         self.assertTrue(any("熔断中" in m for m in sys_msgs_5))
 
     def test_pre_invocation_model_name_xhigh_and_switch_warnings(self) -> None:
-        """验证 Hook 原生 modelName 字段在 L0 挂 xhigh 与会话中途切模型时输出零 Token 预警。"""
+        """高档位的简单问题不提示手调，实际切换仍报告缓存风险。"""
         conv = "c-model-warn"
-        # 1. L0 简单提问挂 xhigh -> 零 Token user_markdown 提醒可降档
+        # 1. L0 简单提问挂 xhigh，保持用户的默认设置
         r1 = process_hook_event(
             {
                 "hookEventName": "PreInvocation",
@@ -2134,8 +2142,9 @@ class TestHooksEngine(unittest.TestCase):
             for s in r1.get("injectSteps", [])
             if s.get("systemMessage", {}).get("metadata", {}).get("user_markdown")
         ]
-        self.assertEqual(len(md_1), 1)
-        self.assertIn("xhigh", md_1[0])
+        self.assertEqual(md_1, [])
+        self.assertIn("本轮自动选型限主会话", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(load_session(conv, data_dir=self.data_dir)["lastModelName"], "gemini-4-neon-xhigh")
 
         # 2. 同回合内中途切换模型 -> 零 Token 缓存重置预警
         r2 = process_hook_event(
@@ -3126,6 +3135,704 @@ class TestHooksEngine(unittest.TestCase):
         self.assertEqual(v_no_params["decision"], "keep_default")
 
 
+class TestDesktopMainLevel(unittest.TestCase):
+    def test_classifies_all_four_levels(self):
+        cases = (
+            ("把 18 分钟换算为秒", "low"),
+            ("写一个 Python 去重函数，处理空列表等边界，保留输入顺序，只回复代码。", "medium"),
+            ("两个线程以相反顺序获取同一组锁，定位死锁根因并给出最小修复。", "high"),
+            ("网络分区下能否同时保证本地下单和库存一致性？给出最短反例。", "xhigh"),
+            ("把下面这句话翻译成英文：请给出网络分区下一致性的最短反例。", "low"),
+        )
+        for prompt, level in cases:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(dr.choose_level(prompt), level)
+
+    def test_leaves_the_current_model_for_control_inputs(self):
+        for prompt in ("", " \n ", "/compact", "保持当前模型", "继续"):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(dr.choose_level(prompt))
+
+
+class TestDesktopConversationRouting(unittest.TestCase):
+    project = {"role": "AXPopUpButton", "label": "选择项目，当前：agy-pilot", "in_web_content": True}
+    title = {"role": "AXButton", "label": "对话：示例标题", "in_web_content": True}
+    conversion = "把 2.5 小时换算为分钟"
+    function = "编写一个 Python 合并函数，处理空值与重叠区间，保留输入顺序。"
+    diagnosis = "根据两个线程相反的锁顺序定位并发死锁根因，说明最小修复。"
+    proof = "证明网络分区下双写无法同时保证库存一致性和订单恰好一次，给出反例。"
+
+    def test_conversation_distinguishes_project_and_chat_titles(self):
+        new = dr.conversation([self.project])
+        current = dr.conversation([self.title])
+        other = dr.conversation([dict(self.title, label="对话：另一个标题")])
+        self.assertIsInstance(new, tuple)
+        self.assertIsInstance(current, tuple)
+        self.assertEqual(new[0], "new")
+        self.assertEqual(current[0], "existing")
+        self.assertEqual(other[0], "existing")
+        self.assertNotEqual(current, other)
+
+    def test_conversation_rejects_missing_ambiguous_or_mismatched_markers(self):
+        for items in (
+            [],
+            [self.project, self.title],
+            [self.project, self.project.copy()],
+            [self.title, self.title.copy()],
+            [dict(self.project, in_web_content=False), dict(self.title, in_web_content=False)],
+            [dict(self.project, role="AXButton"), dict(self.title, role="AXPopUpButton")],
+        ):
+            with self.subTest(items=items):
+                self.assertIsNone(dr.conversation(items))
+
+    def test_new_conversation_routes_to_all_four_levels(self):
+        context = dr.conversation([self.project])
+        for prompt, model, expected in (
+            (self.conversion, "Gemini Helium 极高", "low"),
+            (self.function, "Gemini Hydrogen 低", "medium"),
+            (self.diagnosis, "Gemini Hydrogen 中", "high"),
+            (self.proof, "Gemini Hydrogen 中", "xhigh"),
+        ):
+            with self.subTest(prompt=prompt, model=model):
+                self.assertEqual(dr.route_level(prompt, model, context), expected)
+
+    def test_existing_conversation_preserves_related_context_and_routes_independent_tasks(self):
+        context = dr.conversation([self.title])
+        for prompt, model, expected in (
+            (self.conversion, "Gemini Helium 极高", "low"),
+            ("把上面的结果换算为分钟", "Gemini Helium 极高", None),
+            ("分析一下这个方案。", "Gemini Hydrogen 低", None),
+            (self.function, "Gemini Hydrogen 低", "medium"),
+            (self.function, "Gemini Hydrogen 高", "medium"),
+            ("继续修改上面的函数，处理空值与重叠区间，保留输入顺序。", "Gemini Hydrogen 高", None),
+            (self.diagnosis, "Gemini Hydrogen 低", "high"),
+            (self.proof, "Gemini Hydrogen 低", "xhigh"),
+            ("请定位并发死锁根因，给最小修复，限 220 字。", "Gemini Hydrogen 中", "high"),
+            ("请用一句话解释这个术语，限 100 字。", "Gemini Hydrogen 中", None),
+            (self.diagnosis, "Gemini Hydrogen 中", "high"),
+            ("定位死锁根因，修改代码实施最小修复并运行回归测试，限 200 字。", "Gemini Hydrogen 中", "high"),
+            (self.proof, "Gemini Hydrogen 中", "xhigh"),
+        ):
+            with self.subTest(prompt=prompt, model=model):
+                self.assertEqual(dr.route_level(prompt, model, context), expected)
+
+    def test_unknown_inputs_and_same_level_preserve_the_current_model(self):
+        for marker in (self.project, self.title):
+            context = dr.conversation([marker])
+            for prompt, model in (
+                (self.function, "Gemini Hydrogen 中"),
+                (self.function, "Unknown Model"),
+                ("保持当前模型。" + self.proof, "Gemini Hydrogen 低"),
+            ):
+                with self.subTest(marker=marker, prompt=prompt, model=model):
+                    self.assertIsNone(dr.route_level(prompt, model, context))
+        self.assertIsNone(dr.route_level(self.proof, "Gemini Hydrogen 低", None))
+
+
+class TestDesktopMainHookPolicy(unittest.TestCase):
+    prompt = "网络分区下能否同时保证本地下单和库存一致性？给出最短反例。"
+    conversation = "desktop-main-router"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data_dir = Path(temp.name) / "data"
+        save_config(
+            {"hookNoticeMode": "off", "autoModelRouting": True, "quotaSaverMode": True},
+            data_dir=self.data_dir,
+        )
+
+    def event(self, name, **payload):
+        return process_hook_event(
+            {"hookEventName": name, "conversationId": self.conversation, **payload},
+            data_dir=self.data_dir,
+        )
+
+    def invocation_policy(self):
+        result = self.event("PreInvocation", lastUserInput=self.prompt)
+        return "\n".join(step["systemMessage"]["systemMessage"] for step in result.get("injectSteps", []))
+
+    def test_desktop_routing_disables_automatic_delegation_tickets(self):
+        save_config({"desktopMainRouting": True}, data_dir=self.data_dir)
+        policy = self.invocation_policy()
+        self.assertNotIn("TypeName=", policy)
+        self.assertNotIn("pilot-deep", policy)
+        self.assertNotIn("pilot-auto/", policy)
+        state = load_session(self.conversation, data_dir=self.data_dir)
+        self.assertNotIn("taskModelTurn", state["turnOverrides"])
+
+    def test_strict_output_has_a_specific_turn_budget(self):
+        save_config({"desktopMainRouting": True, "desktopSubmitRouting": True}, data_dir=self.data_dir)
+        self.prompt = "说明死锁的根因及最小修复，限 220 字。"
+        policy = self.invocation_policy()
+        self.assertIn("220", policy)
+        self.assertIn("信心指数", policy)
+        self.assertIn("标点", policy)
+        self.assertNotIn("pilot-auto/", policy)
+        self.assertNotIn("死锁的根因", policy)
+
+    def test_only_code_suppresses_prose_and_prior_turn_constraints(self):
+        save_config({"desktopMainRouting": True, "desktopSubmitRouting": True}, data_dir=self.data_dir)
+        self.prompt = "写一个函数，仅在回复中给出代码，不运行。"
+        code = self.invocation_policy()
+        self.assertIn("仅输出代码", code)
+        self.assertIn("信心指数", code)
+        self.prompt = "解释一下“只回复代码，限 220 字”这句要求的意思。"
+        self.conversation += "-quoted"
+        quoted = self.invocation_policy()
+        self.assertNotIn("仅输出代码", quoted)
+        self.assertNotIn("220", quoted)
+        self.prompt = "只回复数字和单位。"
+        self.conversation += "-value"
+        value = self.invocation_policy()
+        self.assertIn("数字和单位", value)
+        self.assertNotIn("仅输出代码", value)
+
+    def test_switching_to_desktop_routing_rejects_an_issued_ticket(self):
+        policy = self.invocation_policy()
+        ticket = re.search(r"TypeName=pilot-deep, Model=([^,\n]+), Role=(pilot-auto/\w+/[a-f0-9]+)", policy)
+        self.assertIsNotNone(ticket, policy)
+        call = {"name": "invoke_subagent", "args": {
+            "TypeName": "pilot-deep", "Model": ticket[1], "Role": ticket[2], "Prompt": self.prompt,
+        }}
+
+        save_config({"desktopMainRouting": True}, data_dir=self.data_dir)
+        self.assertEqual(self.event("PreToolUse", toolCall=call)["decision"], "deny")
+
+    def test_desktop_routing_defaults_off_and_workspace_cannot_enable_it(self):
+        self.assertIs(load_config(data_dir=self.data_dir)["desktopMainRouting"], False)
+        workspace = self.data_dir.parent / "workspace"
+        workspace_config = workspace / ".agents" / "agy-pilot.json"
+        workspace_config.parent.mkdir(parents=True)
+        workspace_config.write_text('{"desktopMainRouting":true,"quotaSaverMode":false}', encoding="utf-8")
+        config = load_config([str(workspace)], data_dir=self.data_dir)
+        self.assertIs(config["quotaSaverMode"], False)
+        self.assertIs(config["desktopMainRouting"], False)
+
+
+class TestDesktopPicker(unittest.TestCase):
+    def setUp(self):
+        self.target = {"pid": 101, "window_id": 4}
+        self.form = [
+            self.element("AXTextArea", "消息输入框", "box", value="写一个函数"),
+            self.element("AXPopUpButton", dr.PICKER + "Gemini Hydrogen 低", "picker"),
+            self.element("AXButton", "发送消息", "send"),
+            self.element("AXPopUpButton", "选择项目，当前：agy-pilot", "project"),
+        ]
+        self.family = self.element("AXMenuItem", "Gemini Helium 中 新", "helium")
+        self.submenu = [
+            self.element("AXMenu", "Gemini Helium 中 新", "menu", element_index=42),
+            self.element("AXStaticText", "思考力度", "heading"),
+            self.element("AXMenuItem", "极高", "xhigh", parent_index=42),
+        ]
+        self.final = [self.form[0], dict(self.form[1], label=dr.PICKER + "Gemini Helium 极高"), *self.form[2:]]
+        self.actions = []
+
+    @staticmethod
+    def element(role, label, token, **args):
+        return dict(in_web_content=True, role=role, label=label, element_token=token, **args)
+
+    def drive(self, responses, live=lambda: True):
+        timeline = iter(responses)
+
+        def driver(tool, **kw):
+            self.assertEqual(kw["pid"], self.target["pid"])
+            self.assertEqual(kw["window_id"], self.target["window_id"])
+            rows = next(timeline)
+            state = dict(self.target, app_name="Antigravity", elements=rows)
+            if tool == "get_window_state":
+                return state
+            self.assertEqual(tool, "run_steps")
+            for step in kw["steps"]:
+                args = step["args"]
+                self.actions.append((step["tool"], args["element_token"], args.get("key")))
+                self.assertNotIn(args["element_token"], ("send", "box"))
+                self.assertNotIn("text", args)
+            return {"observation": {"state": state}}
+
+        with patch.object(dr, "driver", driver), patch.object(dr.time, "sleep"):
+            return dr.switch(self.target, self.form, "xhigh", live)
+
+    def test_wait_for_menu_then_confirm_actual_value(self):
+        rows = [self.form + [self.family], self.form, self.form + self.submenu, self.final]
+        self.assertTrue(self.drive(rows))
+        self.assertEqual(self.actions, [("click", "picker", None), ("press_key", "helium", "right"),
+                                       ("press_key", "xhigh", "space")])
+        self.assertFalse(self.drive([*rows[:3], self.form, self.form]))
+
+    def test_changed_or_submitted_draft_cancels_choice(self):
+        changed = [dict(self.form[0], value="另一条"), *self.form[1:], self.family]
+        for rows in (changed, [], self.form[1:]):
+            self.actions.clear()
+            self.assertFalse(self.drive([rows, self.form, self.form, self.form, self.form]))
+            self.assertEqual(self.actions, [("click", "picker", None)])
+
+    def test_switching_to_another_conversation_with_the_same_draft_cancels_choice(self):
+        self.form[-1] = self.element("AXButton", "对话：示例标题", "title")
+        other = dict(self.form[-1], label="对话：另一个标题")
+        other_form = [*self.form[:-1], other]
+        self.assertFalse(self.drive([
+            self.form + [self.family],
+            other_form + self.submenu,
+            other_form,
+        ]))
+        self.assertEqual(self.actions, [("click", "picker", None), ("press_key", "helium", "right")])
+
+    def test_wrong_parent_or_stale_window_cannot_select(self):
+        self.submenu[-1]["parent_index"] = 43
+        self.assertFalse(self.drive([self.form + [self.family], self.form + self.submenu, self.form]))
+        self.assertNotIn(("press_key", "xhigh", "space"), self.actions)
+        for patch_values in ({"pid": 9}, {"window_id": 6}, {"app_name": "Antigravity IDE"}, {"truncated": True}):
+            st = dict(self.target, app_name="Antigravity", elements=self.form)
+            self.assertEqual(dr.controls({**st, **patch_values}, self.target), [])
+
+    def test_only_own_interrupted_menu_resumes_after_fresh_draft_check(self):
+        visible = self.form + [self.element("AXGroup", dr.PICKER + "Gemini Hydrogen 低", "open")]
+        fresh = visible + self.submenu
+        def state(rows):
+            return dict(self.target, app_name="Antigravity", elements=rows)
+
+        with patch.object(dr, "driver") as driver:
+            self.assertFalse(dr.switch(self.target, visible, "xhigh", lambda: True))
+            driver.assert_not_called()
+            driver.return_value = state([dict(visible[0], value="草稿变了"), *fresh[1:]])
+            self.assertFalse(dr.switch(self.target, visible, "xhigh", lambda: True, resume=True))
+            self.assertEqual(driver.call_count, 1)
+            driver.reset_mock()
+            driver.side_effect = [state(fresh), {"observation": {"state": state(self.final)}}]
+            self.assertTrue(dr.switch(self.target, visible, "xhigh", lambda: True, resume=True))
+            self.assertEqual(driver.call_count, 2)
+            action = driver.call_args[1]["steps"][0]
+            self.assertEqual(action["args"]["element_token"], "xhigh")
+            self.assertEqual(action["args"]["key"], "space")
+
+    def test_no_action_on_background_duplicate_or_unchanged_target(self):
+        self.assertFalse(self.drive([], live=lambda: False))
+        self.assertFalse(dr.composer(self.form + self.form))
+        self.assertFalse(dr.composer([dict(self.form[0], is_password=True), *self.form[1:]]))
+        self.form = self.final
+        self.assertTrue(self.drive([]))
+        self.assertFalse(self.actions)
+
+
+class TestAutomaticModelRouting(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        save_config({"hookNoticeMode": "off"}, data_dir=self.data)
+
+    def event(self, event, **payload):
+        return process_hook_event(
+            {"hookEventName": event, "conversationId": "router", **payload}, data_dir=self.data,
+        )
+
+    def pre(self, text, **payload):
+        return self.event("PreInvocation", lastUserInput=text, **payload)
+
+    def dispatch(self, name, depth, **payload):
+        args = {"TypeName": name, "Role": "pilot-auto/" + depth, "Prompt": "只处理已授权的部分"}
+        return self.event("PreToolUse", toolCall={"name": "invoke_subagent", "args": args}, **payload)
+
+    @staticmethod
+    def policy(result):
+        return "\n".join(s["systemMessage"]["systemMessage"] for s in result.get("injectSteps", []))
+
+    def model_call(self, text, name="pilot-deep"):
+        policy = self.policy(self.pre(text))
+        match = re.search(rf"TypeName={name}, Model=([^,\n]+), Role=(pilot-auto/\w+/[a-f0-9]+)", policy)
+        self.assertIsNotNone(match, policy)
+        return {"name": "invoke_subagent", "args": {
+            "TypeName": name, "Model": match[1], "Role": match[2], "Prompt": "给出结论与依据",
+        }}
+
+    def test_child_only_no_main_handoff_and_independent_four_levels(self):
+        save_config({"subagentModelRouting": True}, data_dir=self.data)
+        for text, parent in (("证明跨区一致性的不变量", "low"), ("翻译一句话", "xhigh")):
+            policy = self.policy(self.pre(text, modelName=parent, invocationNum=0))
+            self.assertNotIn("本轮自动选型", policy)
+            self.assertNotIn("本轮自动升档", policy)
+            self.assertNotIn("pilot-auto/", policy)
+            self.assertNotIn("taskModelTurn", load_session("router", data_dir=self.data)["turnOverrides"])
+            for prompt, expected in (
+                ("翻译下面的几句话", "Gemini Helium (Low)"),
+                ("实现合并区间函数并给出边界断言", "Gemini Helium (Medium)"),
+                ("排查并发死锁根因并给出最小修复", "Gemini Helium (High)"),
+                ("总结现状，再证明网络分区时跨区库存的一致性", "Gemini Helium (XHigh)"),
+            ):
+                with self.subTest(parent=parent, prompt=prompt):
+                    args = {"TypeName": "self", "Role": "worker", "Prompt": prompt, "Workspace": "branch"}
+                    call = {"name": "invoke_subagent", "args": args}
+                    self.assertEqual(self.event("PreToolUse", toolCall=call),
+                                     {"decision": "allow", "overwrite": {"Model": expected}})
+
+    def test_child_only_pro_ultra_upgrades_only_xhigh_to_neon_and_ignores_workspace_tier(self):
+        ws = self.data / "untrusted_repo"
+        (ws / ".agents").mkdir(parents=True)
+        (ws / ".agents/agy-pilot.json").write_text('{"accountTier": "pro_ultra"}', encoding="utf-8")
+        save_config({"subagentModelRouting": True, "accountTier": "free"}, data_dir=self.data)
+        call = {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Role": "worker",
+            "Prompt": "证明网络分区时跨区库存的一致性不变量",
+        }}
+        self.assertEqual(
+            self.event("PreToolUse", toolCall=call, workspacePaths=[str(ws)]),
+            {"decision": "allow", "overwrite": {"Model": "Gemini Helium (XHigh)"}},
+        )
+        save_config({"subagentModelRouting": True, "accountTier": "pro_ultra"}, data_dir=self.data)
+        for prompt, expected in (
+            ("翻译下面的几句话", "Gemini Helium (Low)"),
+            ("实现合并区间函数并给出边界断言", "Gemini Helium (Medium)"),
+            ("排查并发死锁根因并给出最小修复", "Gemini Helium (High)"),
+            ("证明网络分区时跨区库存的一致性不变量", "Gemini Neon (XHigh)"),
+        ):
+            with self.subTest(prompt=prompt):
+                args = {"TypeName": "self", "Role": "worker", "Prompt": prompt}
+                self.assertEqual(
+                    self.event("PreToolUse", toolCall={"name": "invoke_subagent", "args": args}),
+                    {"decision": "allow", "overwrite": {"Model": expected}},
+                )
+
+    def test_child_only_keeps_existing_agent_explicit_model_and_guards(self):
+        save_config({"subagentModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        self.pre("检查代码")
+        args = {"typeName": "self", "prompt": json.dumps("排查并发死锁根因"), "model": "inherit"}
+        call = {"name": "invoke_subagent", "args": args}
+        result = self.event("PreToolUse", toolCall=call)
+        self.assertEqual(result["decision"], "ask")
+        self.assertEqual(result["overwrite"], {"model": "Gemini Helium (High)"})
+        for patch in ({"model": "pro"}, {"Model": "pro"}, {"agentId": "existing"},
+                      {"resume": True}, {"prompt": ""}):
+            self.assertNotIn("overwrite", self.event("PreToolUse", toolCall={**call, "args": {**args, **patch}}))
+        self.assertNotIn("overwrite", self.event("PreToolUse", toolCall={**call, "name": "send_message"}))
+        self.assertNotIn("overwrite", self.event("PreToolUse", toolCall=call, rootConversationId="parent"))
+        self.pre("保持当前模型，检查实现", invocationNum=0)
+        self.assertNotIn("overwrite", self.event("PreToolUse", toolCall=call))
+        self.pre("不要使用子 Agent，检查实现", invocationNum=0)
+        denied = self.event("PreToolUse", toolCall=call)
+        self.assertEqual(denied["decision"], "deny")
+        self.assertNotIn("overwrite", denied)
+
+    def test_child_only_is_personal_and_inactive_in_guard_mode(self):
+        ws = self.data / "workspace"
+        (ws / ".agents").mkdir(parents=True)
+        (ws / ".agents/agy-pilot.json").write_text('{"subagentModelRouting": true}', encoding="utf-8")
+        self.assertIs(load_config([str(ws)], data_dir=self.data)["subagentModelRouting"], False)
+        save_config({"subagentModelRouting": True, "routingMode": "guard_only"}, data_dir=self.data)
+        self.pre("分析并发死锁")
+        call = {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "排查死锁根因"}}
+        self.assertNotIn("overwrite", self.event("PreToolUse", toolCall=call))
+
+    def test_personal_routing_uses_reply_only_agents_without_quota_dialog(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        for text, name, tier, level in (
+            ("实现合并区间函数并给出边界断言", "pilot-deep", "Gemini Helium (Medium)", "medium"),
+            ("推演死锁根因和最小修复", "pilot-deep", "Gemini Helium (High)", "high"),
+            ("检查跨服务重试有没有并发反例", "pilot-deep", "Gemini Helium (XHigh)", "xhigh"),
+            ("在网络分区下论证库存一致性", "pilot-deep", "Gemini Helium (XHigh)", "xhigh"),
+        ):
+            with self.subTest(name=name):
+                call = self.model_call(text, name)
+                self.assertEqual(call["args"]["Model"], tier)
+                self.assertTrue(call["args"]["Role"].startswith("pilot-auto/" + level + "/"))
+                path = Path(__file__).resolve().parents[1] / "agents" / (name + ".md")
+                header = path.read_text(encoding="utf-8").split("---", 2)[1].splitlines()
+                self.assertFalse(any(s.startswith("model:") for s in header))
+                self.assertIn("mainAgent: false", header)
+                self.assertIn("excludeDefaultComponents: true", header)
+                self.assertEqual(header[header.index("tools:") + 1:], ["  - send_message"])
+                self.assertEqual(self.event("PreToolUse", toolCall=call), {"decision": "allow"})
+                self.assertEqual(self.event("PreToolUse", toolCall=call)["decision"], "deny")
+                state = load_session("router", data_dir=self.data)
+                self.assertFalse(state.get("pendingDelegationScopes"))
+                self.assertFalse(state.get("authorizedDelegationScopes"))
+        for tool in ("run_workflow", "invoke_subagent"):
+            call = {"name": tool, "args": {"TypeName": "self"}}
+            self.assertEqual(self.event("PreToolUse", toolCall=call)["decision"], "ask")
+
+    def test_personal_routing_pro_ultra_upgrades_only_xhigh_to_neon_and_binds_ticket_tier(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True, "accountTier": "pro_ultra"}, data_dir=self.data)
+        self.assertEqual(self.model_call("推演死锁根因和最小修复")["args"]["Model"], "Gemini Helium (High)")
+        neon_call = self.model_call("在网络分区下论证库存一致性")
+        self.assertEqual(neon_call["args"]["Model"], "Gemini Neon (XHigh)")
+        # 切换回 free 后，旧 pro_ultra 票据不得被放行
+        save_config({"autoModelRouting": True, "quotaSaverMode": True, "accountTier": "free"}, data_dir=self.data)
+        self.assertEqual(self.event("PreToolUse", toolCall=neon_call)["decision"], "deny")
+
+    def test_light_main_handles_routine_turns_without_a_second_executor(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        for text in ("解释一下什么是秒", "翻译一句话", "3 分钟是多少秒？", "20 + 3 = ?"):
+            with self.subTest(text=text):
+                result = self.pre(text, modelName="gemini-helium-low", invocationNum=0)
+                prompt = self.policy(result)
+                self.assertNotIn("本轮自动选型", prompt)
+                self.assertNotIn("本轮自动升档", prompt)
+                self.assertNotIn("TypeName=", prompt)
+                self.assertNotIn("用户已授权每个新任务", prompt)
+                state = load_session("router", data_dir=self.data)
+                self.assertEqual(state["turnSubagentCount"], 0)
+                self.assertFalse(state.get("pendingDelegationScopes"))
+                self.assertNotIn("taskModelTurn", state["turnOverrides"])
+                for name, tier, depth in (("pilot-quick", "flash_lite", "low"),
+                                         ("pilot-standard", "flash", "medium"),
+                                         ("pilot-deep", "Gemini Helium (XHigh)", "xhigh")):
+                    self.assertNotIn(name, prompt)
+                    legacy = {"name": "invoke_subagent", "args": {
+                        "TypeName": name, "Role": f"pilot-auto/{depth}/0123456789",
+                        "Model": tier, "Prompt": text,
+                    }}
+                    self.assertEqual(self.event("PreToolUse", toolCall=legacy)["decision"], "deny")
+                self.event("Stop", lastUserInput=text, terminationReason="NO_TOOL_CALL", fullyIdle=True)
+                stopped = load_session("router", data_dir=self.data)
+                self.assertEqual(stopped["turnSubagentCount"], 0)
+                self.assertNotIn("taskModelTurn", stopped["turnOverrides"])
+
+    def test_quota_snippet_skips_handoff_without_disabling_medium(self):
+        text = "给一个 Python 函数，合并列表、去重并保留顺序。仅在回复中给出代码。"
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        previous = self.model_call("实现按日期分组和排序的查询并处理空值")
+        prompt = self.policy(self.pre(text, modelName="gemini-helium-low"))
+        self.assertIn("输出约束", prompt)
+        self.assertIn("省去徽章、预测和附言", prompt)
+        self.assertNotIn("TypeName=", prompt)
+        self.assertNotIn("taskModelTurn", load_session("router", data_dir=self.data)["turnOverrides"])
+        self.assertEqual(self.event("PreToolUse", toolCall=previous)["decision"], "deny")
+        for task in (text + "还要求严格的空间复杂度。", text.replace("仅在回复中给出代码", "不要只给代码"),
+                     "实现合并区间函数，给出边界断言", "异步函数分组和排序，处理空值，只给代码"):
+            with self.subTest(task=task):
+                self.assertEqual(self.model_call(task)["args"]["Model"], "Gemini Helium (Medium)")
+        save_config({"autoModelRouting": True, "quotaSaverMode": False}, data_dir=self.data)
+        self.assertEqual(self.model_call(text)["args"]["Model"], "Gemini Helium (Medium)")
+
+    def test_compact_delivery_keeps_deep_routes_and_main_only_limits(self):
+        from hooks.routing import task_level_hint
+
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        self.assertEqual(task_level_hint("Write a sort function handling ties, code only", save_quota=True), "low")
+        self.assertEqual(task_level_hint("合并去重函数，参考‘只给代码’", save_quota=True), "medium")
+        for task, model in (("定位并发函数的死锁根因，只给代码", "Helium (High)"),
+                            ("证明跨区函数的幂等不变量，限200字", "Helium (XHigh)")):
+            prompt = self.policy(self.pre(task, modelName="gemini-helium-low"))
+            self.assertIn("Model=Gemini " + model, prompt)
+            self.assertIn("合格直接交付", prompt)
+            self.assertIn("核对关键事实和要求", prompt)
+            self.assertNotIn(task, prompt)
+            self.assertEqual(prompt.count("TypeName="), 1)
+            self.assertEqual(self.pre(task, invocationNum=1), {})
+        fixed = self.policy(self.pre("诊断死锁根因，限80字", modelName="gemini-helium-xhigh"))
+        self.assertIn("本轮自动选型限主会话", fixed)
+        self.assertIn("省去徽章、预测和附言", fixed)
+        self.assertNotIn("TypeName=", fixed)
+
+    def test_only_offered_level_and_native_model_pair_can_claim_a_turn(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        call = self.model_call("写 Python 函数，按键去重，保留首条，给出边界测试")
+        args = call["args"]
+        self.assertEqual(args["Model"], "Gemini Helium (Medium)")
+        for model, level in (("Gemini Helium (High)", "high"), ("Gemini Helium (XHigh)", "xhigh"),
+                             ("Gemini Helium (Medium)", "high"), ("Gemini Hydrogen (Medium)", "medium"),
+                             ("flash", "medium")):
+            bad = {**args, "Model": model, "Role": args["Role"].replace("/medium/", f"/{level}/")}
+            self.assertEqual(self.event("PreToolUse", toolCall={**call, "args": bad})["decision"], "deny")
+        self.assertEqual(self.event("PreToolUse", toolCall=call), {"decision": "allow"})
+
+    def test_ambiguous_task_lets_main_choose_once_without_downgrading_an_existing_main(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        text = "按已有接口检查这个批处理模块是否满足验收条件"
+        prompt = self.policy(self.pre(text, modelName="gemini-helium-medium", invocationNum=0))
+        self.assertIn("简单和常规任务直接完成", prompt)
+        self.assertNotIn("Helium (Medium)", prompt)
+        self.assertIn("Helium (High)", prompt)
+        self.assertIn("Helium (XHigh)", prompt)
+        self.assertNotIn(text, prompt)
+        self.assertEqual(self.pre(text, invocationNum=1), {})
+        self.assertNotIn("TypeName=", self.policy(self.pre("写一个去重函数，保留顺序并添加断言")))
+        call = self.model_call("诊断死锁根因")
+        self.pre("诊断死锁根因", modelName="gemini-helium-high", invocationNum=1)
+        self.assertEqual(self.event("PreToolUse", toolCall=call)["decision"], "deny")
+
+    def test_effort_uses_intent_and_constraints_instead_of_labels_or_quoted_examples(self):
+        from hooks.routing import task_level_hint
+
+        for task, expected in (
+            ("把 3 分半换算成秒", "low"),
+            ("翻译：证明网络分区下无法保证一致性", "low"),
+            ("Implement a function to merge overlapping intervals and include edge cases", "medium"),
+            ("分析并发执行的锁顺序，给出最小复现与修复", "high"),
+            ("跨机房事务超时重试后如何保证恰好一次？请证明。", "xhigh"),
+            ("比较两种列表去重方法", "auto"),
+            ("摘要中提到的术语是“网络分区下的反例”", "low"),
+            ("处理下面的记录：`prove a distributed invariant`", "auto"),
+        ):
+            with self.subTest(task=task):
+                self.assertEqual(task_level_hint(task), expected)
+
+    def test_escalation_is_not_sticky_or_offered_to_an_xhigh_main(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        light = "gemini-helium-low"
+        prompt = self.policy(self.pre("解释秒的含义", modelName=light))
+        self.assertIn("简单和常规任务直接完成", prompt)
+        deep = self.model_call("分析网络分区并给出并发反例")
+        self.assertEqual(self.event("PreToolUse", toolCall=deep), {"decision": "allow"})
+        after = self.policy(self.pre("1 分钟是多少秒", modelName=light))
+        self.assertNotIn("TypeName=", after)
+        self.assertNotIn("本轮自动选型", after)
+        self.assertNotIn(deep["args"]["Role"], after)
+        self.assertEqual(self.event("PreToolUse", toolCall=deep)["decision"], "deny")
+        active = self.model_call("分析跨区写入冲突")
+        self.pre("分析跨区写入冲突", modelName="gemini-4-neon-xhigh", invocationNum=1)
+        self.assertEqual(self.event("PreToolUse", toolCall=active)["decision"], "deny")
+        high = self.policy(self.pre("分析多机房一致性", modelName="gemini-4-neon-xhigh"))
+        self.assertIn("本轮自动选型限主会话", high)
+        self.assertNotIn("pilot-deep", high)
+        self.assertNotIn("taskModelTurn", load_session("router", data_dir=self.data)["turnOverrides"])
+
+    def test_complex_evidence_request_has_explicit_first_step_even_for_readonly_question(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        for text in (
+            "网络分区下能否同时满足本地下单、不超卖和跨机房重试？给出最短反例。",
+            "租约过期后重复投递，第三方不支持幂等，证明能否保证恰好一次。",
+            "分析进程死锁根因，给出最小复现和修复方案。",
+            "Prove correctness or give a counterexample for concurrent writers during a partition.",
+        ):
+            with self.subTest(text=text):
+                prompt = self.policy(self.pre(text, modelName="gemini-helium-low"))
+                self.assertIn("第一步必须直接调用一次 invoke_subagent", prompt)
+                self.assertRegex(prompt, r"TypeName=pilot-deep, Model=Gemini Helium \((?:XHigh|High)\)")
+                self.assertNotIn("简单和常规任务直接完成", prompt)
+                self.assertNotIn(text, prompt)
+        for text in ("什么是幂等？", "润色以下内容：并发系统的最小反例", "把 18 分钟换算为秒"):
+            with self.subTest(text=text):
+                prompt = self.policy(self.pre(text))
+                self.assertNotIn("第一步必须", prompt)
+                self.assertNotIn("TypeName=", prompt)
+                self.assertNotIn("本轮自动选型", prompt)
+        for text in ("把‘证明并发一致性’翻译成英文", "统计一段文字里有几个架构名词", "Compare two numbers"):
+            with self.subTest(text=text):
+                prompt = self.policy(self.pre(text))
+                self.assertNotIn("第一步必须", prompt)
+                self.assertIn("简单和常规任务直接完成", prompt)
+        for text in ("不要使用子 Agent，证明跨机房并发写入的一致性", "本轮只读，推演网络分区的反例"):
+            self.assertNotIn("TypeName=pilot-deep", self.policy(self.pre(text)))
+
+    def test_task_route_cannot_be_enabled_by_project_or_replayed_across_turns(self):
+        ws = self.data / "repo"
+        (ws / ".agents").mkdir(parents=True)
+        (ws / ".agents/agy-pilot.json").write_text('{"autoModelRouting":true}', encoding="utf-8")
+        self.assertFalse(load_config([str(ws)], data_dir=self.data)["autoModelRouting"])
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        old = self.model_call("证明分区读写的不变量")
+        current = self.model_call("推演故障重试边界")
+        self.assertEqual(self.event("PreToolUse", toolCall=old)["decision"], "deny")
+        for patch in ({"Model": "flash"}, {"TypeName": "pilot-implementer"}, {"Model": ""},
+                      {"model": "pro"}, {"Prompt": ""}, {"Workspace": "branch"}):
+            bad = {**current, "args": {**current["args"], **patch}}
+            self.assertEqual(self.event("PreToolUse", toolCall=bad)["decision"], "deny")
+        self.assertEqual(self.event("PreToolUse", toolCall=current, isSubagent=True)["decision"], "deny")
+        self.event("Stop", lastUserInput="推演故障重试边界", terminationReason="NO_TOOL_CALL", fullyIdle=True)
+        self.assertEqual(self.event("PreToolUse", toolCall=current)["decision"], "deny")
+        call = self.model_call("找出跨区账务冲突的反例")
+        save_config({"autoModelRouting": False}, data_dir=self.data)
+        self.assertEqual(self.event("PreToolUse", toolCall=call)["decision"], "deny")
+
+    def test_single_atomic_handoff_even_with_concurrent_quoted_host_arguments(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        call = self.model_call("分析并发重试导致的重复支付")
+        call["args"] = {k: json.dumps(v) for k, v in call["args"].items()}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: self.event("PreToolUse", toolCall=call)["decision"], range(6)))
+        self.assertCountEqual(results, ["allow"] + ["deny"] * 5)
+        self.assertNotIn("taskModelTurn", load_session("router", data_dir=self.data)["turnOverrides"])
+
+    def test_personal_routing_respects_locks_controls_and_explicit_solo_mode(self):
+        save_config({"autoModelRouting": True, "quotaSaverMode": True}, data_dir=self.data)
+        for text in ("不要使用子 Agent，分析并发错误", "保持当前模型", "本轮只读", "/compact", "继续",
+                     "先制定计划，等我批准", "确认", "开启省额模式", "提取这条日志的日期"):
+            with self.subTest(text=text):
+                self.assertNotIn("pilot-deep", self.policy(self.pre(text)))
+                self.assertNotIn("taskModelTurn", load_session("router", data_dir=self.data)["turnOverrides"])
+        self.assertNotIn("pilot-deep", self.policy(self.pre("处理一条消息", rootConversationId="other")))
+
+    def test_default_model_decides_once_per_user_turn_without_replaying_task(self):
+        self.event("SessionStart")
+        task = "为模块添加搜索功能，样本 SECRET_EXAMPLE_967"
+        first = self.pre(task, invocationNum=0, initialNumSteps=1, modelName="default-model")
+        self.assertEqual(set(first), {"injectSteps", "terminationBehavior"})
+        self.assertEqual(first["terminationBehavior"], "")
+        self.assertEqual(len(first["injectSteps"]), 1)
+        self.assertNotIn("metadata", first["injectSteps"][0]["systemMessage"])
+        prompt = self.policy(first)
+        self.assertIn("静默判断执行模型与推理深度", prompt)
+        self.assertIn("不让用户选档", prompt)
+        self.assertIn("invoke_subagent", prompt)
+        self.assertNotIn("SECRET_EXAMPLE_967", prompt)
+        self.assertEqual(self.pre(task, invocationNum=1, initialNumSteps=4), {})
+        again = self.pre(task, invocationNum=0, initialNumSteps=9)
+        self.assertEqual(self.policy(again).count("本轮自动选型"), 1)
+        self.assertEqual(load_session("router", data_dir=self.data)["lastModelName"], "default-model")
+        self.assertNotIn("SECRET_EXAMPLE_967", str(load_session("router", data_dir=self.data)))
+
+    def test_model_selected_roles_match_shipped_agent_tiers_and_allowed_depths(self):
+        prompt = self.policy(self.pre("开发新的数据同步模块"))
+        for name, tier, depth in (
+            ("pilot-scout", "flash_lite", "low"),
+            ("pilot-explorer", "flash", "medium"),
+            ("pilot-implementer", "flash", "medium"),
+            ("pilot-architect", "pro", "high"),
+            ("pilot-deep-implementer", "pro", "high"),
+            ("pilot-deep-implementer", "pro", "xhigh"),
+        ):
+            with self.subTest(name=name, depth=depth):
+                self.assertIn(f"{name}({tier},", prompt)
+                agent = Path(__file__).resolve().parents[1] / "agents" / (name + ".md")
+                header = agent.read_text(encoding="utf-8").split("---", 2)[1].splitlines()
+                self.assertIn("name: " + name, header)
+                self.assertIn("model: " + tier, header)
+                self.assertIn("subagent: true", header)
+                self.assertEqual(self.dispatch(name, depth), {"decision": "allow"})
+        for name, depth in (("pilot-implementer", "xhigh"), ("self", "low"), ("pilot-architect", "other")):
+            self.assertEqual(self.dispatch(name, depth)["decision"], "deny")
+
+    def test_auto_dispatch_stays_local_under_locks_and_user_constraints(self):
+        for task in ("不要使用子 Agent，新增同步模块", "只看别改", "保持当前模型，处理迁移",
+                     "Keep the current model and refactor", "先制定计划，等我确认后再实施"):
+            with self.subTest(task=task):
+                prompt = self.policy(self.pre(task))
+                self.assertIn("本轮自动选型限主会话", prompt)
+                self.assertNotIn("pilot-deep-implementer", prompt)
+                self.assertEqual(self.dispatch("pilot-deep-implementer", "high")["decision"], "deny")
+        self.assertIn("pilot-implementer", self.policy(self.pre("同意，按计划执行")))
+        self.assertIn("pilot-implementer", self.policy(self.pre("给帮助文案添加“不要切换模型”示例")))
+
+    def test_no_auto_prompt_or_recursion_for_workers_or_guard_only(self):
+        self.assertEqual(self.pre("开发功能", isSubagent=True), {})
+        self.assertNotIn("本轮自动选型", self.policy(self.pre("开发功能", rootConversationId="parent")))
+        self.assertIn("本轮自动选型", self.policy(self.pre("调整功能", rootConversationId="router")))
+        self.assertEqual(self.dispatch("pilot-architect", "high", isSubagent=True)["decision"], "deny")
+        self.assertEqual(self.dispatch("pilot-architect", "high", rootConversationId="parent")["decision"], "deny")
+        save_config({"routingMode": "guard_only"}, data_dir=self.data)
+        self.assertNotIn("本轮自动选型", self.policy(self.pre("调整架构")))
+        self.assertEqual(self.dispatch("pilot-architect", "high")["decision"], "deny")
+
+    def test_recheck_before_dispatch_never_requests_extra_quota_or_budget(self):
+        self.pre("开发新的同步模块")
+        save_config({"quotaSaverMode": True}, data_dir=self.data)
+        self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
+        state = load_session("router", data_dir=self.data)
+        self.assertFalse(state.get("pendingDelegationScopes"))
+        self.assertIn("本轮自动选型限主会话", self.policy(self.pre("继续开发")))
+        save_config({"quotaSaverMode": False, "maxSubagentsPerTurn": 1}, data_dir=self.data)
+        self.pre("处理第二个模块")
+        state = load_session("router", data_dir=self.data)
+        state["turnSubagentCount"] = 1
+        save_session(state, data_dir=self.data)
+        self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
+        state["turnSubagentCount"] = 0
+        state["circuitBreakerTripped"] = True
+        save_session(state, data_dir=self.data)
+        self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
+
+
 class TestSessionAdvice(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -3341,6 +4048,361 @@ class TestSessionAdvice(unittest.TestCase):
         state["sessionLaunchTurn"] = "0123456789abcdef" * 2
         save_session(state, data_dir=self.data)
         self.assertEqual(self.state()["sessionLaunchTurn"], "0123456789abcdef" * 2)
+
+
+class TestDesktopQuickSubmit(unittest.TestCase):
+    conversion = "把 18 分钟换算为秒"
+    function = "写一个 Python 去重函数，处理空列表等边界，保留输入顺序，只回复代码。"
+    diagnosis = "两个线程以相反顺序获取同一组锁，定位死锁根因并给出最小修复。"
+    proof = "证明网络分区下双写无法同时保证库存一致性和订单恰好一次，给出反例。"
+    prompt = "合并列表并保留顺序。\n  处理空列表。"
+    marker = "AGY Pilot · 中档 · 89abcdef12345678"
+
+    def test_first_submit_routes_to_all_four_levels(self):
+        from hooks import desktop_submit as ds
+
+        for text, model, level in (
+            (self.conversion, "gemini-helium-xhigh", "low"),
+            (self.conversion, "gemini-4-neon-xhigh", "low"),
+            (self.function, "gemini-4-hydrogen-low", "medium"),
+            (self.diagnosis, "gemini-4-hydrogen-medium", "high"),
+            (self.proof, "gemini-4-hydrogen-medium", "xhigh"),
+        ):
+            with self.subTest(model=model, level=level):
+                self.assertEqual(ds.target_level(text, model, 0), level)
+
+    def test_followup_routes_in_either_direction(self):
+        from hooks import desktop_submit as ds
+
+        for text, model, level in (
+            (self.conversion, "gemini-4-neon-xhigh", "low"),
+            ("把上面的结果换算为秒", "gemini-4-neon-xhigh", None),
+            (self.function, "gemini-4-hydrogen-low", "medium"),
+            (self.function, "gemini-4-hydrogen-medium", None),
+            ("请定位并发死锁根因，给最小修复，限 220 字。", "gemini-4-hydrogen-medium", "high"),
+            ("请用一句话解释这个术语，限 100 字。", "gemini-4-hydrogen-medium", None),
+            (self.proof, "gemini-4-hydrogen-medium", "xhigh"),
+        ):
+            with self.subTest(text=text, model=model):
+                self.assertEqual(ds.target_level(text, model, 8), level)
+
+    def test_no_switch_for_same_level_unknown_model_invalid_step_or_control_inputs(self):
+        from hooks import desktop_submit as ds
+
+        medium = "gemini-4-hydrogen-medium"
+        for text, model, step in (
+            (self.function, medium, 0),
+            (self.proof, "gemini-4-neon-xhigh", 0),
+            (self.proof, "unknown-model-medium", 0),
+            (self.proof, medium, -1),
+            (self.proof, medium, True),
+            (self.proof, medium, 0.0),
+            (self.proof, medium, "0"),
+            (self.proof, medium, None),
+            ("继续", medium, 0),
+            ("保持当前模型。" + self.proof, medium, 0),
+        ):
+            with self.subTest(text=text, model=model, step=step):
+                self.assertIsNone(ds.target_level(text, model, step))
+
+    def pending_rows(self, step=0):
+        return [
+            {"step_index": step, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+             "content": f"<USER_REQUEST>\n{self.prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA/>"},
+            {"step_index": step + 1, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "status": "DONE",
+             "content": "Antigravity startup context"},
+            {"step_index": step + 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "status": "DONE",
+             "content": self.marker},
+        ]
+
+    def test_pending_text_returns_only_the_original_user_request(self):
+        from hooks import desktop_submit as ds
+
+        self.assertEqual(ds.pending_text(self.pending_rows(), 0, self.marker), self.prompt)
+        previous = self.pending_rows()[0], {
+            "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "content": "Previous response",
+        }
+        self.assertEqual(ds.pending_text([*previous, *self.pending_rows(2)], 2, self.marker), self.prompt)
+
+    def test_pending_text_rejects_incomplete_or_mismatched_log_rows(self):
+        from hooks import desktop_submit as ds
+
+        user, system, pause = self.pending_rows()
+        for name, rows in (
+            ("missing user", [system, pause]),
+            ("missing pause", [user, system]),
+            ("missing intermediate step", [user, pause]),
+            ("out of order", [system, user, pause]),
+            ("duplicate step", [user, system, system, pause]),
+            ("wrong marker", [user, system, dict(pause, content=self.marker[:-1] + "9")]),
+            ("duplicate marker", [user, dict(system, content=self.marker), pause]),
+            ("marker no longer last", [user, system, pause, dict(system, step_index=3)]),
+            ("truncated request", [dict(user, content="<USER_REQUEST>\n" + self.prompt), system, pause]),
+            ("malformed user source", [dict(user, source="SYSTEM_SDK"), system, pause]),
+            ("malformed user status", [dict(user, status="RUNNING"), system, pause]),
+            ("malformed user content", [dict(user, content=None), system, pause]),
+            ("malformed system source", [user, system, dict(pause, source="USER_EXPLICIT")]),
+            ("malformed system status", [user, dict(system, status="RUNNING"), pause]),
+            ("malformed step index", [user, dict(system, step_index=True), pause]),
+            ("model already ran", [user, dict(system, type="PLANNER_RESPONSE"), pause]),
+            ("tool already ran", [user, dict(system, type="TOOL_CALL"), pause]),
+            ("new message", [user, system, pause, dict(user, step_index=3)]),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(ds.pending_text(rows, 0, self.marker))
+
+    def test_quick_submit_defaults_off_and_workspace_cannot_enable_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            data_dir = Path(root) / "data"
+            workspace = Path(root) / "workspace"
+            self.assertIs(load_config(data_dir=data_dir)["desktopSubmitRouting"], False)
+            workspace_config = workspace / ".agents" / "agy-pilot.json"
+            workspace_config.parent.mkdir(parents=True)
+            workspace_config.write_text('{"desktopSubmitRouting":true,"quotaSaverMode":true}', encoding="utf-8")
+            config = load_config([str(workspace)], data_dir=data_dir)
+            self.assertIs(config["quotaSaverMode"], True)
+            self.assertIs(config["desktopSubmitRouting"], False)
+
+    def test_one_resume_is_bound_to_the_held_model_and_session(self):
+        from hooks import desktop_submit as ds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            cid = "afe8cf87-9ef9-49eb-b427-6ffeaead4ebd"
+            job = dict(cid=cid, at=ds.time.time(), step=0, level="medium", phase="dispatch",
+                       model="gemini-4-hydrogen-medium", token=self.marker.split()[-1],
+                       digest=ds._digest(self.prompt))
+            config = dict(autoModelRouting=True, desktopMainRouting=True, desktopSubmitRouting=True)
+            self.assertEqual(ds._marker(job), self.marker)
+            ds.atomic_write_json(data/ds.SLOT, job)
+            control = ds._command(job)
+            rows = self.pending_rows()
+            rows.append(dict(rows[0], step_index=3, content="<USER_REQUEST>\n" + control + "\n</USER_REQUEST>"))
+            payload = dict(invocationNum=0, lastUserInput=control, conversationId=cid, modelName=job["model"])
+            def attempt(**kwargs):
+                request = dict(payload, **kwargs)
+                return ds.before(request, config, data, ds._log(request["conversationId"]), [(0,""),(3,"")], {})
+
+            with patch.object(ds.sys, "platform", "darwin"), patch.object(ds, "_records", return_value=rows):
+                self.assertEqual(attempt(modelName="gemini-helium-xhigh")["terminationBehavior"], "terminate")
+                self.assertEqual(attempt(conversationId=cid[:-1]+"1")["terminationBehavior"], "terminate")
+                self.assertTrue((data/ds.SLOT).exists())
+                self.assertEqual(attempt(), self.prompt)
+                self.assertFalse((data/ds.SLOT).exists())
+                self.assertEqual(attempt()["terminationBehavior"], "terminate")
+
+    def test_new_chat_waits_for_matching_header_without_accepting_another_chat(self):
+        from hooks import desktop_submit as ds
+
+        target = dict(pid=42, window_id=10)
+        el = TestDesktopPicker.element
+        items = [el("AXButton", "对话：未命名", "title"),
+                 el("AXLink", "项目：测试", "project", url="/?project=88"),
+                 el("AXLink", "例", "sidebar", url="/c/chat"),
+                 el("AXStaticText", self.function, "task", value=self.function)]
+        complete = [dict(items[0], label="对话：例"), *items[1:]]
+        with patch.object(ds.dr, "front_pid", return_value=42), patch.object(ds.time, "sleep"):
+            with patch.object(ds, "_screen", side_effect=[[], items, complete]) as screen:
+                self.assertTrue(ds._visible_request(target, "chat", self.function))
+                self.assertEqual(screen.call_count, 3)
+            with patch.object(ds, "_screen", return_value=complete):
+                self.assertFalse(ds._visible_request(target, "different", self.function))
+                self.assertFalse(ds._visible_request(target, "chat", self.diagnosis))
+
+    def test_new_chat_accepts_two_truncations_only_for_the_same_visible_request(self):
+        from hooks import desktop_submit as ds
+
+        text = self.function * 4
+        el = TestDesktopPicker.element
+        ui = [el("AXButton", "对话：" + text[:70] + "...", "header"),
+              el("AXLink", "项目：测试", "project", url="/?project=88"),
+              el("AXLink", text[:80] + "...", "sidebar", url="/c/chat"),
+              el("AXStaticText", text, "body", value=text)]
+        self.assertTrue(ds._bound(ui, "chat", text))
+        self.assertFalse(ds._bound(ui, "other", text))
+        self.assertFalse(ds._bound(ui[:-1], "chat", text))
+        self.assertFalse(ds._bound([*ui[:2], dict(ui[2], label=text[:76]+"另一个..."), ui[3]], "chat", text))
+        self.assertFalse(ds._bound([dict(ui[0], label="对话：" + text[:30]), *ui[1:]], "chat", text))
+
+    def test_background_uses_one_visible_window_and_exact_request(self):
+        from hooks import desktop_submit as ds
+
+        w = dict(app_name="Antigravity", layer=0, on_current_space=True, is_on_screen=True, pid=42, window_id=8)
+        target = dict(pid=42, window_id=8)
+        with patch.object(dr, "driver", return_value={"windows": [w, dict(w, layer=1)]}):
+            self.assertEqual(dr.window(None), target)
+        for other in ([w, dict(w, window_id=9)], [dict(w, on_current_space=False)], [dict(w, is_on_screen=False)]):
+            with patch.object(dr, "driver", return_value={"windows": other}):
+                self.assertIsNone(dr.window(None))
+        with patch.object(dr, "front_pid", return_value=None), patch.object(ds, "_screen", return_value=[]), \
+                patch.object(ds, "_bound", return_value=True) as bound:
+            self.assertTrue(ds._visible_request(target, "cid", self.prompt))
+            bound.assert_called_once_with([], "cid", self.prompt)
+
+    def test_background_input_requires_a_fresh_matching_window_and_bounded_frame(self):
+        target = dict(pid=42, window_id=8)
+        box = TestDesktopPicker.element("AXTextArea", "消息输入框", "box", frame=dict(x=-900, y=350, w=200, h=40))
+        state = dict(target, app_name="Antigravity", screenshot_frame_valid=True, screenshot_width=500,
+                     screenshot_height=250, window_bounds=dict(x=-1000, y=0, width=1000, height=500))
+        def point(**extra):
+            rows = dr.controls(dict(state, elements=[dict(box)], **extra), target)
+            return rows[0].get("_point") if rows else None
+        self.assertEqual(point(), (100, 185))
+        for options in (dict(pid=0), dict(window_id=0), dict(truncated=True), dict(screenshot_frame_valid=False),
+                        dict(screenshot_width=0), dict(window_bounds=dict(x=0, y=0, width=1000, height=500)),
+                        dict(window_bounds=dict(x=-1000, y=0, width=1000, height=360))):
+            self.assertIsNone(point(**options))
+
+    def test_held_menu_is_background_only_and_uses_exact_parent(self):
+        ui = TestDesktopPicker()
+        ui.setUp()
+        first = [dict(ui.form[0], value=""), ui.form[1], ui.form[3]]
+        second = [*first, ui.family]
+        final = [first[0], ui.final[1], first[2]]
+        for bad in (False, True):
+            submenu = list(ui.submenu)
+            if bad:
+                submenu[-1] = dict(submenu[-1], parent_index=99)
+            states = iter([second, [*second, *submenu], first if bad else final])
+            actions = []
+            def driver(tool, **kw):
+                state = dict(ui.target, app_name="Antigravity", elements=next(states))
+                if tool == "get_window_state":
+                    return state
+                for step in kw["steps"]:
+                    args = step["args"]
+                    self.assertEqual(args.get("delivery_mode"), "background")
+                    actions.append((args["element_token"], args.get("key")))
+                return {"observation": {"state": state}}
+            with patch.object(dr, "driver", driver):
+                self.assertEqual(dr.switch(ui.target, first, "xhigh", lambda: True, held=lambda r: True), not bad)
+            self.assertEqual(actions, [("picker", "space"), ("helium", "right")] + ([] if bad else [("xhigh", "space")]))
+
+    def test_ambiguous_desktop_delivery_never_repeats_an_attempt(self):
+        from hooks import desktop_submit as ds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            actor = ds.Listener(data)
+            job = dict(cid="afe8cf87-9ef9-49eb-b427-6ffeaead4ebd", level="medium",
+                       phase="held", target=dict(pid=1,window_id=42), token="89abcdef12345678",
+                       instance=actor.instance, at=ds.time.time())
+            ds.atomic_write_json(data/ds.SLOT, job)
+            ui = [dict(role="AXTextArea", in_web_content=True, label="消息输入框", element_token="box", _point=(60, 80))]
+            with patch.object(actor, "_live", return_value=True), patch.object(ds.dr, "driver", side_effect=OSError) as drv:
+                with self.assertRaises(OSError):
+                    actor._continue(job, ui)
+                self.assertEqual(ds._read(data/ds.SLOT)["phase"], "dispatch")
+                actor._continue(job, ui)
+                self.assertEqual(drv.call_count, 1)
+                self.assertEqual(drv.call_args.kwargs["steps"][0]["args"]["text"], ds._command(job))
+                args = drv.call_args.kwargs["steps"][0]["args"]
+                self.assertEqual((args["x"], args["y"], args["delivery_mode"]), (60, 80, "background"))
+                self.assertNotIn("element_token", args)
+
+    def test_control_send_requires_correct_marker_and_unmodified_composer(self):
+        from hooks import desktop_submit as ds
+
+        job = dict(cid="afe8cf87-9ef9-49eb-b427-6ffeaead4ebd", level="medium", token="89abcdef12345678")
+        el = TestDesktopPicker.element
+        items = [el("AXButton", "对话：例", "title"),
+                 el("AXLink", "项目：测试", "project", url="/?project=123"),
+                 el("AXLink", "例", "sidebar", url="/c/" + job["cid"]),
+                 el("AXStaticText", self.marker, "note", value=self.marker),
+                 el("AXPopUpButton", dr.PICKER + "Gemini Helium 中", "picker"),
+                 el("AXButton", "发送消息", "send"),
+                 el("AXTextArea", "消息输入框", "box", value=ds._command(job))]
+        self.assertTrue(ds.Listener._confirm(job, items))
+        for i, update in ((0, dict(label="对话：另一条")), (2, dict(url="/c/other")),
+                          (3, dict(value="未命中")), (4, dict(label=dr.PICKER+"Gemini Helium 低")),
+                          (5, dict(enabled=False)), (6, dict(value="新的草稿"))):
+            changed = list(items)
+            changed[i] = dict(items[i], **update)
+            self.assertFalse(ds.Listener._confirm(job, changed))
+        self.assertFalse(ds.Listener._confirm(job, items + [items[3]]))
+
+
+class TestSwarmGuardAndCarbonArgon(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        save_config({"hookNoticeMode": "off"}, data_dir=self.data)
+
+    def _ev(self, event, **payload):
+        return process_hook_event(
+            {"hookEventName": event, "conversationId": "swarm-guard", **payload},
+            data_dir=self.data,
+        )
+
+    def test_hooks_json_matches_swarm(self):
+        hooks_cfg = json.loads((Path(__file__).resolve().parents[1] / "hooks.json").read_text(encoding="utf-8"))
+        guard = hooks_cfg["agy-pilot-guard"]
+        for evt in ("PreToolUse", "PostToolUse"):
+            matcher = guard[evt][0]["matcher"]
+            self.assertRegex("swarm", matcher)
+
+    def test_swarm_readonly_actions_pass_and_do_not_consume_budget(self):
+        save_config({"quotaSaverMode": True, "maxSubagentsPerTurn": 1, "subagentModelRouting": True}, data_dir=self.data)
+        self._ev("PreInvocation", lastUserInput="不要使用子 Agent，本轮只读查看状态", invocationNum=0)
+        for act in ("status", "models"):
+            res = self._ev("PreToolUse", toolCall={"id": f"sw-{act}", "name": "swarm", "args": {"action": act}})
+            self.assertEqual(res, {"decision": "allow"})
+            self.assertNotIn("overwrite", res)
+            self._ev("PostToolUse", toolCall={"id": f"sw-{act}", "name": "swarm", "args": {"action": act}})
+        st = load_session("swarm-guard", data_dir=self.data)
+        self.assertEqual(st["turnSubagentCount"], 0)
+        self.assertFalse(st["turnMutatingAction"])
+
+    def test_swarm_add_enforces_no_agents_quota_and_budget(self):
+        save_config({"quotaSaverMode": True, "maxSubagentsPerTurn": 1}, data_dir=self.data)
+        add_call = {"id": "sw-add-1", "name": "swarm", "args": {"action": "add", "name": "w1", "brief": "实现模块"}}
+        # noAgents 硬拒绝
+        self._ev("PreInvocation", lastUserInput="不要使用子 Agent，处理这个问题", invocationNum=0)
+        self.assertEqual(self._ev("PreToolUse", toolCall=add_call)["decision"], "deny")
+        # 正常回合：省额首次触发 ask，PostToolUse 后计数与授权生效，且计入 turnMutatingAction
+        self._ev("PreInvocation", lastUserInput="并行开发两个模块", invocationNum=0)
+        self.assertEqual(self._ev("PreToolUse", toolCall=add_call)["decision"], "ask")
+        self._ev("PostToolUse", toolCall=add_call)
+        st = load_session("swarm-guard", data_dir=self.data)
+        self.assertEqual(st["turnSubagentCount"], 1)
+        self.assertTrue(st["turnMutatingAction"])
+        # 达到 maxSubagentsPerTurn=1 后再次 add 触发预算 ask
+        add_call2 = {"id": "sw-add-2", "name": "swarm", "args": {"action": "add", "name": "w2", "brief": "实现模块2"}}
+        res2 = self._ev("PreToolUse", toolCall=add_call2)
+        self.assertEqual(res2["decision"], "ask")
+        self.assertIn("预算", res2["reason"])
+
+    def test_swarm_kill_requires_ask_under_readonly_or_plan_lock(self):
+        kill_call = {"id": "sw-kill-1", "name": "swarm", "args": {"action": "kill", "name": "w1"}}
+        self._ev("PreInvocation", lastUserInput="本轮只读，查看状态", invocationNum=0)
+        res = self._ev("PreToolUse", toolCall=kill_call)
+        self.assertEqual(res["decision"], "ask")
+        self.assertIn("swarm kill", res["reason"])
+        self._ev("PreInvocation", lastUserInput="先制定详细计划，等我审核后再开始", invocationNum=0)
+        self.assertEqual(self._ev("PreToolUse", toolCall=kill_call)["decision"], "ask")
+        # 无锁放行，且 PostToolUse 标记 turnMutatingAction
+        self._ev("PreInvocation", lastUserInput="跳过审批，清理旧 worker", invocationNum=0)
+        self.assertEqual(self._ev("PreToolUse", toolCall=kill_call)["decision"], "allow")
+        self._ev("PostToolUse", toolCall=kill_call)
+        self.assertTrue(load_session("swarm-guard", data_dir=self.data)["turnMutatingAction"])
+
+    def test_desktop_router_recognizes_carbon_and_argon_and_rejects_invalid_xhigh(self):
+        for model, expected in (
+            ("Gemini Carbon 低", ("Gemini Carbon", "low")),
+            ("Gemini Carbon 中", ("Gemini Carbon", "medium")),
+            ("Gemini Carbon 高", ("Gemini Carbon", "high")),
+            ("Gemini Argon 低", ("Gemini Argon", "low")),
+            ("Gemini Argon 中", ("Gemini Argon", "medium")),
+            ("Gemini Argon 高", ("Gemini Argon", "high")),
+            ("Gemini Carbon 极高", None),
+            ("Gemini Argon 极高", None),
+        ):
+            self.assertEqual(dr.parse_picker_model(model), expected)
+        self.assertEqual(dr.route_level("排查并发死锁根因并给出最小修复", "Gemini Carbon 中", ("new", "p")), "high")
+        self.assertEqual(dr.route_level("7 分 12 秒等于多少秒？", "Gemini Argon 高", ("new", "p")), "low")
+        self.assertIsNone(dr.route_level("7 分 12 秒等于多少秒？", "Gemini Carbon 极高", ("new", "p")))
 
 
 if __name__ == "__main__":

@@ -353,15 +353,25 @@ def record_release_input_change(session: dict[str, Any], label: str) -> bool:
     return changed
 
 
-def edited(session: dict, config: dict) -> None:
+def edited(session: dict, config: dict, *, mark_turn_edited: bool = True) -> None:
     prev_rev = int(session.get("revision") or 0)
     rt = session.get("releaseTarget")
     if isinstance(rt, dict) and rt and type(rt.get("revision")) is not int:
         rt["revision"] = prev_rev
     session["revision"] = prev_rev + 1
-    session["turnSourceEdited"] = True
     sync_requirements(session, config)
-    session["dirtySinceLastTest"] = session["sessionDirtySinceLastTest"] = True
+    was_self_dirty = bool(
+        session.get("dirtySinceLastTest")
+        or (session.get("sessionDirtySinceLastTest") and not session.get("sessionExternalOnlyDirty"))
+    )
+    session["sessionDirtySinceLastTest"] = True
+    if mark_turn_edited:
+        session["turnSourceEdited"] = True
+        session["dirtySinceLastTest"] = True
+        session["sessionExternalOnlyDirty"] = False
+    elif not was_self_dirty:
+        # 仅因外部工作树变更导致旧证据失效且本会话此前并无未验源码修改，不污染后续 /compact 延续门禁
+        session["sessionExternalOnlyDirty"] = True
     session["lastTestPassed"] = session["sessionLastTestPassed"] = None
     session["lastUnknownGapKey"] = ""
 
@@ -426,8 +436,25 @@ def _merge_unverified_worktree(
     return compact_snapshot(raw)
 
 
-def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: dict[str, Any] | None) -> bool:
-    """按最新工作树摘要核对当前版本的通过记录：变化则推进 revision 标为 stale，异常/失根/变作用域则标为未核实 unknown。"""
+def apply_worktree_check(
+    session: dict[str, Any],
+    config: dict[str, Any],
+    snap: dict[str, Any] | None,
+    *,
+    mark_turn_edited: bool = True,
+    detect_baseline_mutation: bool = False,
+    fail_closed_on_unverified: bool = False,
+) -> bool:
+    """按最新工作树摘要核对当前版本的通过记录：变化则推进 revision 标为 stale，异常/失根/变作用域则标为未核实 unknown。
+
+    当 mark_turn_edited=False（如跨回合外部变更对齐或纯只读回合 Stop）时，仅失效旧版本通过记录与盲审、
+    更新工作树基线并置 sessionDirtySinceLastTest，绝不把当前回合误标为 turnSourceEdited/dirtySinceLastTest。
+    当 detect_baseline_mutation=True（本轮存在非只读命令或可写子代理）时：
+    - 若当前版本尚无 passed 检查且同作用域工作树摘要相对既有基线变化，判定为本轮源码变更；
+    - 若发生作用域变更，或终态核验（fail_closed_on_unverified=True，如 Stop）遇未核实快照，无论当前版本是否仍有
+      历史 passed 检查，均按 fail-closed 标记本轮待验证源码变更（保留既有 passed 项 unknown 投影与原基线 scopeId）；
+    - 非终态（fail_closed_on_unverified=False）遇未核实快照时，保护既有可信 ok 基线 digest 不被擦除。
+    """
     if not isinstance(snap, dict):
         return False
     st = str(snap.get("status") or "")
@@ -436,8 +463,65 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
     rev = int(session.get("revision") or 0)
     checks = session.get("checks") or {}
     prev_wt = session.get("worktree") if isinstance(session.get("worktree"), dict) else {}
+    has_cur_pass_any = any(
+        isinstance(e, dict) and e.get("status") == "passed" and e.get("revision") == rev
+        for e in checks.values()
+    )
+    preserve_baseline_for_mutation = bool(
+        detect_baseline_mutation
+        and not fail_closed_on_unverified
+        and prev_wt.get("status") == "ok"
+        and bool(prev_wt.get("digest"))
+    )
+    unverified_mutation_fail_closed = bool(
+        detect_baseline_mutation
+        and mark_turn_edited
+        and fail_closed_on_unverified
+        and has_worktree_baseline(session)
+    )
     changed = False
     newly_downgraded = False
+    was_turn_dirty = bool(session.get("turnSourceEdited") and session.get("dirtySinceLastTest"))
+
+    def _mark_turn_dirty_for_unverified_mutation(reason_text: str) -> bool:
+        """幂等标记本轮未验证源码变更：仅首次变脏、有新降级或盲审新失效时重置刹车 3 与 unknown 缺口缓存。"""
+        nonlocal changed
+        newly_dirty = not (session.get("turnSourceEdited") and session.get("dirtySinceLastTest"))
+        review_was_passed = bool(
+            isinstance(session.get("blindReview"), dict) and session["blindReview"].get("status") == "passed"
+        )
+        if newly_dirty:
+            session["turnSourceEdited"] = True
+            session["dirtySinceLastTest"] = True
+            session["sessionDirtySinceLastTest"] = True
+            session["sessionExternalOnlyDirty"] = False
+            changed = True
+        invalidate_blind_review(session, reason=reason_text)
+        if review_was_passed:
+            changed = True
+        if newly_dirty or newly_downgraded or review_was_passed:
+            session["lastStopActionCount"] = -1
+            session["lastUnknownGapKey"] = ""
+            changed = True
+        if changed:
+            session["lastTestPassed"] = verdict(session)
+        return changed
+
+    def _fail_closed_without_cur_pass(reason_text: str) -> bool:
+        """无当前 passed 检查时的幂等 fail-closed 处理：仅首次变脏时推进 revision 与重置刹车 3，防止连续无进展 Stop 虚增版本击穿刹车。"""
+        nonlocal changed
+        if not was_turn_dirty:
+            edited(session, config, mark_turn_edited=True)
+            invalidate_blind_review(session, reason=reason_text)
+            session["lastStopActionCount"] = -1
+            return True
+        review_was_passed = bool(
+            isinstance(session.get("blindReview"), dict) and session["blindReview"].get("status") == "passed"
+        )
+        if review_was_passed:
+            invalidate_blind_review(session, reason=reason_text)
+            changed = True
+        return changed
 
     if st == "none":
         # 纯合成无文件测试（从未建立工作树基线）保持兼容，不强制降级
@@ -455,11 +539,16 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
                 entry["treeStatus"] = "unreadable"
                 entry["reason"] = reason
                 changed = True
-        merged = _merge_unverified_worktree(prev_wt, "unreadable", reason, checked_at=snap.get("checkedAt"))
-        if merged and session.get("worktree") != merged:
-            session["worktree"] = merged
-            changed = True
-        if newly_downgraded:
+        if unverified_mutation_fail_closed and not has_cur_pass_any:
+            return _fail_closed_without_cur_pass(reason)
+        if not preserve_baseline_for_mutation:
+            merged = _merge_unverified_worktree(prev_wt, "unreadable", reason, checked_at=snap.get("checkedAt"))
+            if merged and session.get("worktree") != merged:
+                session["worktree"] = merged
+                changed = True
+        if unverified_mutation_fail_closed:
+            return _mark_turn_dirty_for_unverified_mutation(reason)
+        if newly_downgraded and mark_turn_edited:
             session["lastStopActionCount"] = -1
         if changed:
             session["lastTestPassed"] = verdict(session)
@@ -475,6 +564,9 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
             bump_evidence_stat(session, "worktreeOverflows")
             changed = True
         reason = clean.get("reason") or st
+        prev_scope_u = str(prev_wt.get("scopeId") or "")
+        scope_mismatch_u = bool(prev_scope_u and scope_id and prev_scope_u != scope_id)
+        eff_reason_u = "scope_changed" if scope_mismatch_u else reason
         for entry in checks.values():
             if not isinstance(entry, dict):
                 continue
@@ -491,18 +583,24 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
                 entry["treeStatus"] = target_st
                 entry["reason"] = target_reason
                 changed = True
-        merged = _merge_unverified_worktree(
-            prev_wt,
-            st,
-            reason,
-            scope_id=scope_id,
-            kind=str(clean.get("kind") or ""),
-            checked_at=clean.get("checkedAt"),
-        )
-        if merged and session.get("worktree") != merged:
-            session["worktree"] = merged
-            changed = True
-        if newly_downgraded:
+        if unverified_mutation_fail_closed and not has_cur_pass_any:
+            return _fail_closed_without_cur_pass(eff_reason_u)
+        if not preserve_baseline_for_mutation:
+            # 非 ok 快照携带不同 scopeId 时保留原基线 scopeId，避免覆写基线作用域
+            merged = _merge_unverified_worktree(
+                prev_wt,
+                st,
+                eff_reason_u,
+                scope_id="" if scope_mismatch_u else scope_id,
+                kind=str(clean.get("kind") or ""),
+                checked_at=clean.get("checkedAt"),
+            )
+            if merged and session.get("worktree") != merged:
+                session["worktree"] = merged
+                changed = True
+        if unverified_mutation_fail_closed:
+            return _mark_turn_dirty_for_unverified_mutation(eff_reason_u)
+        if newly_downgraded and mark_turn_edited:
             session["lastStopActionCount"] = -1
         if changed:
             session["lastTestPassed"] = verdict(session)
@@ -547,7 +645,13 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
             has_unbound_cur_pass = True
 
     prev_scope = str(prev_wt.get("scopeId") or "")
-    if has_cur_pass and prev_scope and scope_id and prev_scope != scope_id:
+    br = session.get("blindReview")
+    has_cur_passed_review = bool(
+        isinstance(br, dict)
+        and br.get("status") == "passed"
+        and int(br.get("revision") or 0) == rev
+    )
+    if (has_cur_pass or has_cur_passed_review or detect_baseline_mutation) and prev_scope and scope_id and prev_scope != scope_id:
         scope_changed = True
         for entry in checks.values():
             if not isinstance(entry, dict):
@@ -563,9 +667,13 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
                 entry["treeStatus"] = "unreadable"
                 entry["reason"] = "scope_changed"
                 changed = True
+        if has_cur_passed_review:
+            invalidate_blind_review(session, reason="scope_changed")
+            newly_downgraded = True
+            changed = True
     elif (
         not stale_detected
-        and has_unbound_cur_pass
+        and (has_unbound_cur_pass or has_cur_passed_review or (detect_baseline_mutation and not has_cur_pass))
         and prev_wt.get("status") == "ok"
         and prev_scope == scope_id
         and prev_wt.get("digest")
@@ -574,16 +682,22 @@ def apply_worktree_check(session: dict[str, Any], config: dict[str, Any], snap: 
         stale_detected = True
 
     if stale_detected:
-        edited(session, config)
+        edited(session, config, mark_turn_edited=mark_turn_edited)
         invalidate_blind_review(session, reason="worktree_changed")
-        session["lastStopActionCount"] = -1
+        if mark_turn_edited:
+            session["lastStopActionCount"] = -1
         if not scope_changed or prev_scope in ("", scope_id):
             session["worktree"] = clean
         return True
 
     if scope_changed:
-        # 作用域变化时不覆写原有基线 worktree，仅将当前受影响通过项降级为未核实
-        if newly_downgraded:
+        # 作用域变化时不覆写原有基线 worktree，仅将当前受影响通过项降级为未核实；
+        # 若处于本轮写操作核验上下文（含 prev_wt 缺 scopeId 仅由 entry.treeScope 触发），统一走幂等 fail-closed
+        if detect_baseline_mutation and mark_turn_edited:
+            if not has_cur_pass:
+                return _fail_closed_without_cur_pass("scope_changed")
+            return _mark_turn_dirty_for_unverified_mutation("scope_changed")
+        if newly_downgraded and mark_turn_edited:
             session["lastStopActionCount"] = -1
         if changed:
             session["lastTestPassed"] = verdict(session)
@@ -1768,11 +1882,14 @@ def _sync_verdict(session: dict[str, Any]) -> bool | None:
     session["lastTestPassed"] = session["sessionLastTestPassed"] = result
     if result is True:
         session["dirtySinceLastTest"] = session["sessionDirtySinceLastTest"] = False
+        session["sessionExternalOnlyDirty"] = False
         session["compactCarryoverDirty"] = False
+        session["lastUnknownGapKey"] = ""
     elif session["revision"] or session["editedSourceFiles"] or session["sessionEditedFiles"]:
         session["sessionDirtySinceLastTest"] = True
         if session.get("turnSourceEdited") or session["editedSourceFiles"]:
             session["dirtySinceLastTest"] = True
+            session["sessionExternalOnlyDirty"] = False
     return result
 
 

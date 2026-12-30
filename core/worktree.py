@@ -383,6 +383,13 @@ def _snapshot_git(
             max_ms=max_ms, access_errors=acc_err,
         )
 
+    # 仅筛选与当前仓库相交的排除目录（子目录、仓库自身或其祖先目录）；
+    # 外部 plugin_data 等不相交目录提前滤除，避免大仓在 ls-files 循环内执行数千次冗余 Path.resolve() 系统调用
+    repo_excluded = [
+        ex for ex in excluded
+        if ex == repo_root or repo_root in ex.parents or ex in repo_root.parents
+    ]
+
     # 先校验所有明确声明的实际输入均严格留在授权仓库内、不含符号链接逃逸且非敏感凭据
     safe_declared: set[str] = set()
     for d_rel in sorted(declared_input_rels):
@@ -431,12 +438,13 @@ def _snapshot_git(
         rel = rel_bytes.decode("utf-8", "surrogateescape")
         if rel not in safe_declared and not is_source_file(rel):
             continue
-        try:
-            abs_p = (repo_root / rel).resolve(strict=False)
-        except OSError:
-            continue
-        if excluded and _is_excluded(abs_p, excluded):
-            continue
+        if repo_excluded:
+            try:
+                abs_p = (repo_root / rel).resolve(strict=False)
+            except OSError:
+                continue
+            if _is_excluded(abs_p, repo_excluded):
+                continue
         parts = meta.split(b" ")
         stage = parts[2].decode("ascii", "ignore") if len(parts) >= 3 else "0"
         idx_entries.append((rel, stage, meta))
@@ -479,15 +487,18 @@ def _snapshot_git(
             pos += 1
         if rel not in safe_declared and not is_source_file(rel):
             continue
-        try:
-            abs_p = (repo_root / rel).resolve(strict=False)
-        except OSError:
-            continue
-        if excluded and _is_excluded(abs_p, excluded):
-            continue
+        abs_p: Path | None = None
+        if repo_excluded or (xy == "??" and excluded_untracked_files):
+            try:
+                abs_p = (repo_root / rel).resolve(strict=False)
+            except OSError:
+                continue
+            if repo_excluded and _is_excluded(abs_p, repo_excluded):
+                continue
         if (
             xy == "??"
             and excluded_untracked_files
+            and abs_p is not None
             and abs_p in excluded_untracked_files
             and not _has_symlink_component_under(repo_root, rel)
         ):

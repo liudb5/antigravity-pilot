@@ -199,6 +199,7 @@ DEFAULT_SESSION: dict[str, Any] = {
     "lastRoute": "",
     "editedSourceFiles": [],
     "turnSourceEdited": False,
+    "turnMutatingAction": False,
     "hasHiddenEdits": False,
     "dirtySinceLastTest": False,
     "lastTestPassed": None,
@@ -264,6 +265,7 @@ DEFAULT_SESSION: dict[str, Any] = {
     "sessionLastTestCmd": "",
     "sessionLastTestPassed": None,
     "sessionDirtySinceLastTest": False,
+    "sessionExternalOnlyDirty": False,
     # 只读脱敏诊断：统计 run_command 宿主回调的字段完整性（仅计次，不保存任何内容）
     "hostPayloadStats": DEFAULT_HOST_PAYLOAD_STATS.copy(),
     # 独立脱敏证据计次：缺回执、补证成功/失败、确认失败与工作树快照超限

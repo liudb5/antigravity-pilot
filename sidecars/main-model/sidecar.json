@@ -1,0 +1,7 @@
+{
+  "command": "python3",
+  "args": ["-I", "-B", "../../hooks/desktop_router.py"],
+  "display_name": "AGY Pilot · 主模型自动选型",
+  "description": "在 macOS 自动选择主模型。支持按任务跨档升降和复用缓存。快速发送时核验原会话及回执，复杂任务升档失败时保护原请求。",
+  "restart_policy": "on-failure"
+}

@@ -59,6 +59,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sessionMode": "assist",
     "nextPromptPredictions": False,
     "quotaSaverMode": False,
+    # Personal preference only. A workspace cannot opt a user into extra model calls.
+    "autoModelRouting": False,
+    # Select a model only when another part of the workflow creates a child.
+    "subagentModelRouting": False,
+    # Only a personal setting can enable the macOS composer integration.
+    "desktopMainRouting": False,
+    # Personal opt-in to hold an unmatched submission and continue it in-place.
+    "desktopSubmitRouting": False,
+    # Personal opt-in only. Read a stable desktop draft before the send.
+    "desktopPreselectRouting": False,
     "preferBuiltinSubagents": True,
     "prePlanReview": False,
     "postPlanBlindReview": False,
@@ -205,6 +215,11 @@ _BOOL_FIELDS: frozenset[str] = frozenset(
         "planApprovalGuard",
         "nextPromptPredictions",
         "quotaSaverMode",
+        "autoModelRouting",
+        "subagentModelRouting",
+        "desktopMainRouting",
+        "desktopSubmitRouting",
+        "desktopPreselectRouting",
         "preferBuiltinSubagents",
         "prePlanReview",
         "postPlanBlindReview",
@@ -414,6 +429,7 @@ def load_config(
 
     global_raw = _read_json_file(resolved_dir / "config.json")
     merged.update({k: v for k, v in global_raw.items() if k in DEFAULT_CONFIG})
+    trusted_account_tier = merged["accountTier"] if merged.get("accountTier") in VALID_ACCOUNT_TIERS else "free"
     raw_cmd = merged.get("deliveryTestCmd")
     trusted_test_cmd = raw_cmd.strip()[:300] if isinstance(raw_cmd, str) else ""
     req_source = "global" if isinstance(global_raw.get("requiredChecks"), list) and global_raw.get("requiredChecks") else "default"
@@ -495,6 +511,8 @@ def load_config(
                     )
 
     cfg = normalize_config(merged)
+    # 自动选型仅采信个人全局 accountTier，避免不可信工作区提升免费账号的配额档位。
+    cfg["_trustedAccountTier"] = trusted_account_tier
     # 项目只声明验收项。锁内自定义权限始终取合并工作区前的用户配置（含空值）。
     if cfg["deliveryTestCmd"] != trusted_test_cmd:
         cfg["_trustedTestCmd"] = trusted_test_cmd
