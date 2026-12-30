@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-12-26",
+  "as_of": "2026-12-30",
   "codex": {
     "GPT-6.2 Sol": ["low", "medium", "high", "xhigh", "max"],
     "GPT-6.3 Astra": ["low", "medium", "high", "xhigh", "max"],
@@ -10,6 +10,7 @@
     "Gemini Neon": ["low", "medium", "high", "xhigh"],
     "Gemini Helium": ["low", "medium", "high", "xhigh"],
     "Gemini Carbon": ["low", "medium", "high"],
+    "Gemini Argon": ["low", "medium", "high"],
     "Gemini Hydrogen": ["low", "medium", "high", "xhigh"],
     "Claude Opus 5.5": ["low", "medium", "high"],
     "Claude Sonnet 5.5": ["low", "medium", "high"],

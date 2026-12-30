@@ -100,6 +100,7 @@ private struct Target: Equatable {
 }
 
 @MainActor private final class HostGuard {
+    static let verifiedVersion = "2.43.1"
     private var verified: NSRunningApplication?
     func foreground() throws -> NSRunningApplication {
         guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated,
@@ -107,7 +108,7 @@ private struct Target: Equatable {
               app.bundleURL?.path == "/Applications/Antigravity.app" else { throw Stop.host }
         if verified == nil || verified?.isTerminated != false || verified?.processIdentifier != app.processIdentifier {
             guard let url = app.bundleURL, let bundle = Bundle(url: url),
-                  bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == "2.43.1" else {
+                  bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == Self.verifiedVersion else {
                 throw Stop.unsupported
             }
             var code: SecCode?

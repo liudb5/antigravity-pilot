@@ -100,11 +100,16 @@ class AdvisorTest(unittest.TestCase):
         self.assertEqual(ask("指定 `GPT-6.2 Sol` medium，禁止委派")["model"], engine.SOL)
         self.assertEqual(ask("请用 Astra，推理强度高")["effort"], "High")
         for task, host in (("用 Gemini Carbon Extra 排查死锁", "antigravity"),
+                           ("用 Gemini Argon Extra 排查死锁", "antigravity"),
+                           ("不要用 Argon 排查死锁", "antigravity"),
                            ("use gpt-99.9-astra high", "codex"), ("use Luna ultra", "codex"),
                            ("用 Gemini Neon", "codex"), ("不要用 Astra 排查死锁", "codex")):
             result = ask(task, host)
             self.assertEqual(result["model"], "保持当前")
             self.assertTrue(result["warning"])
+        argon_ok = ask("用 Gemini Argon high 排查死锁", "antigravity")
+        self.assertEqual((argon_ok["model"], argon_ok["effort"]), (engine.ARGON, "高"))
+        self.assertFalse(argon_ok["warning"])
 
     def test_roles_are_not_strengths(self):
         r = ask("跨模块联动开发", "antigravity")

@@ -13,7 +13,9 @@ import unicodedata
 MAX_BYTES = 32 * 1024
 HOSTS = ("codex", "antigravity")
 SOL, ASTRA, LUNA, TERRA = "GPT-6.2 Sol", "GPT-6.3 Astra", "GPT-6 Luna", "GPT-6.1 Terra"
-NEON, HELIUM, CARBON, HYDROGEN = "Gemini Neon", "Gemini Helium", "Gemini Carbon", "Gemini Hydrogen"
+NEON, HELIUM, CARBON, ARGON, HYDROGEN = (
+    "Gemini Neon", "Gemini Helium", "Gemini Carbon", "Gemini Argon", "Gemini Hydrogen"
+)
 OPUS, SONNET, ORCH = "Claude Opus 5.5", "Claude Sonnet 5.5", "Orchestrator"
 # The snapshot can remove candidates, never create unsupported combinations.
 LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -21,7 +23,7 @@ SUPPORTED = {
     "codex": dict.fromkeys((SOL, ASTRA, LUNA, TERRA), LEVELS),
     "antigravity": {
         NEON: LEVELS[:4], HELIUM: LEVELS[:4], HYDROGEN: LEVELS[:4],
-        CARBON: LEVELS[:3], OPUS: LEVELS[:3], SONNET: LEVELS[:3], ORCH: ("roles",),
+        CARBON: LEVELS[:3], ARGON: LEVELS[:3], OPUS: LEVELS[:3], SONNET: LEVELS[:3], ORCH: ("roles",),
     },
 }
 LABELS = {
@@ -399,7 +401,7 @@ def available(catalog, host):
 
 _MODEL = re.compile(r"(?:只用|沿用|锁定|指定|切到|请用|使用|用|\buse|\bkeep|\bstick to)\s*"
                     r"((?:gpt[- ]?[\d.]*[- ]?|gemini |claude )?(?:astra|sol|terra|luna|neon|helium|"
-                    r"carbon|hydrogen|opus(?: 5\.5)?|sonnet(?: 5\.5)?|orchestrator)|gpt[- .\w]{1,24})\b", re.ASCII)
+                    r"carbon|argon|hydrogen|opus(?: 5\.5)?|sonnet(?: 5\.5)?|orchestrator)|gpt[- .\w]{1,24})\b", re.ASCII)
 _EFFORT = re.compile(r"(?<![a-z])(extra high|xhigh|extra|high|medium|light|low|max|ultra|persistent|极高|[高中低]档)(?![a-z])")
 
 
@@ -504,7 +506,7 @@ def recommend(text, host, catalog, signal=None):
         level = "xhigh"
         result["reason"] = "已排除多个假设，建议加深对矛盾证据的核查。"
     if re.search(r"(?:禁用|禁止使用|不要使用|不用|不要用|别用|do not use|don't use|avoid\b)\s*"
-                 r"(?:astra|luna|terra|sol\b|neon|helium|hydrogen|carbon|orchestrator|claude|gemini|gpt|opus|sonnet)", body):
+                 r"(?:astra|luna|terra|sol\b|neon|helium|hydrogen|carbon|argon|orchestrator|claude|gemini|gpt|opus|sonnet)", body):
         return dict(result, warning="存在模型排除条件，请按原限制核对可用选项。")
     if host == "antigravity" and ("不委派" in mode or re.search(r"单模型|single model", body)):
         if locked == ORCH:
@@ -525,7 +527,7 @@ def recommend(text, host, catalog, signal=None):
         level = fixed
     if locked and level not in choices.get(locked, ()):
         return dict(result, warning="指定模型与所需档位无法同时核实，请手动确认。")
-    if deep and (level in ("low", "medium") or locked and locked not in (NEON, CARBON, OPUS, ASTRA)):
+    if deep and (level in ("low", "medium") or locked and locked not in (NEON, CARBON, ARGON, OPUS, ASTRA)):
         result["warning"] = "保留指定选项。任务风险较高，应另行复核关键假设。"
     if host == "codex":
         backups = () if deep or family == "visual" else ((SOL, "medium"), (ASTRA, "medium"))
