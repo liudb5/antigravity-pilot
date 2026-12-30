@@ -1,6 +1,8 @@
 ---
 name: pilot-release-check
-description: Judge whether a code change is ready to merge or hand off. Reconcile CI and local runs with the final diff, flag weakened tests, and identify missing verification. Use for release readiness, post-fix acceptance, 交付验收, 合并前复核 or 测试结果复核. Skip routine debugging, implementation, general reviews and release notes without a readiness question.
+description: Assess merge or handoff readiness by reconciling CI/local checks with the final diff, flagging weakened assertions, and listing missing coverage (交付验收、合并前复核、测试结果复核). Skip routine coding, debugging, or general reviews without a readiness question.
+license: MIT
+compatibility: Optional Python 3.8+ standard library for helper scripts; works manually without scripts.
 metadata:
   version: "0.1.0"
 ---

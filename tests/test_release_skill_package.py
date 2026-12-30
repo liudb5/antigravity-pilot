@@ -54,6 +54,11 @@ class Distribution(unittest.TestCase):
     def test_package_outside_checkout(self):
         package_skill.build(self.dist)
         verify_skill.verify(self.dist)
+        skill_md = (package_skill.SOURCE / "SKILL.md").read_text(encoding="utf-8")
+        openai_yaml = (package_skill.SOURCE / "agents/openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("license: MIT", skill_md)
+        self.assertIn("compatibility:", skill_md)
+        self.assertIn("allow_implicit_invocation: true", openai_yaml)
 
     def test_fail_on_bad_digest(self):
         package = package_skill.build(self.dist)
