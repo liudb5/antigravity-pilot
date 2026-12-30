@@ -29,6 +29,12 @@ Use a local Antigravity installation with plugin support and Python 3.8 or later
 
 Ask the agent to perform the checks. Pilot records the results reported by the host. Configuration alone never executes a command.
 
+### Automatic model selection
+
+Send the task once in your normal Antigravity chat. With a lightweight default and the personal `autoModelRouting` preference enabled, the main model handles simple work directly. For harder tasks it can request Medium, High or Extra High in one call. Each turn starts fresh. The main conversation handles tools and verification. Model availability and billing depend on the host.
+
+The optional `desktopMainRouting` preference uses a macOS local global-plugin sidecar with an authorized Cua Driver installation and the Chinese Antigravity desktop UI. New chats choose one of four effort levels on `Gemini Helium` by default (with personal `pro_ultra` upgrading Extra to `Gemini Neon`). Existing chats retain the current model unless an upgrade is needed, and brief proofs on warm cache can stay within the same family at Extra effort. With `desktopSubmitRouting`, submit immediately. The personal `desktopPreselectRouting` option can preselect a model during a pause in typing. Preselected requests run directly. For a mismatch the hook switches models in the background and stops the original request only after observing a visible continuation queued in the verified chat. If the window is already minimized or the chat has changed, the original request continues at the submitted level. Per-turn instructions reinforce output limits without a second inference. See [configuration](docs/configuration.md#自动选型) for limitations.
+
 ### Deciding when to start a new conversation
 
 In the current conversation's side panel open **总览 → 判断下一步**. Enter the next task and preview the recommendation, Advisor model suggestion and first message locally. The default assisted mode waits for a click before requesting a new background conversation in the same project. Reminder mode only offers a preview and copy. Automatic mode lets you authorize one independent task to start after the current turn ends normally and all work is idle. Keep the overview open. Unverified hosts offer manual copy. Pilot never resubmits an existing chat message.
