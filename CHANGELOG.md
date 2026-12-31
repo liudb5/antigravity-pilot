@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.5.1（2026-12-31）
+
+### 验收护栏与跨平台工作树稳定性
+
+- **全量单测严格超集消解历史非必需失败**（`core/verification.py`、`hooks/state.py`）：在更高源码修订跑通同工具链全量测试后，自动消解更早修订的非必需局部 `priorFailure` 并清零 `compactCarryoverDirty`；同时严格守住必需检查、跨工具类型、参数降级（如 `-race`）、同修订防 flaky、`pytest -o` 覆盖采集与 Go `-tags` 非单调超集等安全红线。
+- **精确识别 `/compact` 与宿主取消文案**（`hooks/transcript_tail.py`、`hooks/engine.py`、`core/failure_tracker.py`）：排除普通工具输出、后台单测日志与讨论问句中的 `/compact` 字面文本误判，对宿主真实 `CHECKPOINT` 按步号去重防止跨轮反复置脏；补充识别 Antigravity 取消后台任务的美式文案（`Tool execution was canceled` / `Task id ... was canceled`），不再误记为失败。
+- **统一 Git 生效内容摘要与跨平台行尾对齐**（`core/worktree.py`）：改为按受关注文件的最终生效工作区内容（索引 + 工作区差异 + 声明输入）建模，使已测通代码执行 `git add` / `git commit` / `git commit --amend` 后保持摘要稳定不再误标 `stale`；对含 CR 或启用 `.gitattributes` / `.git/info/attributes` 的普通文件批量调用纯只读 `git hash-object` 对齐 `core.autocrlf=true`（Windows 默认）与行尾规范化结果，并附并发改盘 `lstat` 复核（纯 LF 无 `.gitattributes` 仓库零额外子进程开销）。
+
+### 交互体验、路由与 CI
+
+- **Stop 拉回防重复下一条建议**（`hooks/engine.py`）：开启 `nextPromptPredictions` 时，在 `PreInvocation` 与 Stop Hook 拉回提示中明确约束同一回合内不重复总结或再次附带已有建议，同时保持脱敏审计日志洁净。
+- **`/run-workflow` 批处理修饰词匹配修复**（`core/intent_router.py`）：支持在 `每个/所有/全部/各个`（及英文 `every/each/all`）与 `文件/模块/文档/脚本` 之间带语言或类型修饰词（如「把 docs 目录下所有 markdown 文件逐个检查死链」），同时保持单文件修改不被误判。
+- **CI 升级至 Node 24**（`.github/workflows/ci.yml`）：将 `actions/checkout`、`actions/setup-python`、`actions/setup-node` 升级至 `v7`，覆盖 Linux / macOS / Windows 及 Python 3.8–3.11 全矩阵。
+
 ## 1.5.0（2026-12-31）
 
 ### 统一命令与模型导航大脑
