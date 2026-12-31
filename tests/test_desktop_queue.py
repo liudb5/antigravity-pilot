@@ -155,7 +155,9 @@ class TestDesktopQueue(unittest.TestCase):
         with patch.object(ds.dr, "driver", return_value={"ok": True, "value": ["queued", 230]}) as driver:
             self.assertTrue(ds._queue_original(self.data, self.ready, self.job, self.prompt, current))
         script = driver.call_args_list[0].kwargs["script"]
-        params = json.loads(script.partition("\n")[0].removeprefix("const job=").removesuffix(";"))
+        header = script.partition("\n")[0]
+        self.assertTrue(header.startswith("const job=") and header.endswith(";"))
+        params = json.loads(header[len("const job="):-1])
         self.assertEqual((params["family"], params["effort"]), ("Gemini Hydrogen", "极高"))
         self.assertEqual(ds._read(self.data/ds.SLOT)["model"], "gemini-4-hydrogen-xhigh")
 
