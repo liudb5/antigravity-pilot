@@ -24,8 +24,9 @@ sys.path.insert(0, str(ROOT))
 from core import verification
 from hooks.config import DEFAULT_CONFIG, save_config
 from hooks.engine import process_hook_event
-from hooks.routing import estimate_turn_mode, evaluate_routing_candidate, parse_turn_directives
+from hooks.routing import estimate_turn_mode, parse_turn_directives
 from hooks.state import load_session
+from scripts.routing_eval import evaluate_routing_candidate
 
 OFFLINE_CASES_PATH = ROOT / "evals" / "offline_eval_cases.json"
 ROUTING_CASES_PATH = ROOT / "evals" / "routing_cases.json"

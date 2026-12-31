@@ -326,8 +326,8 @@ class Integrity(unittest.TestCase):
     def test_ts_scope_and_comments(self):
         old = "it('a', () => expect(a).toBe(1));\nit('b', () => expect(b).toBe(2));"
         new = "it('a', () => {});\nit('b', () => {expect(b).toBe(2);expect(c).toBe(3)});"
-        check = detect_test_assertion_weakening("apply_edits", {
-            "edits":[{"path":"a.spec.ts", "target":old, "replacement":new}]})
+        check = detect_test_assertion_weakening("edit_file", {
+            "Path": "a.spec.ts", "Edits": [{"Target": old, "Replacement": new}]})
         self.assertEqual(check["droppedAssert"], 1)
         self.assertIsNone(detect_test_assertion_weakening("edit_file", {
             "path":"a.spec.ts", "target":old, "replacement":old + "\n// test.skip(x)"}))

@@ -310,6 +310,12 @@ def detect_subagent_or_swarm_worker(
 ) -> bool:
     """判定当前 Hook 事件是否来自子 Agent 或 Swarm Worker 会话（fail-open：无法判定时视为普通主会话）。"""
     if isinstance(payload, dict):
+        # 优先采用官方标准公共字段 rootConversationId（主会话等于 conversationId，子会话不等）
+        root_cid = payload.get("rootConversationId")
+        conv_cid = payload.get("conversationId")
+        if isinstance(root_cid, str) and root_cid.strip() and isinstance(conv_cid, str) and conv_cid.strip():
+            if root_cid.strip() != conv_cid.strip():
+                return True
         for flag_key in ("isSubagent", "is_subagent", "isSwarmWorker", "is_swarm_worker"):
             if payload.get(flag_key) is True:
                 return True
@@ -3729,3 +3735,41 @@ def has_failure_after_step(path: Path | None, step: int | None) -> bool | None:
         if (code is not None and code != 0) or (err and status in ("ERROR", "FAILED", "FAILURE")):
             return True
     return False if saw_anchor else None
+
+
+def lookup_last_assistant_reply(
+    path: Path | None,
+    *,
+    tx_anchors: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    max_scan: int = 64,
+) -> str:
+    """只读读取紧邻本轮之前的最近一条可见助手回复文本（fail-closed：不可信日志或跨多条用户消息返回空串）。
+
+    用于核验用户回复单个数字（如 `1`）所指代的编号建议原文，严禁把无关历史消息错当上一条回复。
+    """
+    if not path or not isinstance(path, Path):
+        return ""
+    if not is_trusted_transcript_against_anchors(path, tx_anchors, require_window_coverage=False):
+        return ""
+
+    skipped_current_user = False
+    scanned = 0
+    for rec in _iter_tail_records(path):
+        scanned += 1
+        if scanned > max_scan:
+            break
+        rec_type = str(rec.get("type") or "").upper()
+        source = str(rec.get("source") or "").upper()
+        if rec_type == "USER_INPUT" and source in ("", "USER_EXPLICIT"):
+            if skipped_current_user:
+                # 连续多条用户输入且期间无助手回复，拒绝匹配更早历史回复
+                return ""
+            skipped_current_user = True
+            continue
+        if rec_type != "PLANNER_RESPONSE":
+            continue
+        for field in ("content", "response", "text"):
+            val = rec.get(field)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""

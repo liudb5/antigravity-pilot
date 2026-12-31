@@ -72,14 +72,14 @@ class TestAssertionReview(unittest.TestCase):
                              "Deletion is represented by an empty string.")
 
     def test_different_tests_do_not_cancel_each_other(self):
-        hunks = [
-            {"target": "def test_total():\n    assert total == 100\n",
-             "replacement": "def test_total():\n    pass\n"},
-            {"target": "def test_tax():\n    assert tax > 0\n",
-             "replacement": "def test_tax():\n    assert tax > 0\n    assert tax == 5\n"},
+        edits = [
+            {"Target": "def test_total():\n    assert total == 100\n",
+             "Replacement": "def test_total():\n    pass\n"},
+            {"Target": "def test_tax():\n    assert tax > 0\n",
+             "Replacement": "def test_tax():\n    assert tax > 0\n    assert tax == 5\n"},
         ]
-        event = {"edits": [{"path": self.path, "hunks": hunks}]}
-        self.assertIsNotNone(audit("apply_edits", event),
+        event = {"Path": self.path, "Edits": edits}
+        self.assertIsNotNone(audit("edit_file", event),
                              "An extra assertion in test_tax cannot cover test_total.")
 
     def test_equal_check_with_new_comment_is_safe(self):

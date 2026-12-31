@@ -23,7 +23,6 @@ from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
 from hooks.guards import (  # noqa: E402
     FILE_READ_TOOLS,
-    FILE_SEARCH_TOOLS,
     FILE_WRITE_TOOLS,
     SUBAGENT_DISPATCH_TOOLS,
     check_command_sensitive_read,
@@ -32,7 +31,6 @@ from hooks.guards import (  # noqa: E402
     check_outbound_network,
     extract_command_line,
     extract_file_paths,
-    extract_search_targets,
     is_artifact_only_path,
     is_outside_workspace,
     is_protected_guard_config_path,
@@ -70,6 +68,7 @@ from hooks.transcript_tail import (  # noqa: E402
     is_trusted_transcript_for_read,
     is_verified_main_session_transcript_file,
     latest_step_index,
+    lookup_last_assistant_reply,
     lookup_planner_launch_call_id,
     lookup_planner_step_bounds,
     lookup_planner_step_calls,
@@ -136,6 +135,7 @@ _TURN_RESET: dict[str, Any] = {
     "lastStopActionCount": -1, "pauseRetries": False, "pauseRetriesStep": None, "pauseRetriesSeq": 0,
     "postPlanReviewDone": False,
     "postPlanReviewPrompted": False,
+    "hadTurnFailureRecovery": False,
 }
 
 # 纯只读或独立沙箱/桌面型子代理：不直接修改项目仓库源码，返回后不置本轮写操作标记
@@ -2256,10 +2256,11 @@ def _policy_messages(
     prefer_builtin = bool(config.get("preferBuiltinSubagents", True))
     pre_plan_rev = bool(config.get("prePlanReview", False))
     post_plan_rev = bool(config.get("postPlanBlindReview", False))
+    learn_suggested = bool((session or {}).get("learnSuggested"))
     gate_req_cmds = verification.required_commands(config) if config.get("deliveryTestGate") else []
     policy_key = (
         f"{routing_mode}|{badge_mode}|{account_tier}|quiet={int(config.get('hookNoticeMode') == 'off')}|pred={int(pred_on)}|quota={int(quota_on)}"
-        f"|builtin={int(prefer_builtin)}|preplan={int(pre_plan_rev)}|postrev={int(post_plan_rev)}"
+        f"|builtin={int(prefer_builtin)}|preplan={int(pre_plan_rev)}|postrev={int(post_plan_rev)}|learn={int(learn_suggested)}"
     )
     policy_key += f"|solo={int(bool((session or {}).get('turnOverrides', {}).get('noAgents')))}"
     if auto_model:
@@ -2288,7 +2289,11 @@ def _policy_messages(
 
     if account_tier == "pro_ultra":
         msgs.append(
-            "[AGY Pilot 配额档位] 当前账号为 Pro/Ultra 档位。不要主动要求用户切换 /boost。"
+            "[AGY Pilot 配额档位] 当前账号为 Pro/Ultra 档位：常规任务直接推进；仅遇死锁、竞态、复杂并发或连续排查受阻时，主动建议用户使用 /boost 深度攻坚。"
+        )
+    if pred_on and learn_suggested:
+        msgs.append(
+            "[AGY Pilot 经验沉淀提醒] 上轮经历了排坑/熔断恢复并已验绿：请在末尾下一条预测中优先包含一条 `/learn` 建议，方便用户沉淀排坑规则或 Skill。"
         )
 
     no_agents = (session or {}).get("turnOverrides", {}).get("noAgents", False)
@@ -2342,6 +2347,7 @@ def _build_pre_invocation_notice(
     *,
     model_name: str = "",
     prev_model_name: str = "",
+    user_input: str = "",
 ) -> tuple[str, bool]:
     """构建 PreInvocation 零 Token 实时提示文案，返回 (markdown, has_special_event)。"""
     on_off = {True: "开启", False: "关闭"}
@@ -2350,12 +2356,18 @@ def _build_pre_invocation_notice(
     breaker_on = bool(session.get("circuitBreakerTripped") and breaker_mode != "off")
     plan_on = _plan_locked(session, config)
     can_prompt = breaker_mode == "force_ask" and not plan_on and not directives.get("readOnlyOnly")
+    approved_opt = directives.get("approvedByOptionNum")
+    approval_tag = (
+        f"✅ 已按选项 {approved_opt} 批准执行"
+        if isinstance(approved_opt, int) and approved_opt >= 1
+        else "✅ 已批准执行"
+    )
     candidates = (
         (directives.get("skipTests"), "⏭️ 本轮跳过测试门禁"),
         ("maxRetries" in directives, f"🔁 重试上限={directives.get('maxRetries')}"),
         (directives.get("readOnlyOnly"), "🔒 只读锁定"),
         (directives.get("skipApproval"), "⚡ 跳过审批"),
-        (directives.get("isApproval"), "✅ 已批准执行"),
+        (directives.get("isApproval"), approval_tag),
         (isinstance(pred, bool), f"💡 已{on_off.get(pred)}下一条预测"),
         (isinstance(quota, bool), f"💰 已{on_off.get(quota)}省额保缓存"),
         (directives.get("breakerUnlocked"), "🔓 已解除熔断锁"),
@@ -2380,10 +2392,19 @@ def _build_pre_invocation_notice(
     if mode == "off" or mode == "non_trivial" and mode_key == "L0":
         return (f"> 🛡️ AGY Pilot{suffix}", True) if has_special_event else ("", False)
 
-    from hooks.routing import MODE_BADGES  # noqa: PLC0415
+    from core.intent_router import pre_invocation_command_hint  # noqa: PLC0415
+    from hooks.routing import MODE_BADGES, effective_account_tier  # noqa: PLC0415
 
     badge = MODE_BADGES.get(mode_key, MODE_BADGES["L0"])["badge"]
-    return f"> {badge}（预判）· 零外联护栏运行中{suffix}", has_special_event
+    cmd_hint = pre_invocation_command_hint(
+        user_input,
+        mode_key,
+        account_tier=effective_account_tier(config),
+        has_history=bool(session.get("lastTurnInputHash")),
+        breaker_active=breaker_on,
+    )
+    cmd_suffix = f" · {cmd_hint}" if cmd_hint else ""
+    return f"> {badge}（预判）· 零外联护栏运行中{suffix}{cmd_suffix}", has_special_event
 
 
 def _handle_session_start(
@@ -2901,7 +2922,12 @@ def _handle_pre_invocation(
     if is_host_idle_notice(user_input):
         return {}
     # 懒加载：路由正则仅新一轮用户输入时需要，避免每次工具调用都编译
-    from hooks.routing import estimate_turn_mode, model_routing_message, parse_turn_directives  # noqa: PLC0415
+    from hooks.routing import (  # noqa: PLC0415
+        estimate_turn_mode,
+        parse_numbered_reply_option,
+        parse_turn_directives,
+        resolve_numbered_prediction_directives,
+    )
 
     initial_steps = payload.get("initialNumSteps")
     invocation_num = payload.get("invocationNum")
@@ -3101,11 +3127,32 @@ def _handle_pre_invocation(
 
         if is_new_turn:
             directives = parse_turn_directives(user_input)
+            if re.match(r"^\s*/learn\b", user_input, re.IGNORECASE):
+                session["learnSuggested"] = False
             # 单词确认（ok/确认/lgtm）只在确有待批准的 Plan 时生效，避免回答无关问题时误批准并解除熔断
-            if directives.get("shortApproval") and not (
-                session.get("planLockActive") and not session.get("planApproved")
-            ):
+            plan_awaiting = bool(session.get("planLockActive") and not session.get("planApproved"))
+            if directives.get("shortApproval") and not plan_awaiting:
                 directives["isApproval"] = False
+            # Fail-Closed 数字回复解锁 Plan 锁：仅当处于待审批 Plan 锁、输入单编号、且可信日志中上一条助手回复的
+            # 对应编号条目本身构成明确计划批准时才解锁；普通方案选择/只读条目一律拒绝，熔断保持独立隔离
+            if (
+                plan_awaiting
+                and not directives.get("isApproval")
+                and not directives.get("readOnlyOnly")
+                and not directives.get("planRequested")
+                and not directives.get("skipApproval")
+            ):
+                opt_num = parse_numbered_reply_option(user_input)
+                if opt_num is not None:
+                    last_reply = lookup_last_assistant_reply(
+                        transcript_path, tx_anchors=_session_active_tx_anchors(session)
+                    )
+                    resolved_opt = resolve_numbered_prediction_directives(opt_num, last_reply)
+                    if resolved_opt:
+                        directives["isApproval"] = True
+                        directives["approvedByOptionNum"] = resolved_opt["approvedByOptionNum"]
+                        if resolved_opt.get("unlockBreaker"):
+                            directives["unlockBreaker"] = True
             had_prev_turn = bool(session.get("lastTurnInputHash"))
             user_row_seen = has_new_explicit_user if had_prev_turn else (latest_user_step is not None)
             had_pending_boundary = bool(session.get("turnPendingConfirm") or session.get("userRowPending"))
@@ -3280,6 +3327,8 @@ def _handle_pre_invocation(
                 session["sessionPredictionsOverride"] = directives["nextPromptPredictions"]
             if "quotaSaverMode" in directives:
                 session["sessionQuotaSaverOverride"] = directives["quotaSaverMode"]
+            if directives.get("breakerUnlocked"):
+                session["hadTurnFailureRecovery"] = True
             if session.get("userRowPending"):
                 # 新回合已开始但用户行尚未落盘：记住本轮起点，补到后据此保留其后的无步号失败与编辑
                 _push_turn_mark(session, initial_steps, reset=True)
@@ -3335,6 +3384,7 @@ def _handle_pre_invocation(
                     config,
                     model_name=model_name,
                     prev_model_name=prev_model,
+                    user_input=user_input,
                 )
                 if notice_md and (notice_mode == "all" or (notice_mode == "events_only" and has_special)):
                     inject_steps.append(_user_markdown_step(notice_md))
@@ -3413,8 +3463,6 @@ def _handle_pre_invocation(
                         from hooks.routing import desktop_output_rule
 
                         output_rule = desktop_output_rule(user_input)
-            elif not config.get("subagentModelRouting"):
-                messages.append(model_routing_message(main_only=_auto_main_only(config, session)))
         ro_active = bool(overrides.get("readOnlyOnly"))
         breaker_mode = _breaker_mode(config)
         breaker_active = bool(session.get("circuitBreakerTripped") and breaker_mode != "off")
@@ -3451,6 +3499,8 @@ def _handle_pre_invocation(
                 plan_msg = "[AGY Pilot Plan 守卫] 当前处于规划锁状态：请先输出清晰实施计划，等待用户批准后再修改源码。"
                 if config.get("prePlanReview") and not overrides.get("skipPlanReview") and not overrides.get("noAgents"):
                     plan_msg += "（已开启写前计划冷审：提交方案前可先派 1 轮内置只读 research 查跨文件引用方遗漏。）"
+                if _effective_predictions(config, session):
+                    plan_msg += "（若末尾附编号预测且某项代表批准计划，请在选项中包含“批准计划”或“确认执行”等明确批准词，以便用户直接回复数字解锁。）"
                 messages.append(plan_msg)
 
         policy_key, policy_msgs = _policy_messages(config, session)
@@ -3583,9 +3633,6 @@ def _handle_pre_tool_use(
                 confirmation = "[AGY Pilot 隐私守卫] 目标路径命中敏感凭据保护规则。"
                 if privacy_mode == "deny" or tool_name in FILE_READ_TOOLS:
                     return decide(privacy_mode, confirmation)
-        elif tool_name in FILE_SEARCH_TOOLS:
-            if any(is_sensitive_path(t, config) for t in extract_search_targets(args)):
-                return decide(privacy_mode, "[AGY Pilot 隐私守卫] 检索范围命中敏感凭据保护规则，已禁止检索。")
         elif tool_name == "run_command":
             cmd_reason = check_command_sensitive_read(cmd, config)
             if cmd_reason:
@@ -3622,13 +3669,6 @@ def _handle_pre_tool_use(
             return decide("ask", "[AGY Pilot Plan 守卫] 计划尚未获批，该终端命令可能修改文件，请确认是否执行。")
         if confirmation:
             return decide("force_ask", confirmation)
-
-    # 2.5 硬拦截 exit_plan_mode 防只读 Plan Mode 偷跑（仅主会话）
-    if tool_name == "exit_plan_mode" and plan_locked:
-        return decide("deny", (
-            "[AGY Pilot Plan 守卫] 计划尚未获得用户明确批准，已禁止调用 exit_plan_mode 跳过审批。"
-            "请先在对话正文中输出完整计划并等待用户回复批准。"
-        ))
 
     # 3. 写文件工具的只读覆写 / Plan 审批锁 / 熔断守卫（主会话）与自保护 / 工作区边界守卫（全会话）
     if tool_name in FILE_WRITE_TOOLS:
@@ -4796,8 +4836,6 @@ def _handle_post_tool_use(
     tool_name = normalize_tool_name(tool_call.get("name"))
     tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
-    if tool_name == "apply_edits" and args.get("dryRun") is True:
-        return {}
     cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
     step = payload.get("stepIdx", payload.get("step_idx"))
     step_int = step if type(step) is int else None
@@ -4845,7 +4883,7 @@ def _handle_post_tool_use(
                 update_session(conv_id, _mark_ip_mutating, data_dir=data_dir)
         return {}
     raw_payload_error = bool(str(payload.get("error") or "").strip())
-    raw_payload_code = payload.get("exitCode", payload.get("exit_code"))
+    raw_payload_code = results.extract_result_exit_code(payload)
     has_payload_exit_code = type(raw_payload_code) is int
     if raw_payload_error or host_status in ("ERROR", "FAILED", "FAILURE"):
         evidence_source = "payload_error"
@@ -5820,6 +5858,7 @@ def _handle_post_tool_use(
                     else:
                         clear_breaker_state(session)
                         breaker_unlocked = True
+                        session["hadTurnFailureRecovery"] = True
                         changed = True
 
         if rejected_breaker_ask:
@@ -5989,8 +6028,11 @@ def _handle_post_tool_use(
             changed = True
 
             results.trip_breaker_if_needed(session, config)
+            if post_is_check and final_status == "failed":
+                session["hadTurnFailureRecovery"] = True
             if not was_tripped and session.get("circuitBreakerTripped"):
                 breaker_triggered = True
+                session["hadTurnFailureRecovery"] = True
                 changed = True
 
         is_mutating_cmd = bool(
@@ -6297,12 +6339,25 @@ def _handle_stop(
             phase_changed = matches_stop_turn and _set_session_advice_phase(
                 session, "idle" if normal_stop and not still_blocked else "blocked"
             )
+            learn_marked = False
+            if (
+                not still_blocked
+                and not continuation_active
+                and not payload.get("error")
+                and bool(session.get("turnSourceEdited") or session.get("editedSourceFiles"))
+                and verification.verdict(session) is True
+                and (session.get("hadTurnFailureRecovery") or int(session.get("retryCount") or 0) >= 2)
+            ):
+                if not session.get("learnSuggested") or session.get("hadTurnFailureRecovery"):
+                    session["learnSuggested"] = True
+                    session["hadTurnFailureRecovery"] = False
+                    learn_marked = True
             attached = _attach_stop_receipt_summary(session, config)
             if pending_confirm_active:
                 session["turnPendingConfirm"] = False
                 session["turnPendingMarks"] = []
                 return True
-            return reconciled or attached or phase_changed or route_closed
+            return reconciled or attached or phase_changed or route_closed or learn_marked
 
         # 最终复用通过记录前按工作树摘要核对实际文件：
         # 若采样期间或本次延迟补证改变了 revision / checkSeq / worktree / 当前 passed 快照（含同序写回），

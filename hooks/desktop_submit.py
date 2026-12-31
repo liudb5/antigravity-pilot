@@ -16,26 +16,18 @@ import subprocess
 import sys
 import time
 
+from core.model_catalog import (
+    CLI_ID_TO_FAMILY as MODELS,
+    CLI_SUPPORTED_TIERS as SUPPORTED_TIERS,
+    EFFORT_LABELS,
+    FAMILY_TO_CLI_ID as MODEL_IDS,
+    desktop_models_for_tier,
+    effective_account_tier,
+)
 from hooks import desktop_router as dr
 from hooks.config import atomic_write_json, file_lock, load_config
-from hooks.routing import EFFORT_LABELS, desktop_models_for_tier, effective_account_tier
 from hooks.transcript_tail import is_verified_main_session_transcript_file, read_transcript_tail
 
-MODELS = {
-    "gemini-helium": "Gemini Helium",
-    "gemini-4-hydrogen": "Gemini Hydrogen",
-    "gemini-4-neon": "Gemini Neon",
-    "gemini-4-carbon": "Gemini Carbon",
-    "gemini-4-argon": "Gemini Argon",
-}
-SUPPORTED_TIERS = {
-    "gemini-helium": ("low", "medium", "high", "xhigh"),
-    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
-    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
-    "gemini-4-carbon": ("low", "medium", "high"),
-    "gemini-4-argon": ("low", "medium", "high"),
-}
-MODEL_IDS = {name: key for key, name in MODELS.items()}
 PREFIX = "【AGY 自动选档 · "
 PROMPT = "】" + dr.desktop_ax._CONTROL
 MARK = "AGY Pilot · "

@@ -102,6 +102,44 @@
         <button id="btn-unlock-banner" class="btn btn-sm btn-warning" type="button">一键解锁</button>
       </div>
 
+      <div id="learn-alert-banner" class="learn-banner hidden">
+        <div class="alert-banner-copy">
+          <strong>本轮排坑已验证通过，建议沉淀 <code>/learn</code></strong>
+          <span>将本次排查根因、校验命令或踩坑规范提炼为本地 Rule / Skill。</span>
+        </div>
+        <div class="btn-group">
+          <button id="btn-copy-learn" class="btn btn-xs btn-primary" type="button">复制 /learn</button>
+          <button id="btn-dismiss-learn" class="btn btn-xs btn-ghost" type="button">忽略</button>
+        </div>
+      </div>
+
+      <section class="panel-card" id="task-navigator-card" aria-label="发前任务导航">
+        <div class="section-head">
+          <span class="section-title">发前任务导航</span>
+          <span class="section-tag">命令 + 模型/力度</span>
+        </div>
+        <textarea class="mono-input" id="nav-task-input" maxlength="2000" rows="2" placeholder="输入准备发送的任务，本地分析推荐的官方命令、模型与思考力度（请勿填密钥）"></textarea>
+        <div class="btn-group">
+          <button id="nav-analyze-btn" class="btn btn-primary btn-sm" type="button">分析命令与模型</button>
+          <button id="nav-clear-btn" class="btn btn-ghost btn-xs hidden" type="button">清空</button>
+        </div>
+        <div id="nav-result" class="nav-result hidden">
+          <div class="nav-badges">
+            <span class="pill-badge nav-cmd-pill" id="nav-cmd-badge">直接发送</span>
+            <span class="pill-badge nav-model-pill" id="nav-model-badge">Gemini Helium · 中</span>
+            <span class="pill-badge hidden" id="nav-auto-badge">自动选型</span>
+          </div>
+          <div class="nav-reason" id="nav-reason"></div>
+          <div class="proof-hint" id="nav-action"></div>
+          <div class="proof-hint hidden" id="nav-tips"></div>
+          <div class="btn-group">
+            <button id="nav-copy-prefixed" class="btn btn-secondary btn-xs" type="button">复制带命令前缀</button>
+            <button id="nav-copy-cmd" class="btn btn-ghost btn-xs hidden" type="button">仅复制命令</button>
+          </div>
+        </div>
+        <div role="status" class="proof-hint" id="nav-status"></div>
+      </section>
+
       <section class="panel-card focus-card">
         <div class="section-head"><span class="section-title" id="home-context">最近会话</span>
           <button type="button" class="btn btn-ghost btn-xs" data-open="sessions">全部会话 →</button></div>
@@ -259,6 +297,21 @@
           </div>
         </div>
 
+        <div class="control-block">
+          <div class="control-label-row">
+            <span class="control-label">模型自动选型模式</span>
+            <span class="section-tag" id="tag-modelRoutingMode">关闭</span>
+          </div>
+          <div class="seg-group seg-grid-2" id="cfg-modelRoutingMode" data-config-key="modelRoutingMode" role="radiogroup" aria-label="模型自动选型模式">
+            <button class="seg-btn active" type="button" data-value="off">关闭</button>
+            <button class="seg-btn" type="button" data-value="subagent_only">仅子 Agent</button>
+            <button class="seg-btn" type="button" data-value="pilot_deep">按需升档</button>
+            <button class="seg-btn" type="button" data-value="desktop_auto">桌面全自动</button>
+          </div>
+          <p class="control-desc" id="desc-modelRoutingMode">保持当前主模型不变，由你手动切换模型与思考力度。</p>
+          <div id="desktop-status-bar" class="desktop-status-bar hidden"></div>
+        </div>
+
         <div class="divider"></div>
 
         <div class="toggle-stack">
@@ -299,44 +352,44 @@
 
       <section class="panel-card">
         <div class="section-head">
-          <span class="section-title">五级任务自动路由矩阵</span>
-          <span class="section-tag">L0–L4</span>
+          <span class="section-title">任务路由与官方命令速查</span>
+          <span class="section-tag">L0–L4 · 全量命令</span>
         </div>
         <div class="track-list">
           <article class="track-card track-l0">
             <div class="track-head">
-              <span class="track-badge">L0 直出</span>
-              <span class="track-cmd">默认直行</span>
+              <span class="track-badge">L0 直出 / 轻操作</span>
+              <span class="track-cmd">直发 · /btw · /browser · /run-workflow</span>
             </div>
-            <p class="track-desc">纯问答、只读排查或 1–2 文件 ≤30 行微调，直接落地并局部验证。</p>
+            <p class="track-desc">常规单点修改直接发（Helium 低/中）；中途旁路问用 <code>/btw</code>；页面视觉验收用 <code>/browser</code>；多文件同清单批查用 <code>/run-workflow</code>。</p>
           </article>
           <article class="track-card track-l1">
             <div class="track-head">
-              <span class="track-badge">L1 澄清</span>
-              <code class="track-cmd">/grill-me</code>
+              <span class="track-badge">L1 澄清对齐</span>
+              <code class="track-cmd">/grill-me · /plan /grill-me</code>
             </div>
-            <p class="track-desc">需求模糊或存在互斥技术选型，先集中选择题对齐约束再编码。</p>
+            <p class="track-desc">需求模糊或存在互斥技术选型，用 <code>/grill-me</code> 逐题收敛约束；叠加规划时用 <code>/plan /grill-me</code>。</p>
           </article>
           <article class="track-card track-l2">
             <div class="track-head">
-              <span class="track-badge">L2 规划</span>
-              <code class="track-cmd">/plan</code>
+              <span class="track-badge">L2 规划 / 分叉</span>
+              <code class="track-cmd">/plan · /fork · /goal</code>
             </div>
-            <p class="track-desc">跨模块重构、接口变更或单文件高风险改动，先说明计划并等待批准。</p>
+            <p class="track-desc">架构重构或强耦合跨层任务用 <code>/plan</code>（Pro/Ultra 优先选 <code>Orchestrator</code>）；平行试错用 <code>/fork</code>；明确目标长耗时自治用 <code>/goal</code>。</p>
           </article>
           <article class="track-card track-l3">
             <div class="track-head">
-              <span class="track-badge">L3 多 Agent</span>
-              <code class="track-cmd">invoke_subagent / run_workflow / /swarm</code>
+              <span class="track-badge">L3 独立并行</span>
+              <code class="track-cmd">/swarm · /teamwork</code>
             </div>
-            <p class="track-desc">先确认模块可独立执行且写入范围互不重叠。按宿主能力选择并行方式，主会话负责最终复验。</p>
+            <p class="track-desc">仅当模块彼此独立且文件归属互不重叠时用 <code>/swarm</code> 并行；跨仓大型多里程碑改造（Pro/Ultra）用 <code>/teamwork</code>。</p>
           </article>
           <article class="track-card track-l4">
             <div class="track-head">
-              <span class="track-badge">L4 熔断诊断</span>
-              <code class="track-cmd">弹窗确认 / /boost</code>
+              <span class="track-badge">L4 攻坚与复盘</span>
+              <code class="track-cmd">/boost · /compact · /learn</code>
             </div>
-            <p class="track-desc">死锁、竞态或连续失败触及阈值，先只读定位，写操作强制弹窗确认（允许即当场解锁）。</p>
+            <p class="track-desc">死锁、竞态或连续受阻先只读定因（Pro/Ultra 可用 <code>/boost</code>）；长会话用 <code>/compact</code>；排坑验绿后用 <code>/learn</code> 沉淀规则。</p>
           </article>
         </div>
       </section>

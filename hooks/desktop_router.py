@@ -13,43 +13,27 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.model_catalog import (
+    DESKTOP_RECOGNIZED_FAMILIES as RECOGNIZED_FAMILIES,
+    EFFORT_LABELS,
+    LABEL_TO_EFFORT as _LABEL_TO_EFFORT,
+    desktop_models_for_tier,
+    effective_account_tier,
+    parse_picker_model,
+)
 from hooks import desktop_ax
 from hooks.config import atomic_write_json, load_config, resolve_data_dir
 from hooks.engine import session_intent
-from hooks.routing import (
-    EFFORT_LABELS,
-    desktop_models_for_tier,
-    effective_account_tier,
-    parse_turn_directives,
-    task_level_hint,
-)
+from hooks.routing import parse_turn_directives, task_level_hint
 
 DRIVER = Path("/Applications/CuaDriver.app/Contents/MacOS/cua-driver")
 SESSION = "agy-pilot-main-" + str(os.getpid())
 MODELS = desktop_models_for_tier("free")
-RECOGNIZED_FAMILIES = {
-    "Gemini Helium": ("低", "中", "高", "极高"),
-    "Gemini Hydrogen": ("低", "中", "高", "极高"),
-    "Gemini Neon": ("低", "中", "高", "极高"),
-    "Gemini Carbon": ("低", "中", "高"),
-    "Gemini Argon": ("低", "中", "高"),
-}
-_LABEL_TO_EFFORT = {label: level for level, label in EFFORT_LABELS.items()}
 PICKER = "选择模型，当前："
 NEW_PROJECT = "选择项目，当前："
 CHAT = "对话："
 QUERY = "消息输入框|选择模型，当前：|发送消息|停止生成|选择项目，当前：|对话：|项目："
 EFFORTS = tuple(MODELS)
-
-
-def parse_picker_model(model: str) -> tuple[str, str] | None:
-    """解析桌面模型菜单文本为 (模型族, 英文力度)，严格拒绝 Carbon/Argon 极高等非法组合。"""
-    if not isinstance(model, str):
-        return None
-    family, sep, label = model.rpartition(" ")
-    if not sep or family not in RECOGNIZED_FAMILIES or label not in RECOGNIZED_FAMILIES[family]:
-        return None
-    return family, _LABEL_TO_EFFORT[label]
 _BRIEF = re.compile(
     r"(?:限|不超过|至多|最多|控制在|用)\s*(\d{1,4})\s*字|(\d{1,4})\s*字以?内"
     r"|\b(?:under|within|at most)\s+(\d{1,3})\s+words?\b", re.I

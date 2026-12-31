@@ -1300,7 +1300,7 @@ class PendingQueueTests(QueueCase):
         self._run("c52", stepIdx=52)
         self._row(51, 0)
         self.event("PostToolUse", transcriptPath=str(self.tp),
-                   toolCall={"name": "view_file", "id": "v1", "args": {"Path": "app.ts"}})
+                   toolCall={"name": "read_file", "id": "v1", "args": {"Path": "app.ts"}})
         # 组合检查已落盘、单项重跑尚未落盘：npm test 不得提前显示通过
         self.assertNotEqual(self.rows()["npm test"], "passed")
         self.assertIsNot(self.state()["lastTestPassed"], True)
@@ -1469,7 +1469,7 @@ class StepClaimTests(QueueCase):
         # 较晚的 step 21 (通过) 先于较早的 step 11 (失败) 落盘
         self._row(21, 0)
         self.event("PostToolUse", transcriptPath=str(self.tp),
-                   toolCall={"name": "view_file", "id": "v1", "args": {"Path": "app.ts"}})
+                   toolCall={"name": "read_file", "id": "v1", "args": {"Path": "app.ts"}})
         pending = self.state()["pendingReconciles"]
         self.assertEqual([(it["callId"], it.get("step")) for it in pending], [("c11", None), ("c21", None)])
         self.assertEqual(self.rows()["npm test"], "unknown")
@@ -1865,7 +1865,7 @@ class RandomizedDifferentialTests(unittest.TestCase):
                     process_hook_event(dict(
                         hookEventName="PostToolUse", conversationId="demo", cwd=str(root),
                         transcriptPath=str(alt_tp),
-                        toolCall={"name": "view_file", "id": f"v{rng.randrange(10**9)}",
+                        toolCall={"name": "read_file", "id": f"v{rng.randrange(10**9)}",
                                   "args": {"Path": str(root / "app.ts")}},
                     ), alt_data)
 
@@ -3971,7 +3971,7 @@ class NinthRoundAuditRegressionTests(_AuditRegressionBase):
         self._run("c2", cmd=chain, stepIdx=2, status="RUNNING")
         self._row(2, 0, "c2")
         # 触发延迟回填先认证组合通过
-        self._post({"name": "view_file", "id": "v1", "args": {"Path": str(self.workspace / "app.ts")}})
+        self._post({"name": "read_file", "id": "v1", "args": {"Path": str(self.workspace / "app.ts")}})
         self.assertIs(build_verification_report(self.cid, self.data)["passed"], True)
         # 终态回调冲突报 FAILED -> 组合改判失败，lint 恢复失败，test 撤销虚假通过
         self._post(self._tc(chain, "c2"), stepIdx=2, status="FAILED", exitCode=1)
@@ -6766,7 +6766,7 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
         self._reset_case("r17-privacy-backup")
         deny_res = self._ev(
             "PreToolUse",
-            toolCall={"id": "r_env_bak", "name": "view_file", "args": {"AbsolutePath": str(self.workspace / ".env.bak")}},
+            toolCall={"id": "r_env_bak", "name": "read_file", "args": {"Path": str(self.workspace / ".env.bak")}},
         )
         self.assertEqual(deny_res["decision"], "deny")
 
@@ -6780,11 +6780,11 @@ class SeventeenthRoundAuditRegressionTests(_AuditRegressionBase):
             "PostToolUse",
             toolCall={
                 "id": "w_weak",
-                "name": "replace_file_content",
+                "name": "edit_file",
                 "args": {
-                    "TargetFile": "tests/test_demo.py",
-                    "TargetContent": old_code,
-                    "ReplacementContent": new_code,
+                    "Path": "tests/test_demo.py",
+                    "Target": old_code,
+                    "Replacement": new_code,
                 },
             },
         )

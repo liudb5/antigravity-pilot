@@ -129,7 +129,7 @@ class TestV13DeepGuards(unittest.TestCase):
         self.assertEqual(stop.get("decision"), "continue")
 
     def test_hunk_test_assertion_weakening_and_comment_masking(self) -> None:
-        """验证 Hunk 级反削弱断言：精准抓断言删减与 skip 净增（含 JS skip 翻转与 apply_edits），遮蔽注释防误报。"""
+        """验证 Hunk 级反削弱断言：精准抓断言删减与 skip 净增（含 JS skip 翻转与 edit_file Edits），遮蔽注释防误报。"""
         # 1. 仅修改注释与字符串中的关键词不得误报
         safe = detect_test_assertion_weakening(
             "edit_file",
@@ -154,16 +154,12 @@ class TestV13DeepGuards(unittest.TestCase):
         self.assertEqual(bad_py["addedSkip"], 1)
         self.assertEqual(bad_py["droppedAssert"], 1)
 
-        # 3. JS/TS apply_edits 翻转 skip: false -> skip: true 必须检出
+        # 3. JS/TS edit_file 多处 Edits 翻转 skip: false -> skip: true 必须检出
         bad_js = detect_test_assertion_weakening(
-            "apply_edits",
+            "edit_file",
             {
-                "edits": [
-                    {
-                        "path": "src/auth.test.ts",
-                        "hunks": [{"target": "skip: false,", "replacement": "skip: true,"}],
-                    }
-                ]
+                "Path": "src/auth.test.ts",
+                "Edits": [{"Target": "skip: false,", "Replacement": "skip: true,"}],
             },
         )
         self.assertIsNotNone(bad_js)
@@ -180,19 +176,15 @@ class TestV13DeepGuards(unittest.TestCase):
                 "hookEventName": "PostToolUse",
                 "conversationId": conv,
                 "toolCall": {
-                    "name": "apply_edits",
+                    "name": "edit_file",
                     "args": {
-                        "edits": [
+                        "Path": "/repo/tests/test_auth.py",
+                        "Edits": [
                             {
-                                "path": "/repo/tests/test_auth.py",
-                                "hunks": [
-                                    {
-                                        "target": "self.assertEqual(x, 1)\nself.assertEqual(y, 2)",
-                                        "replacement": "self.assertEqual(x, 1)",
-                                    }
-                                ],
+                                "Target": "self.assertEqual(x, 1)\nself.assertEqual(y, 2)",
+                                "Replacement": "self.assertEqual(x, 1)",
                             }
-                        ]
+                        ],
                     },
                 },
             },
@@ -297,8 +289,8 @@ class TestV13DeepGuards(unittest.TestCase):
         )
         self.assertEqual(s_goal, {})
 
-    def test_apply_edits_guards_and_exit_plan_mode_blocking(self) -> None:
-        """验证 apply_edits 命中隐私/边界/Plan 锁，且 Plan 未获批时硬拦截 exit_plan_mode。"""
+    def test_edit_file_and_write_file_plan_lock_and_privacy_guards(self) -> None:
+        """验证 edit_file / write_file 命中 Plan 锁与隐私守卫，批准后源码放行但 .env 仍硬拦截。"""
         save_config({"routingMode": "plan_first", "planApprovalGuard": True}, data_dir=self.data_dir)
         conv = "c-plan-exit"
         process_hook_event(
@@ -306,44 +298,53 @@ class TestV13DeepGuards(unittest.TestCase):
             data_dir=self.data_dir,
         )
 
-        # 未批准时拦截 exit_plan_mode 与 apply_edits 写源码
-        exit_blocked = process_hook_event(
-            {"hookEventName": "PreToolUse", "conversationId": conv, "toolCall": {"name": "exit_plan_mode", "args": {}}},
-            data_dir=self.data_dir,
-        )
-        self.assertEqual(exit_blocked.get("decision"), "deny")
-        self.assertIn("exit_plan_mode", exit_blocked.get("reason", ""))
-
-        apply_blocked = process_hook_event(
+        # 未批准时拦截 write_file 与 edit_file 写源码
+        write_blocked = process_hook_event(
             {
                 "hookEventName": "PreToolUse",
                 "conversationId": conv,
-                "toolCall": {"name": "apply_edits", "args": {"edits": [{"path": "/repo/auth.py", "hunks": []}]}},
+                "toolCall": {"name": "write_file", "args": {"Path": "/repo/auth_new.py", "Content": "x = 1\n"}},
             },
             data_dir=self.data_dir,
         )
-        self.assertEqual(apply_blocked.get("decision"), "deny")
+        self.assertEqual(write_blocked.get("decision"), "deny")
+        self.assertIn("Plan 守卫", write_blocked.get("reason", ""))
 
-        # 批准后放行 exit_plan_mode；但 apply_edits 修改 .env 仍硬拦截
+        edit_blocked = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/auth.py", "Edits": []}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(edit_blocked.get("decision"), "deny")
+
+        # 批准后放行源码写入；但修改 .env 仍硬拦截
         process_hook_event(
             {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "同意，按计划执行"},
             data_dir=self.data_dir,
         )
-        exit_ok = process_hook_event(
-            {"hookEventName": "PreToolUse", "conversationId": conv, "toolCall": {"name": "exit_plan_mode", "args": {}}},
-            data_dir=self.data_dir,
-        )
-        self.assertEqual(exit_ok.get("decision"), "allow")
-
-        env_apply = process_hook_event(
+        edit_ok = process_hook_event(
             {
                 "hookEventName": "PreToolUse",
                 "conversationId": conv,
-                "toolCall": {"name": "apply_edits", "args": {"edits": [{"path": "/repo/.env", "hunks": []}]}},
+                "workspacePaths": ["/repo"],
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/auth.py", "Edits": []}},
             },
             data_dir=self.data_dir,
         )
-        self.assertEqual(env_apply.get("decision"), "deny")
+        self.assertEqual(edit_ok.get("decision"), "allow")
+
+        env_edit = process_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv,
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/.env", "Edits": []}},
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(env_edit.get("decision"), "deny")
 
     def test_compact_carryover_delivery_gate_and_blind_review(self) -> None:
         """验证跨 /compact 延续交付测试门禁，以及开启 postPlanBlindReview 时 Stop 核验内置 research 调起。"""

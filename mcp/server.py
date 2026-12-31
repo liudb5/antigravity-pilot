@@ -21,6 +21,8 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 from core.diagnostics import build_revision_diagnostics  # noqa: E402
 from core.handoff import session_advice, session_hold  # noqa: E402
+from core.intent_router import advise_task  # noqa: E402
+from core.model_catalog import effective_account_tier  # noqa: E402
 from core.redaction import public_config, redact, safe_path  # noqa: E402
 from core.verification import blind_review_status, snapshot, verdict  # noqa: E402
 from hooks.config import (  # noqa: E402
@@ -63,11 +65,52 @@ SERVER_INFO = {"name": "agy-pilot", "version": read_plugin_version(_PLUGIN_ROOT)
 PANEL_RESOURCE_URI = "ui://agy-pilot/panel.html"
 PANEL_MIME_TYPE = "text/html;profile=mcp-app"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-_RESET_ACTIONS = ("unlock_sessions", "clear_session", "clear_audit", "reset_sensitive_patterns")
+_RESET_ACTIONS = ("unlock_sessions", "clear_session", "clear_audit", "reset_sensitive_patterns", "dismiss_learn")
 _PANEL_SUMMARY_KEYS = (
-    "routingMode", "accountTier", "nextPromptPredictions", "quotaSaverMode", "preferBuiltinSubagents",
-    "prePlanReview", "postPlanBlindReview", "maxRetries", "circuitBreakerMode",
+    "routingMode", "accountTier", "modelRoutingMode", "nextPromptPredictions", "quotaSaverMode",
+    "preferBuiltinSubagents", "prePlanReview", "postPlanBlindReview", "maxRetries", "circuitBreakerMode",
 )
+_CUA_DRIVER_BIN = Path("/Applications/CuaDriver.app/Contents/MacOS/cua-driver")
+
+
+def _read_small_json_dict(path: Path) -> dict[str, Any]:
+    """仅读取小型状态文件，失败或畸形时静默返回空字典。"""
+    try:
+        if not path.is_file() or path.is_symlink():
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _desktop_routing_status(data_dir: Path) -> dict[str, Any]:
+    """汇总只读脱敏的 macOS 桌面选型就绪状态（绝不包含用户路径、命令或文本）。"""
+    is_macos = sys.platform == "darwin"
+    driver_installed = bool(is_macos and _CUA_DRIVER_BIN.is_file())
+    access = _read_small_json_dict(data_dir / ".picker-access")
+    trusted = access.get("trusted") if isinstance(access.get("trusted"), bool) else None
+    preselect = _read_small_json_dict(data_dir / ".preselect-last")
+    submit = _read_small_json_dict(data_dir / ".submit-last")
+
+    def _safe_status(raw: dict[str, Any]) -> str:
+        val = raw.get("status")
+        return val if isinstance(val, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", val) else ""
+
+    def _safe_ms(raw: dict[str, Any]) -> int | None:
+        val = raw.get("elapsedMs")
+        return val if type(val) is int and 0 <= val <= 600_000 else None
+
+    return {
+        "platform": sys.platform,
+        "supported": is_macos,
+        "driverInstalled": driver_installed,
+        "accessibilityTrusted": trusted,
+        "lastPreselectStatus": _safe_status(preselect),
+        "lastPreselectMs": _safe_ms(preselect),
+        "lastSubmitStatus": _safe_status(submit),
+        "lastSubmitMs": _safe_ms(submit),
+    }
 
 
 def _result(text: str, structured: dict[str, Any]) -> dict[str, Any]:
@@ -266,9 +309,11 @@ class PilotMcpServer:
                     "planLockActive": bool(s.get("planLockActive")),
                     "planApproved": bool(s.get("planApproved")),
                     "circuitBreakerTripped": bool(breaker_enabled and s.get("circuitBreakerTripped")),
+                    "learnSuggested": bool(s.get("learnSuggested")),
                 }
                 for s in visible_sessions
             ],
+            "desktopStatus": _desktop_routing_status(self.data_dir),
             "auditLogs": audit_logs,
             "privacy": privacy,
             "dataDir": str(self.data_dir),
@@ -341,6 +386,10 @@ class PilotMcpServer:
                  "纯本地扫描近 N 天 Antigravity 会话日志与 AGY Pilot 审计日志，统计缓存命中率、首轮基线、xhigh 占比与热点异常（仅控制面板可见，不占模型上下文）。",
                  {"days": {"type": "integer", "minimum": 1, "maximum": 90},
                   "top": {"type": "integer", "minimum": 1, "maximum": 20}}),
+            tool("pilot_advise_task", "发前任务命令与模型导航",
+                 "在发送任务前，纯本地分析推荐的 Antigravity 官方斜杠命令、方案 A1 模型与思考力度及快捷前缀提示（无需已有会话，绝不外联）。",
+                 {"draft": {"type": "string", "maxLength": 2000}, **conversation},
+                 required=["draft"]),
         ]
 
     def _transition(self, args: dict) -> dict[str, Any]:
@@ -488,11 +537,81 @@ class PilotMcpServer:
             elif action == "reset_sensitive_patterns":
                 reset_sensitive_patterns(data_dir=self.data_dir)
                 message = "已恢复默认敏感路径规则"
+            elif action == "dismiss_learn":
+                target_cid = (
+                    conv_id.strip()
+                    if isinstance(conv_id, str) and conv_id.strip() and conv_id.strip() == sanitize_conv_id(conv_id.strip())
+                    else self._active_conv_id
+                )
+                if not target_cid:
+                    return _error("请指定有效会话")
+
+                def _clear_learn(sess: dict[str, Any]) -> bool:
+                    if not sess.get("learnSuggested"):
+                        return False
+                    sess["learnSuggested"] = False
+                    return True
+
+                update_session(target_cid, _clear_learn, data_dir=self.data_dir)
+                message = "已关闭本会话 /learn 沉淀提醒"
             else:
                 return _error(f"不支持的操作: {action}")
             dashboard = self.build_dashboard(refresh_privacy=False)
             dashboard["actionResult"] = message
             return _result(message, dashboard)
+
+        if name == "pilot_advise_task":
+            draft = args.get("draft")
+            if not isinstance(draft, str) or not draft.strip() or len(draft) > 2000:
+                return _error("请填写 1–2000 字的任务描述。")
+            if "[已隐藏]" in redact(draft):
+                return _error("检测到疑似敏感内容、网址或赋值，请精简后再分析。")
+            config = load_config(data_dir=self.data_dir)
+            tier = effective_account_tier(config)
+            routing_mode_cfg = str(config.get("modelRoutingMode") or "off")
+            raw_cid = args.get("conversationId")
+            cid = (
+                raw_cid.strip()
+                if isinstance(raw_cid, str) and raw_cid.strip() and raw_cid.strip() == sanitize_conv_id(raw_cid.strip())
+                else self._active_conv_id
+            )
+            has_history = False
+            turns = 0
+            learn_suggested = False
+            breaker_active = False
+            if cid:
+                sess = load_session(cid, data_dir=self.data_dir)
+                has_history = bool(sess.get("lastTurnInputHash"))
+                turns = int((sess.get("sessionAdvice") or {}).get("turns") or 0)
+                learn_suggested = bool(sess.get("learnSuggested"))
+                breaker_active = bool(
+                    sess.get("circuitBreakerTripped") and config.get("circuitBreakerMode", "force_ask") != "off"
+                )
+            advice = advise_task(
+                draft,
+                account_tier=tier,
+                has_history=has_history,
+                turns=turns,
+                learn_suggested=learn_suggested,
+                model_routing_mode=routing_mode_cfg,
+                breaker_active=breaker_active,
+            )
+            cmd = str(advice.get("command") or "")
+            trimmed = draft.strip()
+            prefixed = (
+                f"{cmd} {trimmed}"
+                if cmd and not trimmed.startswith("/")
+                else trimmed
+            )
+            structured = {
+                **advice,
+                "modelRoutingMode": routing_mode_cfg,
+                "prefixedPrompt": prefixed,
+            }
+            return _result(
+                f"{advice['commandLabel']} · {advice['model']} ({advice['effort']})",
+                structured,
+            )
 
         if name == "pilot_check_privacy":
             self._cached_privacy = run_privacy_audit(self.plugin_root)

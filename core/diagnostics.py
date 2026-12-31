@@ -72,9 +72,10 @@ def _safe_opt_int(val: Any) -> int | None:
     return val if type(val) is int else None
 
 
-def _percentile(values: list[int], pct: float) -> float:
+def percentile(values: list[int], pct: float) -> float | None:
+    """线性插值计算非负数值样本分位数，无样本时返回 None。"""
     if not values:
-        return 0.0
+        return None
     ordered = sorted(values)
     if len(ordered) == 1:
         return float(ordered[0])
@@ -82,6 +83,11 @@ def _percentile(values: list[int], pct: float) -> float:
     lo = int(pos)
     hi = min(len(ordered) - 1, lo + 1)
     return round(ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo), 2)
+
+
+def _percentile(values: list[int], pct: float) -> float:
+    val = percentile(values, pct)
+    return 0.0 if val is None else val
 
 
 def make_log_ref(log_text: str | bytes | None = None, source_label: str = "") -> dict[str, Any]:

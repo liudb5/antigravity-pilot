@@ -46,13 +46,73 @@ DEFAULT_SENSITIVE_PATTERNS: list[str] = [
 ]
 
 VALID_ROUTING_MODES = ("auto", "plan_first", "guard_only")
+VALID_MODEL_ROUTING_MODES = ("off", "subagent_only", "pilot_deep", "desktop_draft", "desktop_auto")
 VALID_ACCOUNT_TIERS = ("free", "pro_ultra")
 VALID_GUARD_MODES = ("deny", "force_ask", "off")
 VALID_BADGE_MODES = ("all", "non_trivial", "off")
 VALID_HOOK_NOTICE_MODES = ("all", "events_only", "off")
 
+_LEGACY_MODEL_ROUTING_KEYS: tuple[str, ...] = (
+    "autoModelRouting",
+    "subagentModelRouting",
+    "desktopMainRouting",
+    "desktopSubmitRouting",
+    "desktopPreselectRouting",
+)
+_MODEL_ROUTING_MODE_FLAGS: dict[str, dict[str, bool]] = {
+    "off": {
+        "autoModelRouting": False,
+        "subagentModelRouting": False,
+        "desktopMainRouting": False,
+        "desktopSubmitRouting": False,
+        "desktopPreselectRouting": False,
+    },
+    "subagent_only": {
+        "autoModelRouting": False,
+        "subagentModelRouting": True,
+        "desktopMainRouting": False,
+        "desktopSubmitRouting": False,
+        "desktopPreselectRouting": False,
+    },
+    "pilot_deep": {
+        "autoModelRouting": True,
+        "subagentModelRouting": False,
+        "desktopMainRouting": False,
+        "desktopSubmitRouting": False,
+        "desktopPreselectRouting": False,
+    },
+    "desktop_draft": {
+        "autoModelRouting": True,
+        "subagentModelRouting": False,
+        "desktopMainRouting": True,
+        "desktopSubmitRouting": False,
+        "desktopPreselectRouting": False,
+    },
+    "desktop_auto": {
+        "autoModelRouting": True,
+        "subagentModelRouting": False,
+        "desktopMainRouting": True,
+        "desktopSubmitRouting": True,
+        "desktopPreselectRouting": True,
+    },
+}
+
+
+def derive_model_routing_mode(cfg: dict[str, Any]) -> str:
+    """从旧版 5 个模型路由布尔开关向后兼容推导单一 modelRoutingMode。"""
+    if cfg.get("autoModelRouting") and cfg.get("desktopMainRouting"):
+        return "desktop_auto" if cfg.get("desktopSubmitRouting") else "desktop_draft"
+    if cfg.get("autoModelRouting"):
+        return "pilot_deep"
+    if cfg.get("subagentModelRouting"):
+        return "subagent_only"
+    return "off"
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "routingMode": "auto",
+    # 单一模型自动选型总开关（仅个人全局可设，工作区不可覆写），向后兼容下方 5 个细粒度开关
+    "modelRoutingMode": "off",
     "accountTier": "free",
     "routingBadgeMode": "non_trivial",
     "hookNoticeMode": "all",
@@ -189,6 +249,7 @@ def _normalize_str_list(value: Any, fallback: list[str]) -> list[str]:
 
 _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "routingMode": VALID_ROUTING_MODES,
+    "modelRoutingMode": VALID_MODEL_ROUTING_MODES,
     "accountTier": VALID_ACCOUNT_TIERS,
     "routingBadgeMode": VALID_BADGE_MODES,
     "hookNoticeMode": VALID_HOOK_NOTICE_MODES,
@@ -242,6 +303,17 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key in _BOOL_FIELDS:
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
+    has_mode = raw.get("modelRoutingMode") in VALID_MODEL_ROUTING_MODES
+    has_legacy = any(isinstance(raw.get(k), bool) for k in _LEGACY_MODEL_ROUTING_KEYS)
+    if has_mode and not has_legacy:
+        cfg.update(_MODEL_ROUTING_MODE_FLAGS[cfg["modelRoutingMode"]])
+    elif has_legacy and not has_mode:
+        cfg["modelRoutingMode"] = derive_model_routing_mode(cfg)
+    elif has_mode and has_legacy:
+        # 兼容同时含新旧键的落盘文件：若旧键与声明模式不一致，以最新保存的细粒度布尔值为准重推
+        derived = derive_model_routing_mode(cfg)
+        if derived != cfg["modelRoutingMode"]:
+            cfg["modelRoutingMode"] = derived
     if isinstance(raw.get("requiredChecks"), list):
         cfg["requiredChecks"] = _normalize_str_list(raw["requiredChecks"], [])[:32]
     if isinstance(raw.get("deliveryTestCmd"), str):
@@ -547,9 +619,15 @@ def save_config(patch: dict[str, Any], data_dir: str | Path | None = None) -> di
             return normalize_config(current)
 
         updated = dict(current)
+        has_patch_mode = "modelRoutingMode" in patch and patch.get("modelRoutingMode") in VALID_MODEL_ROUTING_MODES
+        has_patch_legacy = any(k in patch for k in _LEGACY_MODEL_ROUTING_KEYS)
         for key, val in patch.items():
             if key in DEFAULT_CONFIG:
                 updated[key] = val
+        if has_patch_mode and not has_patch_legacy:
+            updated.update(_MODEL_ROUTING_MODE_FLAGS[str(patch["modelRoutingMode"])])
+        elif has_patch_legacy and not has_patch_mode:
+            updated["modelRoutingMode"] = derive_model_routing_mode(updated)
 
         normalized = normalize_config(updated)
         atomic_write_json(cfg_path, normalized)

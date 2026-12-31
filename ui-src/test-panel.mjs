@@ -123,6 +123,33 @@ try {
   assert.match(await view.locator('#home-proof').innerText(), /首次会话/);
   recordCase('theme:light');
   recordCase('interaction:first-session-and-privacy-ready');
+  // 无活跃会话时即可直接使用首页常驻「发前任务导航」
+  await view.locator('#nav-task-input').fill('重构支付模块架构并给出回滚方案');
+  await view.locator('#nav-analyze-btn').click();
+  await view.locator('#nav-result').waitFor();
+  assert.match(await view.locator('#nav-cmd-badge').innerText(), /\/plan/);
+  assert.match(await view.locator('#nav-model-badge').innerText(), /Gemini Helium · 高/);
+  await view.locator('#nav-task-input').fill('把三个互不依赖的独立模块并行开发出来');
+  await view.locator('#nav-analyze-btn').click();
+  await view.locator('#nav-cmd-badge').filter({hasText: '/swarm'}).waitFor();
+  await view.locator('#nav-clear-btn').click();
+  assert.ok(await view.locator('#nav-result').isHidden());
+  recordCase('interaction:pre-send-task-navigator-without-session');
+  // 调度页单一 4 档 modelRoutingMode 切换与持久化
+  await view.locator('[data-tab=modes]').click();
+  await view.locator('#cfg-modelRoutingMode [data-value=pilot_deep]').click();
+  await view.locator('#tag-modelRoutingMode').filter({hasText: '按需升档'}).waitFor();
+  await view.locator('#cfg-modelRoutingMode [data-value=desktop_auto]').click();
+  await view.locator('#desktop-status-bar').waitFor({state: 'visible'});
+  const modeCfg = (await rpc('tools/call', {name:'pilot_get_dashboard', arguments:{}}))
+    .result.structuredContent.config;
+  assert.equal(modeCfg.modelRoutingMode, 'desktop_auto');
+  assert.equal(modeCfg.desktopMainRouting, true);
+  assert.equal(modeCfg.desktopSubmitRouting, true);
+  await view.locator('#cfg-modelRoutingMode [data-value=off]').click();
+  await view.locator('#tag-modelRoutingMode').filter({hasText: '关闭'}).waitFor();
+  await view.locator('[data-tab=home]').click();
+  recordCase('interaction:model-routing-mode-4-tier-switch');
   execFileSync(python, ['-c', `
 import sys
 from hooks.engine import process_hook_event as run
@@ -151,6 +178,17 @@ for conv, proj, prompt in (
   await view.locator('#home-proof').filter({hasText: '有检查失败'}).waitFor();
   assert.match(await view.locator('#home-session').innerText(), /\[shop-backend\].*重构订单计算模块/);
   recordCase('interaction:refresh-session-overview');
+  // 模拟当前会话排坑验绿后触发 /learn 提醒条，测试「忽略」清除状态
+  execFileSync(python, ['-c', `
+import sys
+from hooks.state import update_session
+update_session("checkout-revision-28", lambda s: (s.__setitem__("learnSuggested", True) or True), data_dir=sys.argv[1])
+`, scratch], options);
+  await view.locator('#btn-refresh').click();
+  await view.locator('#learn-alert-banner').waitFor({state: 'visible'});
+  await view.locator('#btn-dismiss-learn').click();
+  await view.locator('#learn-alert-banner').waitFor({state: 'hidden'});
+  recordCase('interaction:learn-banner-show-and-dismiss');
   const shot = async name => {
     if (!shots) return;
     mkdirSync(shots, {recursive:true});

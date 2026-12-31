@@ -521,6 +521,28 @@ def check_parts(
 
 IN_PROGRESS = frozenset({"RUNNING", "PENDING", "IN_PROGRESS", "QUEUED"})
 NOT_EXECUTED = NOT_EXECUTED_STATUSES
+# 仅锚定官方 PostToolUse.result 头部（可选 Duration 前缀），防止命令输出正文伪造退出码 0
+_RESULT_HEAD_EXIT_RE = re.compile(
+    r"^(?:Duration:\s*[^\r\n]+\r?\n)?Command exited with code (-?\d{1,9})\.(?:\r?\n|$)"
+)
+
+
+def extract_result_exit_code(payload: dict[str, Any] | None) -> int | None:
+    """从 PostToolUse 载荷优先读取显式 exitCode，否则解析官方标准 result 头部的退出码。"""
+    if not isinstance(payload, dict):
+        return None
+    raw_code = payload.get("exitCode", payload.get("exit_code"))
+    if type(raw_code) is int:
+        return raw_code
+    raw_result = payload.get("result")
+    if isinstance(raw_result, str) and raw_result:
+        match = _RESULT_HEAD_EXIT_RE.match(raw_result)
+        if match:
+            try:
+                return int(match.group(1))
+            except ValueError:
+                return None
+    return None
 
 
 def host_status(payload: dict) -> str:
@@ -560,9 +582,8 @@ def outcome_with_step(
     if state in NOT_EXECUTED:
         return "", None, "unknown", step_int
     error = str(payload.get("error") or "").strip()
-    code = payload.get("exitCode", payload.get("exit_code"))
-    if type(code) is not int:
-        code = None
+    explicit_code = extract_result_exit_code(payload)
+    code = explicit_code
     cmd_hash = fingerprint(cmd.strip()) if cmd and cmd.strip() else ""
     matched_step = step_int
     tx_trusted = bool(path and not _is_untrusted_tx_for_outcome(path, tx_pos))
@@ -574,7 +595,7 @@ def outcome_with_step(
             matched_step = found_step
     if state in ("ERROR", "FAILED", "FAILURE"):
         # 明确失败态下不采纳来自日志的矛盾退出码 0
-        if code == 0 and "exitCode" not in payload and "exit_code" not in payload:
+        if code == 0 and explicit_code is None:
             code = None
     if code and not error:
         error = f"exit status {code}"

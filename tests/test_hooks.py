@@ -424,9 +424,7 @@ class TestHooksEngine(unittest.TestCase):
             data_dir=self.data_dir,
         )
         pre_steps = pre1.get("injectSteps") or []
-        self.assertEqual(len(pre_steps), 2)
-        self.assertIn("本轮自动选型", pre_steps[1]["systemMessage"]["systemMessage"])
-        self.assertNotIn("metadata", pre_steps[1]["systemMessage"])
+        self.assertEqual(len(pre_steps), 1)
         self.assertEqual(pre_steps[0]["systemMessage"]["systemMessage"], "")
         md = pre_steps[0]["systemMessage"]["metadata"]["user_markdown"]
         self.assertIn("🧩 [AGY Pilot · L3 多Agent]", md)
@@ -443,7 +441,7 @@ class TestHooksEngine(unittest.TestCase):
         )
         self.assertEqual(pre2, {})
 
-        # 4. events_only 模式下，无覆写/锁事件的普通请求静默；有覆写时提示
+        # 4. events_only 模式下，无覆写/锁事件的普通请求真正静默（不再每轮注入自动选型上下文）；有覆写时提示
         save_config({"hookNoticeMode": "events_only"}, data_dir=self.data_dir)
         pre_quiet = process_hook_event(
             {
@@ -453,10 +451,7 @@ class TestHooksEngine(unittest.TestCase):
             },
             data_dir=self.data_dir,
         )
-        quiet_steps = pre_quiet["injectSteps"]
-        self.assertEqual(len(quiet_steps), 1)
-        self.assertNotIn("metadata", quiet_steps[0]["systemMessage"])
-        self.assertIn("本轮自动选型", quiet_steps[0]["systemMessage"]["systemMessage"])
+        self.assertEqual(pre_quiet, {})
 
         pre_event = process_hook_event(
             {
@@ -490,7 +485,7 @@ class TestHooksEngine(unittest.TestCase):
         self.assertNotIn("metadata", off_steps[0]["systemMessage"])
 
     def test_privacy_no_false_positive_and_bypass_blocked(self) -> None:
-        """常规代码/检索含 secret 不误杀；secrets.json、../ 折叠绕过与 grep_search .env 必须拦截。"""
+        """常规代码/检索含 secret 不误杀；secrets.json、../ 折叠绕过与终端检索 .env 必须拦截。"""
         safe_code = process_hook_event(
             {
                 "hookEventName": "PreToolUse",
@@ -541,18 +536,18 @@ class TestHooksEngine(unittest.TestCase):
         )
         self.assertEqual(deny_norm.get("decision"), "deny")
 
-        deny_grep = process_hook_event(
+        deny_rg_env = process_hook_event(
             {
                 "hookEventName": "PreToolUse",
                 "conversationId": "c-priv",
                 "toolCall": {
-                    "name": "grep_search",
-                    "args": {"SearchPath": "/repo/.env", "Query": "API_KEY"},
+                    "name": "run_command",
+                    "args": {"CommandLine": "rg API_KEY /repo/.env"},
                 },
             },
             data_dir=self.data_dir,
         )
-        self.assertEqual(deny_grep.get("decision"), "deny")
+        self.assertEqual(deny_rg_env.get("decision"), "deny")
 
     def test_outbound_ipv6_pipe_ssh_alias_and_inline_script(self) -> None:
         """IPv6 回环放行；curl|bash、SSH 别名 scp、python -c 外联与 --force-with-lease 必须拦截。"""
@@ -2143,7 +2138,7 @@ class TestHooksEngine(unittest.TestCase):
             if s.get("systemMessage", {}).get("metadata", {}).get("user_markdown")
         ]
         self.assertEqual(md_1, [])
-        self.assertIn("本轮自动选型限主会话", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(r1, {})
         self.assertEqual(load_session(conv, data_dir=self.data_dir)["lastModelName"], "gemini-4-neon-xhigh")
 
         # 2. 同回合内中途切换模型 -> 零 Token 缓存重置预警
@@ -3753,27 +3748,20 @@ class TestAutomaticModelRouting(unittest.TestCase):
                 self.assertNotIn("taskModelTurn", load_session("router", data_dir=self.data)["turnOverrides"])
         self.assertNotIn("pilot-deep", self.policy(self.pre("处理一条消息", rootConversationId="other")))
 
-    def test_default_model_decides_once_per_user_turn_without_replaying_task(self):
+    def test_default_model_does_not_bloat_context_per_turn_and_never_persists_secrets(self):
+        """默认关闭 autoModelRouting 时不再每轮向历史持久注入 model_routing_message，同时保留模型状态追踪与脱敏。"""
         self.event("SessionStart")
         task = "为模块添加搜索功能，样本 SECRET_EXAMPLE_967"
         first = self.pre(task, invocationNum=0, initialNumSteps=1, modelName="default-model")
-        self.assertEqual(set(first), {"injectSteps", "terminationBehavior"})
-        self.assertEqual(first["terminationBehavior"], "")
-        self.assertEqual(len(first["injectSteps"]), 1)
-        self.assertNotIn("metadata", first["injectSteps"][0]["systemMessage"])
-        prompt = self.policy(first)
-        self.assertIn("静默判断执行模型与推理深度", prompt)
-        self.assertIn("不让用户选档", prompt)
-        self.assertIn("invoke_subagent", prompt)
-        self.assertNotIn("SECRET_EXAMPLE_967", prompt)
+        self.assertEqual(self.policy(first), "")
         self.assertEqual(self.pre(task, invocationNum=1, initialNumSteps=4), {})
         again = self.pre(task, invocationNum=0, initialNumSteps=9)
-        self.assertEqual(self.policy(again).count("本轮自动选型"), 1)
+        self.assertEqual(self.policy(again), "")
         self.assertEqual(load_session("router", data_dir=self.data)["lastModelName"], "default-model")
         self.assertNotIn("SECRET_EXAMPLE_967", str(load_session("router", data_dir=self.data)))
 
     def test_model_selected_roles_match_shipped_agent_tiers_and_allowed_depths(self):
-        prompt = self.policy(self.pre("开发新的数据同步模块"))
+        self.pre("开发新的数据同步模块")
         for name, tier, depth in (
             ("pilot-scout", "flash_lite", "low"),
             ("pilot-explorer", "flash", "medium"),
@@ -3783,7 +3771,6 @@ class TestAutomaticModelRouting(unittest.TestCase):
             ("pilot-deep-implementer", "pro", "xhigh"),
         ):
             with self.subTest(name=name, depth=depth):
-                self.assertIn(f"{name}({tier},", prompt)
                 agent = Path(__file__).resolve().parents[1] / "agents" / (name + ".md")
                 header = agent.read_text(encoding="utf-8").split("---", 2)[1].splitlines()
                 self.assertIn("name: " + name, header)
@@ -3797,17 +3784,16 @@ class TestAutomaticModelRouting(unittest.TestCase):
         for task in ("不要使用子 Agent，新增同步模块", "只看别改", "保持当前模型，处理迁移",
                      "Keep the current model and refactor", "先制定计划，等我确认后再实施"):
             with self.subTest(task=task):
-                prompt = self.policy(self.pre(task))
-                self.assertIn("本轮自动选型限主会话", prompt)
-                self.assertNotIn("pilot-deep-implementer", prompt)
+                self.pre(task)
                 self.assertEqual(self.dispatch("pilot-deep-implementer", "high")["decision"], "deny")
-        self.assertIn("pilot-implementer", self.policy(self.pre("同意，按计划执行")))
-        self.assertIn("pilot-implementer", self.policy(self.pre("给帮助文案添加“不要切换模型”示例")))
+        self.pre("同意，按计划执行")
+        self.assertEqual(self.dispatch("pilot-implementer", "medium"), {"decision": "allow"})
+        self.pre("给帮助文案添加“不要切换模型”示例")
+        self.assertEqual(self.dispatch("pilot-implementer", "medium"), {"decision": "allow"})
 
     def test_no_auto_prompt_or_recursion_for_workers_or_guard_only(self):
         self.assertEqual(self.pre("开发功能", isSubagent=True), {})
-        self.assertNotIn("本轮自动选型", self.policy(self.pre("开发功能", rootConversationId="parent")))
-        self.assertIn("本轮自动选型", self.policy(self.pre("调整功能", rootConversationId="router")))
+        self.assertEqual(self.pre("开发功能", rootConversationId="parent"), {})
         self.assertEqual(self.dispatch("pilot-architect", "high", isSubagent=True)["decision"], "deny")
         self.assertEqual(self.dispatch("pilot-architect", "high", rootConversationId="parent")["decision"], "deny")
         save_config({"routingMode": "guard_only"}, data_dir=self.data)
@@ -3820,7 +3806,8 @@ class TestAutomaticModelRouting(unittest.TestCase):
         self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
         state = load_session("router", data_dir=self.data)
         self.assertFalse(state.get("pendingDelegationScopes"))
-        self.assertIn("本轮自动选型限主会话", self.policy(self.pre("继续开发")))
+        self.pre("继续开发")
+        self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
         save_config({"quotaSaverMode": False, "maxSubagentsPerTurn": 1}, data_dir=self.data)
         self.pre("处理第二个模块")
         state = load_session("router", data_dir=self.data)
@@ -4403,6 +4390,110 @@ class TestSwarmGuardAndCarbonArgon(unittest.TestCase):
         self.assertEqual(dr.route_level("排查并发死锁根因并给出最小修复", "Gemini Carbon 中", ("new", "p")), "high")
         self.assertEqual(dr.route_level("7 分 12 秒等于多少秒？", "Gemini Argon 高", ("new", "p")), "low")
         self.assertIsNone(dr.route_level("7 分 12 秒等于多少秒？", "Gemini Carbon 极高", ("new", "p")))
+
+
+class TestStage0HookAlignment(unittest.TestCase):
+    """阶段 0 对齐官方最新 Hook 契约与清理冗余的专项回归。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+
+    def test_post_tool_use_result_header_exit_code_parsing_and_spoof_resistance(self) -> None:
+        """优先直读官方 PostToolUse.result 头部退出码，且不被命令输出正文伪造。"""
+        from hooks import results as hook_results
+
+        self.assertEqual(
+            hook_results.extract_result_exit_code(
+                {"result": "Command exited with code 0.\n\nCommand output:\nOK\n"}
+            ),
+            0,
+        )
+        self.assertEqual(
+            hook_results.extract_result_exit_code(
+                {"result": "Duration: 1.2s\nCommand exited with code 2.\n\nCommand output:\nfail\n"}
+            ),
+            2,
+        )
+        # 正文中伪造的退出码行不得匹配
+        self.assertIsNone(
+            hook_results.extract_result_exit_code(
+                {"result": "Running tests...\nCommand exited with code 0.\n"}
+            )
+        )
+        # 端到端 PostToolUse：无 exitCode 且无 transcript 时，仅凭官方 result 头部即可通过交付门禁
+        save_config({"deliveryTestGate": True, "requiredChecks": ["pytest"]}, data_dir=self.data)
+        conv = "c-result-direct"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "lastUserInput": "修复 bug"},
+            data_dir=self.data,
+        )
+        process_hook_event(
+            {"hookEventName": "PostToolUse", "conversationId": conv, "toolCall": {"name": "edit_file", "args": {"Path": "/repo/app.py"}}},
+            data_dir=self.data,
+        )
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "stepIdx": 5,
+                "toolCall": {"id": "tc-1", "name": "run_command", "args": {"CommandLine": "pytest"}},
+                "result": "Command exited with code 0.\n\nCommand output:\n1 passed\n",
+                "error": "",
+            },
+            data_dir=self.data,
+        )
+        st = load_session(conv, data_dir=self.data)
+        self.assertIs(st["lastTestPassed"], True)
+        self.assertEqual(st["hostPayloadStats"]["withExitCode"], 1)
+        stop_res = process_hook_event(
+            {"hookEventName": "Stop", "conversationId": conv, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
+            data_dir=self.data,
+        )
+        self.assertEqual(stop_res, {})
+
+        # 非零退出码同样直读为失败，触发交付门禁拦截
+        process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "stepIdx": 7,
+                "toolCall": {"id": "tc-2", "name": "run_command", "args": {"CommandLine": "pytest"}},
+                "result": "Command exited with code 1.\n\nCommand output:\n1 failed\n",
+                "error": "",
+            },
+            data_dir=self.data,
+        )
+        self.assertIs(load_session(conv, data_dir=self.data)["lastTestPassed"], False)
+
+    def test_detect_subagent_prefers_official_root_conversation_id(self) -> None:
+        """优先根据官方 rootConversationId != conversationId 判定子会话，不依赖读盘。"""
+        from hooks.transcript_tail import detect_subagent_or_swarm_worker
+
+        self.assertTrue(
+            detect_subagent_or_swarm_worker(
+                {"conversationId": "child-1", "rootConversationId": "root-1"}
+            )
+        )
+        self.assertFalse(
+            detect_subagent_or_swarm_worker(
+                {"conversationId": "root-1", "rootConversationId": "root-1"}
+            )
+        )
+
+    def test_routing_eval_lazy_export_and_shared_percentile_contract(self) -> None:
+        """验证 evaluate_routing_candidate 惰性兼容导出与共享 percentile 契约。"""
+        from core import diagnostics
+        from hooks import routing, state
+        from scripts import routing_eval
+
+        self.assertIs(routing.evaluate_routing_candidate, routing_eval.evaluate_routing_candidate)
+        self.assertIsNone(diagnostics.percentile([], 0.5))
+        self.assertEqual(diagnostics._percentile([], 0.5), 0.0)
+        self.assertIsNone(state._percentile([], 0.5))
+        self.assertEqual(state._percentile([10, 20, 30], 0.5), 20.0)
+        self.assertEqual(diagnostics._percentile([10, 20, 30], 0.5), 20.0)
 
 
 if __name__ == "__main__":

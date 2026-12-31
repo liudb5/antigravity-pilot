@@ -908,6 +908,69 @@ class TestSessionTransition(unittest.TestCase):
             self.assertTrue(result["block"])
             self.assertTrue(self.call("claim", mode="auto", updatedAt=result["updatedAt"])["isError"])
 
+    def test_pilot_advise_task_desktop_status_and_dismiss_learn(self):
+        from hooks.config import save_config
+        from hooks.state import update_session
+
+        # 1. 无活跃会话时也能直接调用 pilot_advise_task
+        res = self.server.handle_message({
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "pilot_advise_task",
+                "arguments": {"draft": "重构结算模块架构并给出回滚方案"},
+            },
+        })["result"]
+        self.assertFalse(res.get("isError"))
+        sc = res["structuredContent"]
+        self.assertEqual(sc["command"], "/plan")
+        self.assertEqual(sc["model"], "Gemini Helium")
+        self.assertEqual(sc["effort"], "高")
+        self.assertTrue(sc["prefixedPrompt"].startswith("/plan "))
+
+        # 敏感内容必须被脱敏拦截
+        bad = self.server.handle_message({
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "pilot_advise_task",
+                "arguments": {"draft": "使用 token=secret-value-123 重构登录"},
+            },
+        })["result"]
+        self.assertTrue(bad.get("isError"))
+
+        # 2. desktopStatus 只返回脱敏状态字段，且不暴露敏感路径或畸形字段
+        (self.data / ".picker-access").write_text(json.dumps({"trusted": True}), encoding="utf-8")
+        (self.data / ".preselect-last").write_text(
+            json.dumps({"status": "selected", "elapsedMs": 145, "secretLeak": "/Users/alice/private"}),
+            encoding="utf-8",
+        )
+        save_config({"modelRoutingMode": "desktop_auto"}, data_dir=self.data)
+        dash = self.server.build_dashboard()
+        self.assertEqual(dash["config"]["modelRoutingMode"], "desktop_auto")
+        ds = dash["desktopStatus"]
+        self.assertIn("platform", ds)
+        self.assertTrue(ds["accessibilityTrusted"])
+        self.assertEqual(ds["lastPreselectStatus"], "selected")
+        self.assertEqual(ds["lastPreselectMs"], 145)
+        self.assertNotIn("secretLeak", json.dumps(ds, ensure_ascii=False))
+
+        # 3. dismiss_learn 清除指定会话的 learnSuggested 标记
+        update_session("main-a", lambda s: (s.__setitem__("learnSuggested", True) or True), data_dir=self.data)
+        dash2 = self.server.build_dashboard()
+        row = next(s for s in dash2["sessions"] if s["conversationId"] == "main-a")
+        self.assertTrue(row["learnSuggested"])
+        dismiss = self.server.handle_message({
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "pilot_reset_session",
+                "arguments": {"action": "dismiss_learn", "conversationId": "main-a"},
+            },
+        })["result"]
+        self.assertFalse(dismiss.get("isError"))
+        self.assertFalse(load_session("main-a", self.data)["learnSuggested"])
+
 
 if __name__ == "__main__":
     unittest.main()

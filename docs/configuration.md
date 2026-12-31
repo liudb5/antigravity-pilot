@@ -52,6 +52,7 @@ python3 scripts/pilot_cli.py --set deliveryTestGate=true
 | `sessionMode` | `assist` | 全局选项，`remind` 仅提醒，`assist` 智能辅助，`auto` 单次授权后自动续接。工作区配置不能覆写 |
 | `planApprovalGuard` | `true` | 计划未批准时限制写入及退出计划模式 |
 | `accountTier` | `free` | 也可选 `pro_ultra`。用于本地建议及个人自动选型分层（仅采信全局个人配置，工作区不可提升）；Google AI Plus、Pro 试用版与未授权 Workspace Starter Quota 无 `Gemini Neon`/`Carbon` 权限，应保持 `free`；付费 Pro/Ultra、Workspace Team、Workspace/GCP PAYG 与 Gemini Enterprise 可设为 `pro_ultra` |
+| `modelRoutingMode` | `off` | 统一模型自动选型单选开关（仅个人全局配置生效，工作区不可覆写）：`off`（关闭）、`subagent_only`（仅新建子 Agent 选档）、`pilot_deep`（不操作桌面，按需文本升档）、`desktop_auto`（macOS 桌面草稿预选 + 快速提交全自动切换）；另向后兼容旧 `desktop_draft` 与旧 5 个布尔字段双向同步 |
 | `quotaSaverMode` | `false` | 优先留在主会话，委派前提示确认 |
 | `preferBuiltinSubagents` | `true` | 有适合的内置角色时优先选用 |
 | `nextPromptPredictions` | `false` | 可选回复末尾建议 |
@@ -62,6 +63,7 @@ python3 scripts/pilot_cli.py --set deliveryTestGate=true
 | --- | --- |
 | 先制定详细计划，等我审核后再开始 | 启用计划锁，等待批准 |
 | 确认、OK、LGTM、OK，可以执行 | 整条消息仅由短确认组成时批准待审计划 |
+| 1（或「选1」等单编号回复） | 处于待审批计划锁且可信日志中上一条回复末尾编号列表对应条目包含明确批准词（如“批准计划…”）时安全批准执行；普通方案二选一或只读条目一律拒绝，且不顺带解除熔断 |
 | 按照计划来、跳过审批 | 允许按计划继续，保留熔断 |
 | 同意，按计划执行。顺便问下要不要打 tag？ | 批准所在子句非问句，正常批准计划 |
 | 继续 | 保留已有计划锁和熔断锁 |
@@ -75,6 +77,13 @@ python3 scripts/pilot_cli.py --set deliveryTestGate=true
 计划锁下的源码修改会被拒绝，可能写入的终端命令交由宿主确认。熔断弹窗只处理熔断授权。模型是否遵循提示取决于宿主及可用工具。
 
 ## 自动选型
+
+控制面板「调度」页及 `$PLUGIN_DATA/config.json` 提供统一字段 `modelRoutingMode`（推荐直接配置该单选字段，并继续 100% 兼容原有 `autoModelRouting` / `subagentModelRouting` / `desktopMainRouting` / `desktopSubmitRouting` / `desktopPreselectRouting` 布尔字段双向同步；所有自动选型开关均不可由工作区 `.agents/agy-pilot.json` 覆写）：
+
+- `off`：关闭自动选型，可随时在首页「发前任务导航」查推荐命令与模型档位。
+- `subagent_only`：仅在新建未指定模型的子 Agent 时自动选档。
+- `pilot_deep`：不操控桌面，通过主模型按需单次升档处理复杂文本任务。
+- `desktop_auto`：macOS 桌面端全自动选型（同时启用主模型选档、草稿预选与快速发送重排）。
 
 ### 在 macOS 桌面端直接选择主模型
 

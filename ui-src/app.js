@@ -24,6 +24,29 @@ const ROUTING_MODE_DESC = {
   guard_only: '保留原生对话节奏，仅运行隐私、外传、高危命令与熔断等确定性护栏。',
 };
 
+const MODEL_ROUTING_MODE_META = {
+  off: {
+    tag: '关闭',
+    desc: '保持当前主模型不变，由你手动切换模型与思考力度（发前导航仍可随时参考）。',
+  },
+  subagent_only: {
+    tag: '仅子 Agent',
+    desc: '主会话模型不动；新建无指定模型的子 Agent 时自动按子任务难度分派低/中/高/极高档。',
+  },
+  pilot_deep: {
+    tag: '按需升档',
+    desc: '不操控桌面 UI：遇到复杂或疑难文本任务时，按需通过单次高档子任务完成推理（Free 全档 Helium；Pro/Ultra 极高升 Neon）。',
+  },
+  desktop_draft: {
+    tag: '桌面草稿(兼容)',
+    desc: '兼容旧配置：仅在发送前按草稿预选桌面主模型，提交后不自动重排。可随时切换到下方 4 档之一。',
+  },
+  desktop_auto: {
+    tag: 'macOS 桌面全自动',
+    desc: 'macOS 专属：发送前预选 + 提交时自动切换到方案 A1 目标主模型与思考力度（Free 全档 Helium；Pro/Ultra 极高升 Neon）。',
+  },
+};
+
 const BREAKER_MODE_DESC = {
   force_ask: '连续失败达阈值后，下次写操作强制弹窗确认，点击允许即当场解锁继续当前回合。',
   deny: '连续失败达阈值后严格锁定写操作，需回复「解除熔断」或在控制面板解锁。',
@@ -43,6 +66,8 @@ let currentDashboard = null;
 let currentAuditFilter = 'all';
 let currentProjectFilter = 'all';
 let currentWeeklyAuditMarkdown = '';
+let currentNavAdvice = null;
+let navReqSeq = 0;
 let toastTimer = null;
 let receivedInitialResult = false;
 let configReqSeq = 0;
@@ -696,6 +721,7 @@ function renderDashboard(data, { showActionToast = true } = {}) {
   if (descEl) descEl.textContent = ROUTING_MODE_DESC[routingMode] || ROUTING_MODE_DESC.auto;
 
   syncSegmentValue('cfg-accountTier', cfg.accountTier || 'free');
+  renderModelRoutingControl(cfg, data.desktopStatus);
   syncSegmentValue('cfg-routingBadgeMode', cfg.routingBadgeMode || 'non_trivial');
   syncSegmentValue('cfg-hookNoticeMode', cfg.hookNoticeMode || 'all');
   const breakerMode = cfg.circuitBreakerMode || 'force_ask';
@@ -759,12 +785,160 @@ function renderDashboard(data, { showActionToast = true } = {}) {
     if (titleEl) titleEl.textContent = `当前有 ${lockedCount} 个会话处于写锁保护`;
   }
 
+  const learnBanner = document.getElementById('learn-alert-banner');
+  if (learnBanner) {
+    const activeSess = (data.sessions || []).find(
+      (s) => s.conversationId === data.activeConversationId
+    );
+    const showLearn = Boolean(activeSess && activeSess.learnSuggested);
+    learnBanner.classList.toggle('hidden', !showLearn);
+    learnBanner.dataset.convId = showLearn ? String(activeSess.conversationId || '') : '';
+  }
+
   renderSessions(data.sessions || [], data.activeConversationId || null);
   renderAuditLogs(data.auditLogs || []);
   renderPrivacy(data.privacy);
 
   if (showActionToast && actionResult) {
     showToast(actionResult);
+  }
+}
+
+function renderModelRoutingControl(cfg, desktopStatus) {
+  const rawMode = cfg?.modelRoutingMode || 'off';
+  const meta = MODEL_ROUTING_MODE_META[rawMode] || MODEL_ROUTING_MODE_META.off;
+  syncSegmentValue('cfg-modelRoutingMode', rawMode === 'desktop_draft' ? '' : rawMode);
+  const tagEl = document.getElementById('tag-modelRoutingMode');
+  if (tagEl) tagEl.textContent = meta.tag;
+  const descEl = document.getElementById('desc-modelRoutingMode');
+  if (descEl) descEl.textContent = meta.desc;
+
+  const isMac = desktopStatus ? Boolean(desktopStatus.supported) : true;
+  const desktopBtn = document.querySelector('#cfg-modelRoutingMode button[data-value="desktop_auto"]');
+  if (desktopBtn) {
+    desktopBtn.title = isMac
+      ? 'macOS 桌面端自动切换主模型与思考力度'
+      : '仅支持 macOS 桌面端（当前平台不可用）';
+  }
+
+  const bar = document.getElementById('desktop-status-bar');
+  if (!bar) return;
+  const showDesktopBar = rawMode === 'desktop_auto' || rawMode === 'desktop_draft';
+  bar.classList.toggle('hidden', !showDesktopBar);
+  if (!showDesktopBar) return;
+
+  if (desktopStatus && !desktopStatus.supported) {
+    bar.textContent = `当前平台 (${desktopStatus.platform || '非 macOS'}) 不支持桌面 UI 自动切换，建议改用「按需升档」或「仅子 Agent」。`;
+    return;
+  }
+  const parts = [];
+  parts.push(desktopStatus?.driverInstalled ? 'CuaDriver 已就绪' : '未检测到 CuaDriver.app');
+  if (desktopStatus?.accessibilityTrusted === true) {
+    parts.push('辅助功能已授权');
+  } else if (desktopStatus?.accessibilityTrusted === false) {
+    parts.push('待授辅助功能权限');
+  } else {
+    parts.push('权限待首次运行确认');
+  }
+  if (desktopStatus?.lastSubmitStatus) {
+    const ms = typeof desktopStatus.lastSubmitMs === 'number' ? ` (${desktopStatus.lastSubmitMs}ms)` : '';
+    parts.push(`最近提交：${desktopStatus.lastSubmitStatus}${ms}`);
+  } else if (desktopStatus?.lastPreselectStatus) {
+    const ms = typeof desktopStatus.lastPreselectMs === 'number' ? ` (${desktopStatus.lastPreselectMs}ms)` : '';
+    parts.push(`最近预选：${desktopStatus.lastPreselectStatus}${ms}`);
+  }
+  bar.textContent = `macOS 选型状态 · ${parts.join(' · ')}`;
+}
+
+function renderTaskNavigatorResult(advice) {
+  currentNavAdvice = advice || null;
+  const box = document.getElementById('nav-result');
+  const statusEl = document.getElementById('nav-status');
+  if (!box) return;
+  if (!advice) {
+    box.classList.add('hidden');
+    return;
+  }
+  if (statusEl) statusEl.textContent = '';
+  const cmdEl = document.getElementById('nav-cmd-badge');
+  if (cmdEl) cmdEl.textContent = advice.commandLabel || '直接发送（无需斜杠命令）';
+  const modelEl = document.getElementById('nav-model-badge');
+  if (modelEl) {
+    const modelText =
+      advice.model === '保持当前' ? '保持当前模型' : `${advice.model} · ${advice.effort || ''}`;
+    modelEl.textContent = modelText.replace(/\s*·\s*$/, '');
+  }
+  const autoEl = document.getElementById('nav-auto-badge');
+  if (autoEl) {
+    if (advice.model && advice.model !== '保持当前') {
+      autoEl.classList.remove('hidden');
+      autoEl.className = `pill-badge ${advice.autoHandled ? 'pill-ok' : ''}`;
+      autoEl.textContent = advice.autoHandled ? '当前模式自动切换' : '建议手选档位';
+    } else {
+      autoEl.classList.add('hidden');
+    }
+  }
+  const reasonEl = document.getElementById('nav-reason');
+  if (reasonEl) reasonEl.textContent = advice.reason || '';
+  const actionEl = document.getElementById('nav-action');
+  if (actionEl) {
+    const alt = advice.altCommand ? `（备选命令：${advice.altCommand}）` : '';
+    actionEl.textContent = `${advice.action || ''}${alt}`;
+  }
+  const tipsEl = document.getElementById('nav-tips');
+  if (tipsEl) {
+    const tips = [
+      ...(advice.warning ? [advice.warning] : []),
+      ...(Array.isArray(advice.sessionTips) ? advice.sessionTips : []),
+    ];
+    tipsEl.classList.toggle('hidden', tips.length === 0);
+    tipsEl.textContent = tips.join(' ｜ ');
+  }
+  const copyPrefixedBtn = document.getElementById('nav-copy-prefixed');
+  if (copyPrefixedBtn) {
+    copyPrefixedBtn.textContent = advice.command ? `复制 ${advice.command} + 任务` : '复制任务文本';
+  }
+  const copyCmdBtn = document.getElementById('nav-copy-cmd');
+  if (copyCmdBtn) {
+    copyCmdBtn.classList.toggle('hidden', !advice.command);
+    if (advice.command) copyCmdBtn.textContent = `仅复制 ${advice.command}`;
+  }
+  box.classList.remove('hidden');
+}
+
+async function analyzeTaskNavigation() {
+  const input = document.getElementById('nav-task-input');
+  const statusEl = document.getElementById('nav-status');
+  const btn = document.getElementById('nav-analyze-btn');
+  const draft = (input?.value || '').trim();
+  if (!draft) {
+    renderTaskNavigatorResult(null);
+    if (statusEl) statusEl.textContent = '请先输入准备发送的任务描述。';
+    return;
+  }
+  const seq = ++navReqSeq;
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = '正在本地分析推荐命令与模型档位…';
+  try {
+    const args = { draft };
+    if (currentDashboard?.activeConversationId) {
+      args.conversationId = currentDashboard.activeConversationId;
+    }
+    const res = await app.callServerTool({ name: 'pilot_advise_task', arguments: args });
+    if (seq !== navReqSeq) return;
+    if (res?.isError || !res?.structuredContent) {
+      renderTaskNavigatorResult(null);
+      if (statusEl) statusEl.textContent = res?.content?.[0]?.text || '分析失败，请精简文本后重试。';
+      return;
+    }
+    renderTaskNavigatorResult(res.structuredContent);
+  } catch (err) {
+    if (seq === navReqSeq) {
+      renderTaskNavigatorResult(null);
+      if (statusEl) statusEl.textContent = `分析失败: ${err?.message || err}`;
+    }
+  } finally {
+    if (seq === navReqSeq && btn) btn.disabled = false;
   }
 }
 
@@ -1013,6 +1187,8 @@ function bindEvents() {
       } else if (key === 'circuitBreakerMode') {
         const descEl = document.getElementById('desc-circuitBreakerMode');
         if (descEl) descEl.textContent = BREAKER_MODE_DESC[nextVal] || '';
+      } else if (key === 'modelRoutingMode') {
+        renderModelRoutingControl({ ...(currentDashboard?.config || {}), modelRoutingMode: nextVal }, currentDashboard?.desktopStatus);
       }
       updateConfig({ [key]: nextVal });
     });
@@ -1147,6 +1323,73 @@ function bindEvents() {
     () => callServer('pilot_reset_session', { action: 'unlock_sessions' }));
   document.getElementById('btn-unlock-all')?.addEventListener('click', unlockAll);
   document.getElementById('btn-unlock-banner')?.addEventListener('click', unlockAll);
+
+  // /learn 排坑沉淀提醒条
+  const dismissLearn = async () => {
+    const cid = document.getElementById('learn-alert-banner')?.dataset?.convId || currentDashboard?.activeConversationId || '';
+    if (!cid) {
+      document.getElementById('learn-alert-banner')?.classList.add('hidden');
+      return;
+    }
+    await callServer('pilot_reset_session', { action: 'dismiss_learn', conversationId: cid });
+  };
+  document.getElementById('btn-copy-learn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText('/learn');
+      showToast('已复制 /learn，粘贴到当前对话即可沉淀排坑经验');
+    } catch {
+      showToast('请在当前对话直接输入 /learn');
+    }
+    await dismissLearn();
+  });
+  document.getElementById('btn-dismiss-learn')?.addEventListener('click', dismissLearn);
+
+  // 首页常驻「发前任务导航」
+  const navInput = document.getElementById('nav-task-input');
+  const navClearBtn = document.getElementById('nav-clear-btn');
+  navInput?.addEventListener('input', () => {
+    const hasVal = Boolean(navInput.value.trim());
+    navClearBtn?.classList.toggle('hidden', !hasVal);
+    if (!hasVal) {
+      renderTaskNavigatorResult(null);
+      const statusEl = document.getElementById('nav-status');
+      if (statusEl) statusEl.textContent = '';
+    }
+  });
+  navInput?.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      analyzeTaskNavigation();
+    }
+  });
+  document.getElementById('nav-analyze-btn')?.addEventListener('click', analyzeTaskNavigation);
+  navClearBtn?.addEventListener('click', () => {
+    if (navInput) navInput.value = '';
+    navClearBtn.classList.add('hidden');
+    renderTaskNavigatorResult(null);
+    const statusEl = document.getElementById('nav-status');
+    if (statusEl) statusEl.textContent = '';
+  });
+  document.getElementById('nav-copy-prefixed')?.addEventListener('click', async () => {
+    const text = currentNavAdvice?.prefixedPrompt || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(currentNavAdvice?.command ? `已复制带 ${currentNavAdvice.command} 前缀的任务` : '已复制任务文本');
+    } catch {
+      showToast('剪贴板受限，请手动复制输入框内容', true);
+    }
+  });
+  document.getElementById('nav-copy-cmd')?.addEventListener('click', async () => {
+    const cmd = currentNavAdvice?.command || '';
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast(`已复制 ${cmd}`);
+    } catch {
+      showToast(`请手动输入 ${cmd}`);
+    }
+  });
 
   document.getElementById('btn-copy-handoff')?.addEventListener('click', async () => {
     const text = document.getElementById('handoff-preview-text')?.textContent || '';

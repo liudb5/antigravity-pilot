@@ -35,6 +35,7 @@ from core.verification import (
 )
 from core.diagnostics import (
     build_revision_diagnostics,
+    percentile,
     sanitize_diagnostic_history,
     sanitize_diagnostics,
 )
@@ -289,6 +290,9 @@ DEFAULT_SESSION: dict[str, Any] = {
     "dispatchLedger": {},
     "reuseAdvice": {},
     "buildIdentity": {},
+    # 排坑/熔断恢复并验绿后置位，驱动面板与预测提醒 /learn；使用 /learn 或忽略后清零
+    "learnSuggested": False,
+    "hadTurnFailureRecovery": False,
 }
 
 
@@ -388,6 +392,8 @@ def _sanitize_state(session: dict) -> None:
         for finding in session.get(key, []):
             if isinstance(finding, dict) and isinstance(finding.get("files"), list):
                 finding["files"] = [f for f in finding["files"] if isinstance(f, str) and safe_path(f)]
+    for flag in ("learnSuggested", "hadTurnFailureRecovery"):
+        session[flag] = session[flag] if isinstance(session.get(flag), bool) else False
     _sanitize_release_fields(session)
 
 
@@ -1238,17 +1244,8 @@ def record_run_command_payload(
 
 
 def _percentile(values: list[int], pct: float) -> float | None:
-    """线性插值计算非负毫秒样本分位数，无样本时返回 None。"""
-    if not values:
-        return None
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return float(ordered[0])
-    idx = (len(ordered) - 1) * pct
-    lo = int(idx)
-    hi = min(len(ordered) - 1, lo + 1)
-    frac = idx - lo
-    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * frac, 2)
+    """复用 core.diagnostics.percentile，保持无样本时返回 None 的契约。"""
+    return percentile(values, pct)
 
 
 def summarize_runtime_metrics(session: dict[str, Any]) -> dict[str, Any]:

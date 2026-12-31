@@ -14,13 +14,9 @@ from typing import Any
 from core.redaction import _BACKUP_SUFFIX, CODE_AND_DOC_EXTENSIONS, ENV_TEMPLATES
 from hooks.config import DEFAULT_SENSITIVE_PATTERNS
 
-FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file", "view_file"})
-FILE_SEARCH_TOOLS: frozenset[str] = frozenset({"grep_search", "find_by_name"})
-FILE_WRITE_TOOLS: frozenset[str] = frozenset({
-    "edit_file", "write_file", "apply_edits", "replace_file_content", "multi_replace_file_content"
-})
+FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file"})
+FILE_WRITE_TOOLS: frozenset[str] = frozenset({"edit_file", "write_file"})
 SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
-SWARM_READONLY_ACTIONS: frozenset[str] = frozenset({"status", "models"})
 SWARM_DISPATCH_ACTIONS: frozenset[str] = frozenset({"add"})
 SWARM_DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset({"kill"})
 
@@ -33,10 +29,6 @@ def swarm_action(args: dict[str, Any] | None) -> str:
     if raw is None:
         raw = args.get("Action")
     return str(raw or "").strip().strip('"').lower()
-
-
-def is_swarm_readonly(args: dict[str, Any] | None) -> bool:
-    return swarm_action(args) in SWARM_READONLY_ACTIONS
 
 
 def is_swarm_dispatch(args: dict[str, Any] | None) -> bool:
@@ -150,24 +142,6 @@ def extract_file_paths(args: dict[str, Any] | None) -> list[str]:
                     found.append(item.strip())
                 elif isinstance(item, dict):
                     found.extend(extract_file_paths(item))
-    return found
-
-
-def extract_search_targets(args: dict[str, Any] | None) -> list[str]:
-    """从检索类工具参数中提取目录与文件过滤模式（忽略纯文本 Query）。"""
-    if not isinstance(args, dict):
-        return []
-    found: list[str] = []
-    for key in ("SearchPath", "searchPath", "SearchDirectory", "searchDirectory", "Pattern", "pattern"):
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            found.append(val.strip())
-    for list_key in ("Includes", "includes"):
-        arr = args.get(list_key)
-        if isinstance(arr, list):
-            for item in arr:
-                if isinstance(item, str) and item.strip():
-                    found.append(item.strip())
     return found
 
 

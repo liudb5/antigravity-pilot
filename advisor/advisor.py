@@ -10,6 +10,12 @@ import re
 import sys
 import unicodedata
 
+# 兼容 `python3 -I -B advisor/advisor.py` 隔离运行模式：按需定位仓库根以复用统一模型目录
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from core.model_catalog import ANTIGRAVITY_MODELS as _ANTIGRAVITY_CATALOG  # noqa: E402
+
 MAX_BYTES = 32 * 1024
 HOSTS = ("codex", "antigravity")
 SOL, ASTRA, LUNA, TERRA = "GPT-6.2 Sol", "GPT-6.3 Astra", "GPT-6 Luna", "GPT-6.1 Terra"
@@ -21,10 +27,7 @@ OPUS, SONNET, ORCH = "Claude Opus 5.5", "Claude Sonnet 5.5", "Orchestrator"
 LEVELS = ("low", "medium", "high", "xhigh", "max")
 SUPPORTED = {
     "codex": dict.fromkeys((SOL, ASTRA, LUNA, TERRA), LEVELS),
-    "antigravity": {
-        NEON: LEVELS[:4], HELIUM: LEVELS[:4], HYDROGEN: LEVELS[:4],
-        CARBON: LEVELS[:3], ARGON: LEVELS[:3], OPUS: LEVELS[:3], SONNET: LEVELS[:3], ORCH: ("roles",),
-    },
+    "antigravity": {name: tuple(spec["tiers"]) for name, spec in _ANTIGRAVITY_CATALOG.items()},
 }
 LABELS = {
     "codex": dict(zip(LEVELS, ("Light", "Medium", "High", "Extra High", "Max"))),
