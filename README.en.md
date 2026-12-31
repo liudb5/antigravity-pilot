@@ -37,7 +37,7 @@ The optional `desktopMainRouting` preference uses a macOS local global-plugin si
 
 ### Deciding when to start a new conversation
 
-In the current conversation's side panel open **总览 → 判断下一步**. Enter the next task and preview the recommendation, Advisor model suggestion and first message locally. The default assisted mode waits for a click before requesting a new background conversation in the same project. Reminder mode only offers a preview and copy. Automatic mode lets you authorize one independent task to start after the current turn ends normally and all work is idle. Keep the overview open. Unverified hosts offer manual copy. Pilot never resubmits an existing chat message.
+In the current conversation's side panel open **总览 → 判断下一步**. Enter the next task and preview the recommendation, local command & model suggestion, and first message locally. The default assisted mode waits for a click before requesting a new background conversation in the same project. Reminder mode only offers a preview and copy. Automatic mode lets you authorize one independent task to start after the current turn ends normally and all work is idle. Keep the overview open. Unverified hosts offer manual copy. Pilot never resubmits an existing chat message.
 
 In 1.4.1, repository settings can name checks. Built-in rules and user-level permissions independently determine which commands can run under a lock. Review scripts in unfamiliar projects before running them. A rejected, skipped or cancelled call cannot certify a check.
 

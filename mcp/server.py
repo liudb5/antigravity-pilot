@@ -455,7 +455,6 @@ class PilotMcpServer:
                             and not session["circuitBreakerTripped"]),
         }
         if operation == "preview":
-            from advisor.advisor import load_catalog, recommend
             from hooks.engine import session_intent
 
             draft = args.get("draft")
@@ -465,9 +464,29 @@ class PilotMcpServer:
                 return _error("检测到疑似敏感内容、网址或赋值，请精简后再预览。")
             future = {**stats, "intent": session_intent(draft), "turns": stats["turns"] + 1}
             advice = session_advice({**session, "sessionAdvice": future})
-            model = recommend(draft, "antigravity", load_catalog(self.plugin_root / "advisor" / "catalog.json"))
-            response.update(advice=advice, summary=_brief_context(session),
-                            advisor={k: model[k] for k in ("model", "effort", "mode", "source", "warning")})
+            model_advice = advise_task(
+                draft,
+                account_tier=effective_account_tier(config),
+                has_history=bool(session.get("lastTurnInputHash")),
+                turns=int(stats.get("turns") or 0),
+                learn_suggested=bool(session.get("learnSuggested")),
+                model_routing_mode=str(config.get("modelRoutingMode") or "off"),
+                breaker_active=bool(
+                    session.get("circuitBreakerTripped") and config.get("circuitBreakerMode", "force_ask") != "off"
+                ),
+            )
+            response.update(
+                advice=advice,
+                summary=_brief_context(session),
+                advisor={
+                    "model": model_advice["model"],
+                    "effort": model_advice["effort"],
+                    "mode": model_advice["commandLabel"],
+                    "command": model_advice["command"],
+                    "source": "本地意图路由 · 方案 A1",
+                    "warning": model_advice["warning"],
+                },
+            )
         return _result("ok", response)
 
     def _call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:

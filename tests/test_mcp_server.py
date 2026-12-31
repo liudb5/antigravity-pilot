@@ -702,7 +702,8 @@ class TestSessionTransition(unittest.TestCase):
                 self.assertIn("只读", data["summary"])
                 self.assertIn("禁止委派", data["summary"])
                 self.assertIn("审批不延续", data["summary"])
-                self.assertIn("候选目录", data["advisor"]["source"])
+                self.assertIn("方案 A1", data["advisor"]["source"])
+                self.assertIn("command", data["advisor"])
                 for marker in ("private-old-goal", "draft-only", ".env", "secrets.pem", "/Users/example"):
                     self.assertNotIn(marker, json.dumps(data, ensure_ascii=False))
         self.assertNotIn("draft-only", (self.data / "sessions/main-a.json").read_text())

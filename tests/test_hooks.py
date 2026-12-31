@@ -3749,7 +3749,7 @@ class TestAutomaticModelRouting(unittest.TestCase):
         self.assertNotIn("pilot-deep", self.policy(self.pre("处理一条消息", rootConversationId="other")))
 
     def test_default_model_does_not_bloat_context_per_turn_and_never_persists_secrets(self):
-        """默认关闭 autoModelRouting 时不再每轮向历史持久注入 model_routing_message，同时保留模型状态追踪与脱敏。"""
+        """默认关闭 autoModelRouting 时不再每轮向历史持久注入旧版路由系统提示，同时保留模型状态追踪与脱敏。"""
         self.event("SessionStart")
         task = "为模块添加搜索功能，样本 SECRET_EXAMPLE_967"
         first = self.pre(task, invocationNum=0, initialNumSteps=1, modelName="default-model")

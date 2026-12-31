@@ -710,9 +710,7 @@ _RELEASE_INPUT_REL_PATHS: tuple[str, ...] = (
     "scripts/install.ps1",
     "scripts/package.py",
     "scripts/package.sh",
-    "scripts/package_skill.py",
     "scripts/verify_package.py",
-    "scripts/verify_skill.py",
     "mcp/panel/panel.html",
 )
 

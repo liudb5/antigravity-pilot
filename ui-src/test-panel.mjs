@@ -326,7 +326,8 @@ process_hook_event(dict(hookEventName=name, conversationId=cid, lastUserInput=te
   await mode('assist');
   await analyze('进入下一阶段，设计接口');
   assert.match(await guide('decision').innerText(), /带摘要续接/);
-  assert.match(await guide('model').innerText(), /候选目录/);
+  assert.match(await guide('model').innerText(), /方案 A1/);
+  assert.match(await guide('model').innerText(), /\/plan/);
   assert.match(await guide('message').innerText(), /来源项目 shop/);
   await guide('task').fill('未授权的修改');
   assert.ok(await guide('result').isHidden());

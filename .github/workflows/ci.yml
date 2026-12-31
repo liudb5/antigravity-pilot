@@ -34,8 +34,6 @@ jobs:
       - run: python scripts/pilot_cli.py --privacy-audit
       - run: python scripts/package.py
       - run: python scripts/verify_package.py
-      - run: python scripts/package_skill.py
-      - run: python scripts/verify_skill.py
 
   panel:
     runs-on: ubuntu-latest

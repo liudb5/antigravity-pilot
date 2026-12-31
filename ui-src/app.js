@@ -202,8 +202,8 @@ function createSessionGuide() {
     const { draft, summary, block, canWait, project, advisor, advice } = preview;
     el('message').textContent = blank ? draft : draft + '\n\n' + summary;
     el('decision').textContent = titles[advice.action] + ' · ' + advice.reason;
-    el('model').textContent = 'Advisor 建议  ' + [advisor.model, advisor.effort, advisor.mode].join(' · ')
-      + '（' + advisor.source + '）。' + advisor.warning;
+    el('model').textContent = '本地导航建议  ' + [advisor.model, advisor.effort, advisor.mode].join(' · ')
+      + '（' + advisor.source + '）。' + (advisor.warning || '');
     const wait = blank && canWait;
     const enabled = source.mode !== 'remind' && supported() && (!block || wait);
     el('launch').classList.toggle('hidden', !enabled);
