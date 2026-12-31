@@ -1,5 +1,29 @@
 # 更新记录
 
+## 1.5.0（2026-12-31）
+
+### 统一命令与模型导航大脑
+
+- **统一官方模型目录与方案 A1**（`core/model_catalog.py`）：单一维护 Antigravity 官方模型能力表与方案 A1 缓存友好选型（Free 默认全 4 档 `Gemini Helium`，`pro_ultra` 仅极高档升 `Gemini Neon`，严格拒绝 `Carbon`/`Argon` 极高），桌面路由与子 Agent 选档统一复用，彻底消除多处重复映射。
+- **全量 13 个官方斜杠命令意图大脑**（`core/intent_router.py`）：覆盖直发、`/plan`、`/grill-me`、`/plan /grill-me`、`/swarm`、`/teamwork`、`/run-workflow`、`/boost`、`/browser`、`/goal`、`/btw`、`/fork`、`/compact` 与 `/learn`；紧密耦合跨层任务在 `pro_ultra` 下优先推荐 `Orchestrator` + `/plan` 避免并行写冲突，仅独立可并行模块推荐 `/swarm`。
+- **首页常驻「发前任务导航」与统一会话预览**：控制面板新增 `pilot_advise_task`（无需已有活跃会话即可随时使用，带脱敏敏感词拦截），输入任务草稿一键展示推荐命令、方案 A1 模型/思考力度与一键复制带命令前缀；「判断下一步 → 预览」同步切换至同一意图大脑，消除双脑推荐不一致。
+- **单一 4 档 `modelRoutingMode` 配置**：新增个人全局配置字段 `modelRoutingMode`（`off` / `subagent_only` / `pilot_deep` / `desktop_auto`，工作区不可覆写，100% 双向兼容原有 5 个布尔开关及 `desktop_draft`），调度页精简为单一 4 档分段选择器并附只读脱敏 macOS 桌面选型就绪状态条。
+
+### 官方 Hook 协议对齐与交互体验
+
+- **对齐 Antigravity 最新 Hook 契约**：`PostToolUse` 支持行首锚定直读 `result` 退出码（防 stdout 正文伪造），子会话判定优先采信官方标准字段 `rootConversationId`；默认关闭每轮持久注入旧版路由系统提示，减少长会话上下文膨胀；清理 8 个已退役旧工具别名与 0 引用代码。
+- **Fail-Closed 数字回复安全解锁 Plan 锁**：处于待审批计划锁且开启下一条消息预测时，回复单个数字（如 `1` / `选1`）仅当可信日志中上一条助手回复末尾编号列表的对应条目明确包含批准计划语义时才解锁；方案二选一、“批准前先调整”、只读选项或不可信日志一律拒绝，且与熔断锁严格隔离。
+- **排坑 `/learn` 沉淀闭环与 `/boost` 放行**：本轮经历测试失败/熔断恢复并最终验绿后自动标记 `learnSuggested`，在侧栏首页弹出 `/learn` 提醒条并引导末尾预测优先推荐 `/learn`（执行 `/learn` 或面板忽略后自动清零）；解除 `pro_ultra` 账号对 `/boost` 的压制，遇死锁、竞态或连续受阻时主动建议 `/boost`。
+
+### 架构瘦身与每轮上下文减负
+
+- **剥离历史原型与外部独立包**：移除旧 `advisor/`（含 macOS Swift 原型、`CodexProbe`、232 KB 权重与 5 套留出集）及 `standalone/` 独立外部 Skill 发布包（共 43 个冗余文件 / 7,415 行），同时完整保留 macOS 桌面自动选型主力（`hooks/desktop_*.py` + `sidecars/`）与 Antigravity 原生验收护栏。
+- **每轮上下文大幅精简（`skills 6 · agents 1`）**：移除 7 个与官方内置 `research`/`self`/`/swarm` 重合的自定义子 Agent，仅保留按需升档刚需 `agents/pilot-deep.md`；移除退役 `AUTO_EXECUTORS` 并将旧 `pilot-auto/<depth>` 派发收紧为 fail-closed 拒绝；将 `outer-loop-learn` 的确定性沉淀优先级合并至 `skills/release-check/SKILL.md` 第 6 节，同步精简 `skills/mode-advisor/SKILL.md` 与 `skills/pilot-multi-agent-dispatch/SKILL.md`。
+
+### 从 1.4.x 升级
+
+- 原有 5 个自动选型布尔配置字段自动平滑映射到 `modelRoutingMode`，旧会话状态缺省字段无损兼容，无需手动迁移；macOS 用户若已安装旧版副本，请运行 `bash scripts/install.sh` 后在 Plugins Manager 重载 `agy-pilot` 插件以重启侧栏 MCP 服务。
+
 ## 1.4.1（2026-12-17）
 
 ### 安全
