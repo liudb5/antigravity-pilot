@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -399,6 +400,88 @@ class TestStopPullbackAndDedup(unittest.TestCase):
 
         _run_git(self.workspace, "checkout", "-q", "HEAD~1")
         self.assertNotEqual(worktree.snapshot_worktree(self.workspace)["digest"], base_digest, "切换至内容不同的提交必须改变摘要")
+
+    def test_worktree_digest_stable_under_autocrlf_and_gitattributes(self) -> None:
+        """在 Windows 默认 core.autocrlf=true 与 .gitattributes 行尾规范化下，git add/commit 摘要保持一致且真实变更/并发写仍被检出。"""
+        # 场景 A：core.autocrlf=true + CRLF 磁盘文件（精准复现 Windows 默认行为）
+        repo_crlf = self.root / "repo_autocrlf"
+        repo_crlf.mkdir(parents=True, exist_ok=True)
+        _run_git(repo_crlf, "init", "-q")
+        _run_git(repo_crlf, "config", "core.autocrlf", "true")
+        (repo_crlf / "app.py").write_bytes(b"VALUE = 1\r\n")
+        _run_git(repo_crlf, "add", ".")
+        _run_git(repo_crlf, "commit", "-q", "-m", "init")
+
+        (repo_crlf / "app.py").write_bytes(b"VALUE = 2\r\n")
+        (repo_crlf / "sub").mkdir(exist_ok=True)
+        (repo_crlf / "sub" / "mod.py").write_bytes(b"MOD = 1\r\n")
+        (repo_crlf / "extra file.py").write_bytes(b"EXTRA = True\r\n")
+        snap_dirty = worktree.snapshot_worktree(repo_crlf)
+        self.assertEqual(snap_dirty["status"], "ok")
+
+        _run_git(repo_crlf, "add", "app.py", "sub/mod.py", "extra file.py")
+        snap_staged = worktree.snapshot_worktree(repo_crlf)
+        self.assertEqual(snap_staged["digest"], snap_dirty["digest"], "autocrlf=true 下 git add 不得误改摘要")
+
+        _run_git(repo_crlf, "commit", "-q", "-m", "feat: crlf update")
+        snap_committed = worktree.snapshot_worktree(repo_crlf)
+        self.assertEqual(snap_committed["digest"], snap_dirty["digest"], "autocrlf=true 下 git commit 不得误改摘要")
+
+        # 反例 1：修改真实源码内容必须立即改变摘要
+        (repo_crlf / "app.py").write_bytes(b"VALUE = 3\r\n")
+        snap_changed = worktree.snapshot_worktree(repo_crlf)
+        self.assertEqual(snap_changed["status"], "ok")
+        self.assertNotEqual(snap_changed["digest"], snap_committed["digest"], "修改 CRLF 文件内容必须改变摘要")
+
+        # 反例 2：git hash-object 规范化期间发生并发改盘必须 fail-closed 返回 unstable
+        orig_run_git = worktree._run_git
+
+        def _mutate_during_hash_object(cwd: Path, args: list[str], timeout_s: float):
+            if args and args[0] == "hash-object":
+                (repo_crlf / "app.py").write_bytes(b"VALUE = 999\r\n")
+            return orig_run_git(cwd, args, timeout_s)
+
+        with mock.patch.object(worktree, "_run_git", side_effect=_mutate_during_hash_object):
+            snap_race = worktree.snapshot_worktree(repo_crlf)
+        self.assertEqual(snap_race["status"], "unstable")
+        self.assertEqual(snap_race["reason"], "concurrent_change")
+
+        # 场景 B：core.autocrlf=false 但仓库内 .gitattributes 开启 text=auto + eol=lf
+        repo_attr = self.root / "repo_gitattributes"
+        repo_attr.mkdir(parents=True, exist_ok=True)
+        _run_git(repo_attr, "init", "-q")
+        _run_git(repo_attr, "config", "core.autocrlf", "false")
+        (repo_attr / ".gitattributes").write_text("* text=auto eol=lf\n", encoding="utf-8")
+        (repo_attr / "main.py").write_bytes(b"X = 1\r\n")
+        _run_git(repo_attr, "add", ".")
+        _run_git(repo_attr, "commit", "-q", "-m", "init")
+
+        (repo_attr / "main.py").write_bytes(b"X = 2\r\n")
+        attr_dirty = worktree.snapshot_worktree(repo_attr)
+        self.assertEqual(attr_dirty["status"], "ok")
+        _run_git(repo_attr, "add", "main.py")
+        attr_staged = worktree.snapshot_worktree(repo_attr)
+        self.assertEqual(attr_staged["digest"], attr_dirty["digest"], ".gitattributes 规范化下 git add 不得误改摘要")
+
+        # 场景 C：纯 LF 且无 .gitattributes 的仓库不得触发多余的 git hash-object 调用
+        repo_lf = self.root / "repo_pure_lf"
+        repo_lf.mkdir(parents=True, exist_ok=True)
+        _run_git(repo_lf, "init", "-q")
+        (repo_lf / "pure.py").write_bytes(b"PURE = 1\n")
+        _run_git(repo_lf, "add", ".")
+        _run_git(repo_lf, "commit", "-q", "-m", "init")
+        (repo_lf / "pure.py").write_bytes(b"PURE = 2\n")
+        git_cmds: list[str] = []
+
+        def _spy_run_git(cwd: Path, args: list[str], timeout_s: float):
+            if args:
+                git_cmds.append(args[0])
+            return orig_run_git(cwd, args, timeout_s)
+
+        with mock.patch.object(worktree, "_run_git", side_effect=_spy_run_git):
+            lf_snap = worktree.snapshot_worktree(repo_lf)
+        self.assertEqual(lf_snap["status"], "ok")
+        self.assertNotIn("hash-object", git_cmds, "纯 LF 且无 .gitattributes 时不应触发额外 git hash-object 子进程")
 
     # ---------- 4. Stop 拉回提示词防重复下一条建议 ----------
 

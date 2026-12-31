@@ -25,6 +25,9 @@ DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_MS = 1500
 _MAX_MANIFEST_BYTES = 512 * 1024
 _READ_CHUNK = 65536
+_HASH_OBJECT_BATCH_MAX_FILES = 64
+_HASH_OBJECT_BATCH_MAX_CHARS = 8192
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -332,6 +335,7 @@ class _GitBlobStreamAdapter:
         self.obj_algo = obj_algo
         self.expected_size = expected_size
         self.kind = ""
+        self.has_cr = False
         self._blob_h = hashlib.new(obj_algo)
         self._blob_h.update(f"blob {expected_size}\0".encode("ascii"))
         self._pending: bytes | None = None
@@ -350,6 +354,8 @@ class _GitBlobStreamAdapter:
             return
         if self.kind == "F":
             if self._pending is not None:
+                if not self.has_cr and b"\r" in self._pending:
+                    self.has_cr = True
                 self._blob_h.update(self._pending)
             self._pending = data
         elif self.kind == "L":
@@ -359,6 +365,8 @@ class _GitBlobStreamAdapter:
         if self.kind == "F":
             # _hash_file_stable 末次调用固定写入结束分隔符 b"\0"，此处丢弃该分隔符
             if self._pending is not None and self._pending != b"\0":
+                if not self.has_cr and b"\r" in self._pending:
+                    self.has_cr = True
                 self._blob_h.update(self._pending)
             return self._blob_h.hexdigest()
         if self.kind == "L":
@@ -380,6 +388,7 @@ def _hash_git_blob_stable(
     *,
     obj_algo: str = "sha1",
     fallback_mode: str = "100644",
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[bool, str, str, int, str]:
     """按 Git blob 对象算法稳定哈希单个工作区文件，复用 _hash_file_stable 完成并发撕裂读校验。
 
@@ -388,11 +397,13 @@ def _hash_git_blob_stable(
     expected_size = 0
     file_mode = fallback_mode
     is_reg = False
+    pre_sig: tuple[int, int, int] | None = None
     try:
         st_pre = os.lstat(abs_path)
         if stat.S_ISREG(st_pre.st_mode):
             is_reg = True
             expected_size = st_pre.st_size
+            pre_sig = (st_pre.st_mtime_ns, st_pre.st_size, st_pre.st_ino)
             file_mode = (
                 fallback_mode
                 if os.name == "nt"
@@ -416,8 +427,88 @@ def _hash_git_blob_stable(
     if adapter.kind == "F":
         if not is_reg or nread != expected_size:
             return False, "", "", nread, "concurrent_change"
-        return True, file_mode, adapter.digest_hex(), nread, ""
+        digest_hex = adapter.digest_hex()
+        if meta_out is not None and pre_sig is not None:
+            meta_out["hasCr"] = adapter.has_cr
+            meta_out["statSig"] = pre_sig
+        return True, file_mode, digest_hex, nread, ""
     return True, "O", "", nread, ""
+
+
+def _normalize_git_blobs_batch(
+    repo_root: Path,
+    items: list[tuple[str, tuple[int, int, int]]],
+    *,
+    expected_hex_len: int | None,
+    deadline: float,
+) -> tuple[bool, dict[str, str], str]:
+    """批量调用纯只读 git hash-object 对齐 core.autocrlf / .gitattributes 规范化后的 blob OID。
+
+    仅接受已经通过 _hash_git_blob_stable 字节预算、路径越界与普通文件核验的相对路径；
+    执行前后复核 lstat 签名，若期间发生并发修改或删除则按 concurrent_change 返回 unstable。
+    """
+    normalized: dict[str, str] = {}
+    batches: list[list[tuple[str, tuple[int, int, int]]]] = []
+    cur_batch: list[tuple[str, tuple[int, int, int]]] = []
+    cur_chars = 0
+    for rel, sig in items:
+        add_chars = len(rel) + 1
+        if cur_batch and (
+            len(cur_batch) >= _HASH_OBJECT_BATCH_MAX_FILES
+            or cur_chars + add_chars > _HASH_OBJECT_BATCH_MAX_CHARS
+        ):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_chars = 0
+        cur_batch.append((rel, sig))
+        cur_chars += add_chars
+    if cur_batch:
+        batches.append(cur_batch)
+
+    def _has_stat_changed(batch: list[tuple[str, tuple[int, int, int]]]) -> bool:
+        for rel, sig in batch:
+            try:
+                st_now = os.lstat(repo_root / rel)
+            except OSError:
+                return True
+            if not stat.S_ISREG(st_now.st_mode):
+                return True
+            if (st_now.st_mtime_ns, st_now.st_size, st_now.st_ino) != sig:
+                return True
+        return False
+
+    for batch in batches:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, {}, "time_limit"
+        rels = [rel for rel, _ in batch]
+        ok_ho, ho_out, ho_err = _run_git(repo_root, ["hash-object", "--", *rels], rem)
+        if not ok_ho:
+            if ho_err == "time_limit":
+                return False, {}, "time_limit"
+            if _has_stat_changed(batch):
+                return False, {}, "concurrent_change"
+            return False, {}, ho_err or "git_error"
+        if _has_stat_changed(batch):
+            return False, {}, "concurrent_change"
+        lines = [
+            ln.strip()
+            for ln in ho_out.decode("ascii", "ignore").splitlines()
+            if ln.strip()
+        ]
+        if len(lines) != len(rels):
+            return False, {}, "git_error"
+        for rel, oid in zip(rels, lines):
+            oid_low = oid.lower()
+            valid_len = (
+                len(oid_low) == expected_hex_len
+                if expected_hex_len is not None
+                else len(oid_low) in (40, 64)
+            )
+            if not valid_len or not all(ch in _HEX_CHARS for ch in oid_low):
+                return False, {}, "git_error"
+            normalized[rel] = oid_low
+    return True, normalized, ""
 
 
 def _run_git(cwd: Path, args: list[str], timeout_s: float) -> tuple[bool, bytes, str]:
@@ -517,6 +608,9 @@ def _snapshot_git(
     idx_rel_set: set[str] = set()
     idx_count = 0
     obj_algo = "sha1"
+    has_idx_algo = False
+    has_gitattributes = False
+    norm_candidates: dict[str, tuple[tuple[int, int, int], bool]] = {}
     for raw_rec in idx_out.split(b"\0"):
         if not raw_rec:
             continue
@@ -528,8 +622,13 @@ def _snapshot_git(
         blob_s = parts[1].decode("ascii", "ignore") if len(parts) >= 2 else ""
         if len(blob_s) == 64:
             obj_algo = "sha256"
+            has_idx_algo = True
+        elif len(blob_s) == 40:
+            has_idx_algo = True
         rel_bytes = raw_rec[tab + 1 :]
         rel = rel_bytes.decode("utf-8", "surrogateescape")
+        if rel == ".gitattributes" or rel.endswith("/.gitattributes"):
+            has_gitattributes = True
         if rel not in safe_declared and not is_source_file(rel):
             continue
         if repo_excluded:
@@ -576,6 +675,8 @@ def _snapshot_git(
         rel = tok[3:].decode("utf-8", "surrogateescape")
         if ("R" in xy or "C" in xy) and pos < len(tokens):
             pos += 1
+        if rel == ".gitattributes" or rel.endswith("/.gitattributes"):
+            has_gitattributes = True
         if rel not in safe_declared and not is_source_file(rel):
             continue
         abs_p: Path | None = None
@@ -618,12 +719,14 @@ def _snapshot_git(
             effective[rel] = ("160000", f"{base_blob}:dirty:{xy}")
             disk_hashed_rels.add(rel)
             continue
+        blob_meta: dict[str, Any] = {}
         ok_f, f_mode, f_blob, nread, f_err = _hash_git_blob_stable(
             repo_root / rel,
             max_bytes - total_bytes,
             deadline,
             obj_algo=obj_algo,
             fallback_mode=idx_modes.get(rel, "100644"),
+            meta_out=blob_meta,
         )
         total_bytes += nread
         if not ok_f:
@@ -631,8 +734,11 @@ def _snapshot_git(
         disk_hashed_rels.add(rel)
         if f_mode == "D":
             effective.pop(rel, None)
+            norm_candidates.pop(rel, None)
         else:
             effective[rel] = (f_mode, f_blob)
+            if f_mode in ("100644", "100755") and "statSig" in blob_meta:
+                norm_candidates[rel] = (blob_meta["statSig"], bool(blob_meta.get("hasCr")))
 
     # 3. 核验所有未在步 2 磁盘哈希过的已明确声明输入正文：
     #    - 覆盖被 .gitignore 忽略或缺失的声明夹具；
@@ -682,12 +788,14 @@ def _snapshot_git(
                 files=idx_count + extra_declared_count,
                 nbytes=total_bytes,
             )
+        d_meta: dict[str, Any] = {}
         ok_f, f_mode, f_blob, nread, f_err = _hash_git_blob_stable(
             d_path,
             max_bytes - total_bytes,
             deadline,
             obj_algo=obj_algo,
             fallback_mode=idx_modes.get(d_rel, "100644"),
+            meta_out=d_meta,
         )
         total_bytes += nread
         if not ok_f:
@@ -698,8 +806,44 @@ def _snapshot_git(
             )
         if f_mode == "D":
             effective.pop(d_rel, None)
+            norm_candidates.pop(d_rel, None)
         else:
             effective[d_rel] = (f_mode, f_blob)
+            if f_mode in ("100644", "100755") and "statSig" in d_meta:
+                norm_candidates[d_rel] = (d_meta["statSig"], bool(d_meta.get("hasCr")))
+
+    # 4. 仅当脏/声明普通文件含 CR 或仓库存在 .gitattributes / .git/info/attributes 时，
+    #    批量调用纯只读 git hash-object 对齐 core.autocrlf 与 .gitattributes 规范化结果，
+    #    使 Windows CRLF 与跨平台行尾转换在 git add / git commit 前后保持严格一致的摘要。
+    if norm_candidates:
+        if not has_gitattributes:
+            try:
+                if os.path.lexists(repo_root / ".git" / "info" / "attributes"):
+                    has_gitattributes = True
+            except OSError:
+                pass
+        to_norm = [
+            (rel, sig)
+            for rel, (sig, has_cr) in sorted(norm_candidates.items())
+            if has_gitattributes or has_cr
+        ]
+        if to_norm:
+            expected_len = (64 if obj_algo == "sha256" else 40) if has_idx_algo else None
+            ok_n, norm_blobs, n_err = _normalize_git_blobs_batch(
+                repo_root,
+                to_norm,
+                expected_hex_len=expected_len,
+                deadline=deadline,
+            )
+            if not ok_n:
+                return _fail_from_reason(
+                    n_err,
+                    files=idx_count + extra_declared_count,
+                    nbytes=total_bytes,
+                )
+            for rel, oid in norm_blobs.items():
+                if rel in effective:
+                    effective[rel] = (effective[rel][0], oid)
 
     conflicts.sort(key=lambda item: (item[0], item[1]))
     for rel, _, meta in conflicts:
