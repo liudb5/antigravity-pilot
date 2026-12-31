@@ -28,6 +28,7 @@ from core.verification import (
     has_pending_checks,
     normalize_artifact_digest,
     normalize_release_commit,
+    sanitize_check_scope,
     scope_summary,
     seed_evidence_floor,
     snapshot,
@@ -537,6 +538,12 @@ def _sanitize_checks(session: dict[str, Any]) -> None:
             for str_key in ("pendingCallId", "pendingCmdHash", "source", "reason", "treeDigest", "treeScope", "treeStatus", "semKey"):
                 if str_key in check and not isinstance(check[str_key], str):
                     del check[str_key]
+            if "checkScope" in check:
+                clean_sc = sanitize_check_scope(check.get("checkScope"))
+                if clean_sc:
+                    check["checkScope"] = clean_sc
+                else:
+                    del check["checkScope"]
             if "unverifiedLaunch" in check and check["unverifiedLaunch"] is not True:
                 del check["unverifiedLaunch"]
                 session["stateRecovered"] = True
@@ -1465,6 +1472,19 @@ def _sanitize_pending_reconciles(session: dict[str, Any]) -> None:
             clean_tp = _clean_tx_pos(raw.get("txPos"))
             if clean_tp:
                 item["txPos"] = clean_tp
+        if "checkScope" in raw:
+            clean_qsc = sanitize_check_scope(raw.get("checkScope"))
+            if clean_qsc:
+                item["checkScope"] = clean_qsc
+        if "memberScopes" in raw and isinstance(raw.get("memberScopes"), dict):
+            clean_ms: dict[str, dict[str, Any]] = {}
+            for mk, mv in list(raw["memberScopes"].items())[:32]:
+                if isinstance(mk, str) and mk:
+                    cm = sanitize_check_scope(mv)
+                    if cm:
+                        clean_ms[mk[:64]] = cm
+            if clean_ms:
+                item["memberScopes"] = clean_ms
         if "step" in item or "callId" in item or "cmdHash" in item:
             queue.append(item)
         else:

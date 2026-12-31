@@ -1,7 +1,8 @@
 """AGY Pilot 本地工作树内容摘要模块（纯标准库 + 本地 git CLI，零外联）。
 
 只保存脱敏单向摘要、范围指纹、原因码与数值统计，绝不保存任何源文件正文或完整绝对路径。
-Git 仓库覆盖 HEAD、暂存区索引（ls-files）与工作区/未跟踪变更（status --porcelain=v1），
+Git 仓库覆盖受关注文件的最终生效工作区内容（索引 ls-files + 工作区/未跟踪变更 status --porcelain=v1 + 声明输入），
+使仅更新提交/暂存元数据而不改写任何文件内容的 git add / git commit 不误使已验证快照失效；
 非 Git 目录仅核对调用方明确声明的普通文件。
 """
 
@@ -324,6 +325,101 @@ def _hash_file_stable(
     return True, read_bytes, ""
 
 
+class _GitBlobStreamAdapter:
+    """将 _hash_file_stable 的流式更新无拷贝适配为 Git blob 哈希，兼容既有单测对 _hash_file_stable 的桩注入。"""
+
+    def __init__(self, obj_algo: str, expected_size: int) -> None:
+        self.obj_algo = obj_algo
+        self.expected_size = expected_size
+        self.kind = ""
+        self._blob_h = hashlib.new(obj_algo)
+        self._blob_h.update(f"blob {expected_size}\0".encode("ascii"))
+        self._pending: bytes | None = None
+        self._link_chunks: list[bytes] = []
+
+    def update(self, data: bytes) -> None:
+        if not self.kind:
+            if data == b"F\0":
+                self.kind = "F"
+            elif data == b"L\0":
+                self.kind = "L"
+            elif data == b"D\0":
+                self.kind = "D"
+            elif data == b"O\0":
+                self.kind = "O"
+            return
+        if self.kind == "F":
+            if self._pending is not None:
+                self._blob_h.update(self._pending)
+            self._pending = data
+        elif self.kind == "L":
+            self._link_chunks.append(data)
+
+    def digest_hex(self) -> str:
+        if self.kind == "F":
+            # _hash_file_stable 末次调用固定写入结束分隔符 b"\0"，此处丢弃该分隔符
+            if self._pending is not None and self._pending != b"\0":
+                self._blob_h.update(self._pending)
+            return self._blob_h.hexdigest()
+        if self.kind == "L":
+            chunks = self._link_chunks
+            if chunks and chunks[-1] == b"\0":
+                chunks = chunks[:-1]
+            target = b"".join(chunks)
+            lh = hashlib.new(self.obj_algo)
+            lh.update(f"blob {len(target)}\0".encode("ascii"))
+            lh.update(target)
+            return lh.hexdigest()
+        return ""
+
+
+def _hash_git_blob_stable(
+    abs_path: Path,
+    remaining_bytes: int,
+    deadline: float,
+    *,
+    obj_algo: str = "sha1",
+    fallback_mode: str = "100644",
+) -> tuple[bool, str, str, int, str]:
+    """按 Git blob 对象算法稳定哈希单个工作区文件，复用 _hash_file_stable 完成并发撕裂读校验。
+
+    返回 (成功, git模式或状态码('D'/'O'), blob十六进制摘要, 已读字节数, 错误原因)。
+    """
+    expected_size = 0
+    file_mode = fallback_mode
+    is_reg = False
+    try:
+        st_pre = os.lstat(abs_path)
+        if stat.S_ISREG(st_pre.st_mode):
+            is_reg = True
+            expected_size = st_pre.st_size
+            file_mode = (
+                fallback_mode
+                if os.name == "nt"
+                else ("100755" if (st_pre.st_mode & 0o100) else "100644")
+            )
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False, "", "", 0, "io_error"
+
+    adapter = _GitBlobStreamAdapter(obj_algo, expected_size)
+    ok_f, nread, f_err = _hash_file_stable(adapter, abs_path, remaining_bytes, deadline)
+    if not ok_f:
+        return False, "", "", nread, f_err
+    if adapter.kind == "D":
+        return True, "D", "", nread, ""
+    if adapter.kind == "L":
+        return True, "120000", adapter.digest_hex(), nread, ""
+    if adapter.kind == "O":
+        return True, "O", "", nread, ""
+    if adapter.kind == "F":
+        if not is_reg or nread != expected_size:
+            return False, "", "", nread, "concurrent_change"
+        return True, file_mode, adapter.digest_hex(), nread, ""
+    return True, "O", "", nread, ""
+
+
 def _run_git(cwd: Path, args: list[str], timeout_s: float) -> tuple[bool, bytes, str]:
     try:
         proc = subprocess.run(
@@ -361,7 +457,7 @@ def _snapshot_git(
 
     scope_id = fingerprint(f"git:{repo_root}")[:16]
     hasher = hashlib.sha256()
-    hasher.update(b"AGY_WT_GIT_V1\0")
+    hasher.update(b"AGY_WT_GIT_V2\0")
 
     def _fail_from_reason(reason: str, files: int = 0, nbytes: int = 0) -> dict[str, Any]:
         if reason in ("file_limit", "byte_limit", "time_limit"):
@@ -406,17 +502,6 @@ def _snapshot_git(
             continue
         safe_declared.add(d_rel)
 
-    rem = deadline - time.monotonic()
-    if rem <= 0:
-        return _fail_from_reason("time_limit")
-    ok_head, head_out, head_err = _run_git(repo_root, ["rev-parse", "--verify", "-q", "HEAD"], rem)
-    if head_err == "time_limit":
-        return _fail_from_reason("time_limit")
-    head_sha = head_out.decode("ascii", "ignore").strip() if ok_head else "UNBORN"
-    hasher.update(b"HEAD\0")
-    hasher.update(head_sha.encode("ascii", "ignore"))
-    hasher.update(b"\0")
-
     # 1. 索引快照（覆盖已跟踪文件与所有暂存区变更，无需读未修改文件正文；明确声明的实际输入优先于通用过滤）
     rem = deadline - time.monotonic()
     if rem <= 0:
@@ -425,8 +510,13 @@ def _snapshot_git(
     if not ok_idx:
         return _fail_from_reason(idx_err or "git_error")
 
-    idx_entries: list[tuple[str, str, bytes]] = []
+    # 按统一工作区最终生效内容建模：rel -> (mode, git_blob_hash)，使纯 git add / git commit 零内容变动时摘要不变
+    effective: dict[str, tuple[str, str]] = {}
+    conflicts: list[tuple[str, str, bytes]] = []
+    idx_modes: dict[str, str] = {}
     idx_rel_set: set[str] = set()
+    idx_count = 0
+    obj_algo = "sha1"
     for raw_rec in idx_out.split(b"\0"):
         if not raw_rec:
             continue
@@ -434,6 +524,10 @@ def _snapshot_git(
         if tab <= 0:
             continue
         meta = raw_rec[:tab]
+        parts = meta.split(b" ")
+        blob_s = parts[1].decode("ascii", "ignore") if len(parts) >= 2 else ""
+        if len(blob_s) == 64:
+            obj_algo = "sha256"
         rel_bytes = raw_rec[tab + 1 :]
         rel = rel_bytes.decode("utf-8", "surrogateescape")
         if rel not in safe_declared and not is_source_file(rel):
@@ -445,36 +539,33 @@ def _snapshot_git(
                 continue
             if _is_excluded(abs_p, repo_excluded):
                 continue
-        parts = meta.split(b" ")
+        mode_s = parts[0].decode("ascii", "ignore") if parts else "100644"
         stage = parts[2].decode("ascii", "ignore") if len(parts) >= 3 else "0"
-        idx_entries.append((rel, stage, meta))
+        idx_count += 1
+        if idx_count > max_files:
+            return _fail_from_reason("file_limit", files=idx_count)
         idx_rel_set.add(rel)
-        if len(idx_entries) > max_files:
-            return _fail_from_reason("file_limit", files=len(idx_entries))
-
-    idx_entries.sort(key=lambda item: (item[0], item[1]))
-    for rel, _, meta in idx_entries:
-        hasher.update(b"I\0")
-        hasher.update(meta)
-        hasher.update(b"\0")
-        hasher.update(rel.encode("utf-8", "surrogateescape"))
-        hasher.update(b"\0")
+        if stage != "0":
+            conflicts.append((rel, stage, meta))
+        else:
+            effective[rel] = (mode_s, blob_s)
+            idx_modes[rel] = mode_s
 
     # 2. 工作区与暂存差异及未跟踪文件（自动遵守 .gitignore，忽略无关生成物；明确声明输入优先于通用过滤）
     rem = deadline - time.monotonic()
     if rem <= 0:
-        return _fail_from_reason("time_limit", files=len(idx_entries))
+        return _fail_from_reason("time_limit", files=idx_count)
     ok_st, st_out, st_err = _run_git(
         repo_root,
         ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no"],
         rem,
     )
     if not ok_st:
-        return _fail_from_reason(st_err or "git_error", files=len(idx_entries))
+        return _fail_from_reason(st_err or "git_error", files=idx_count)
 
     tokens = st_out.split(b"\0")
     dirty: list[tuple[str, str]] = []
-    dirty_rel_set: set[str] = set()
+    disk_hashed_rels: set[str] = set()
     pos = 0
     while pos < len(tokens):
         tok = tokens[pos]
@@ -508,28 +599,42 @@ def _snapshot_git(
             except OSError:
                 pass
         dirty.append((rel, xy))
-        dirty_rel_set.add(rel)
         if len(dirty) > max_dirty_files:
-            return _fail_from_reason("file_limit", files=len(idx_entries) + len(dirty))
+            return _fail_from_reason("file_limit", files=idx_count + len(dirty))
 
     dirty.sort(key=lambda item: (item[0], item[1]))
     total_bytes = 0
     for rel, xy in dirty:
         if time.monotonic() > deadline:
-            return _fail_from_reason("time_limit", files=len(idx_entries), nbytes=total_bytes)
-        hasher.update(b"W\0")
-        hasher.update(xy.encode("ascii", "ignore"))
-        hasher.update(b"\0")
-        hasher.update(rel.encode("utf-8", "surrogateescape"))
-        hasher.update(b"\0")
-        ok_f, nread, f_err = _hash_file_stable(
-            hasher, repo_root / rel, max_bytes - total_bytes, deadline
+            return _fail_from_reason("time_limit", files=idx_count, nbytes=total_bytes)
+        # 仅当工作区相对索引存在实际差异或为未跟踪文件时读取磁盘覆盖索引项；
+        # 仅已暂存且工作区与索引一致（xy[1] == " "）时，步 1 索引条目已精确代表最终生效内容。
+        wt_differs = xy == "??" or len(xy) < 2 or xy[1] != " "
+        if not wt_differs:
+            continue
+        if idx_modes.get(rel) == "160000":
+            # 子模块目录脏态不可按普通文件读取，保留基线提交并叠加脏标记防漏检
+            base_blob = effective.get(rel, ("160000", ""))[1]
+            effective[rel] = ("160000", f"{base_blob}:dirty:{xy}")
+            disk_hashed_rels.add(rel)
+            continue
+        ok_f, f_mode, f_blob, nread, f_err = _hash_git_blob_stable(
+            repo_root / rel,
+            max_bytes - total_bytes,
+            deadline,
+            obj_algo=obj_algo,
+            fallback_mode=idx_modes.get(rel, "100644"),
         )
         total_bytes += nread
         if not ok_f:
-            return _fail_from_reason(f_err, files=len(idx_entries), nbytes=total_bytes)
+            return _fail_from_reason(f_err, files=idx_count, nbytes=total_bytes)
+        disk_hashed_rels.add(rel)
+        if f_mode == "D":
+            effective.pop(rel, None)
+        else:
+            effective[rel] = (f_mode, f_blob)
 
-    # 3. 核验所有未进入 dirty 的已明确声明输入正文：
+    # 3. 核验所有未在步 2 磁盘哈希过的已明确声明输入正文：
     #    - 覆盖被 .gitignore 忽略或缺失的声明夹具；
     #    - 覆盖被 git update-index --assume-unchanged / --skip-worktree 隐藏变更的已跟踪声明输入；
     #    - 严格限定在授权 safe_declared 内纯只读哈希，绝不扩大读取未声明文件，绝不修改 Git 索引或权限，
@@ -540,25 +645,25 @@ def _snapshot_git(
         if time.monotonic() > deadline:
             return _fail_from_reason(
                 "time_limit",
-                files=len(idx_entries) + extra_declared_count,
+                files=idx_count + extra_declared_count,
                 nbytes=total_bytes,
             )
-        if d_rel in dirty_rel_set:
+        if d_rel in disk_hashed_rels:
             continue
         d_path = repo_root / d_rel
         if d_rel not in idx_rel_set:
             extra_declared_count += 1
-            if len(idx_entries) + extra_declared_count > max_files:
+            if idx_count + extra_declared_count > max_files:
                 return _fail_from_reason(
                     "file_limit",
-                    files=len(idx_entries) + extra_declared_count,
+                    files=idx_count + extra_declared_count,
                     nbytes=total_bytes,
                 )
         hashed_declared_count += 1
         if len(dirty) + hashed_declared_count > max_dirty_files:
             return _fail_from_reason(
                 "file_limit",
-                files=len(idx_entries) + len(dirty) + extra_declared_count,
+                files=idx_count + len(dirty) + extra_declared_count,
                 nbytes=total_bytes,
             )
         try:
@@ -568,35 +673,58 @@ def _snapshot_git(
         except OSError:
             return _fail_from_reason(
                 "io_error",
-                files=len(idx_entries) + extra_declared_count,
+                files=idx_count + extra_declared_count,
                 nbytes=total_bytes,
             )
         if d_st is not None and not stat.S_ISREG(d_st.st_mode):
             return _fail_from_reason(
                 "io_error",
-                files=len(idx_entries) + extra_declared_count,
+                files=idx_count + extra_declared_count,
                 nbytes=total_bytes,
             )
-        hasher.update(b"E\0")
-        hasher.update(d_rel.encode("utf-8", "surrogateescape"))
-        hasher.update(b"\0")
-        ok_f, nread, f_err = _hash_file_stable(
-            hasher, d_path, max_bytes - total_bytes, deadline
+        ok_f, f_mode, f_blob, nread, f_err = _hash_git_blob_stable(
+            d_path,
+            max_bytes - total_bytes,
+            deadline,
+            obj_algo=obj_algo,
+            fallback_mode=idx_modes.get(d_rel, "100644"),
         )
         total_bytes += nread
         if not ok_f:
             return _fail_from_reason(
                 f_err,
-                files=len(idx_entries) + extra_declared_count,
+                files=idx_count + extra_declared_count,
                 nbytes=total_bytes,
             )
+        if f_mode == "D":
+            effective.pop(d_rel, None)
+        else:
+            effective[d_rel] = (f_mode, f_blob)
+
+    conflicts.sort(key=lambda item: (item[0], item[1]))
+    for rel, _, meta in conflicts:
+        hasher.update(b"C\0")
+        hasher.update(meta)
+        hasher.update(b"\0")
+        hasher.update(rel.encode("utf-8", "surrogateescape"))
+        hasher.update(b"\0")
+
+    for rel in sorted(effective):
+        f_mode, f_blob = effective[rel]
+        hasher.update(b"F\0")
+        hasher.update(f_mode.encode("ascii", "ignore"))
+        hasher.update(b"\0")
+        hasher.update(f_blob.encode("ascii", "ignore"))
+        hasher.update(b"\0")
+        hasher.update(rel.encode("utf-8", "surrogateescape"))
+        hasher.update(b"\0")
 
     return _result(
         "ok",
         kind="git",
         scope_id=scope_id,
         digest=hasher.hexdigest()[:32],
-        file_count=len(idx_entries) + len(dirty) + extra_declared_count,
+        file_count=len(effective) + len(conflicts),
         total_bytes=total_bytes,
         started_mono=started_mono,
         max_ms=max_ms,

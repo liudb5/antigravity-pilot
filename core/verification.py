@@ -1,9 +1,11 @@
 """Per-revision evidence. Only exact reruns can resolve an open failure."""
 from __future__ import annotations
 
+import fnmatch
 import re
 import shlex
 import time
+from pathlib import Path
 from typing import Any
 
 from core.redaction import command_label, fingerprint, redact
@@ -186,6 +188,497 @@ def _has_context_segment(parts: list[str]) -> bool:
         if idx >= len(tokens) or tokens[idx].lower() in _CONTEXT_CHAIN_COMMANDS:
             return True
     return False
+
+
+_UNITTEST_STD_PATTERNS: tuple[str, ...] = ("test_*.py", "test*.py", "*_test.py", "*test*.py")
+_SCOPE_RUNNERS: frozenset[str] = frozenset({"unittest", "pytest", "go_test"})
+_SCOPE_MODES: frozenset[str] = frozenset({"all", "subset"})
+_SCOPE_PATTERN_RE = re.compile(r"^[A-Za-z0-9_*?.-]{1,32}$")
+_SCOPE_FLAG_RE = re.compile(r"^(?:-race|--cov|--strict-markers|tags:[0-9a-f]{8,16})$")
+_HEX_FP_RE = re.compile(r"^[0-9a-f]{16}$")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_PYTEST_BIN_RE = re.compile(r"^pytest(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_ENV_ASSIGN_CHECK_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _norm_rel_dir(raw: str) -> str | None:
+    """将相对目录规范化为 POSIX 形态（根为 '.'），拒绝绝对路径、空串或 '..' 逃逸。"""
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text or "\x00" in text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return None
+    parts: list[str] = []
+    for seg in text.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            return None
+        parts.append(seg)
+    return "/".join(parts) if parts else "."
+
+
+def _dir_fp(norm_dir: str) -> str:
+    """仓库根 '.' 对应空串，其余规范相对目录映射为 16 位脱敏指纹。"""
+    return "" if norm_dir in ("", ".") else fingerprint(norm_dir)[:16]
+
+
+def _ancestor_dir_fps(norm_dir: str) -> set[str]:
+    """返回指定规范相对目录及其全部祖先目录（含仓库根 ''）的脱敏指纹集合。"""
+    fps: set[str] = {""}
+    if norm_dir in ("", "."):
+        return fps
+    parts = norm_dir.split("/")
+    for i in range(1, len(parts) + 1):
+        fps.add(_dir_fp("/".join(parts[:i])))
+    return fps
+
+
+def sanitize_check_scope(raw: Any) -> dict[str, Any]:
+    """清洗并校验脱敏测试作用域元数据，拒绝任意原始路径、非法模式或越界字段。"""
+    if not isinstance(raw, dict):
+        return {}
+    runner = str(raw.get("runner") or "")
+    mode = str(raw.get("mode") or "")
+    if runner not in _SCOPE_RUNNERS or mode not in _SCOPE_MODES:
+        return {}
+    out: dict[str, Any] = {"runner": runner, "mode": mode}
+    if mode == "all":
+        dfp = str(raw.get("dirFp") or "")
+        if dfp and not _HEX_FP_RE.fullmatch(dfp):
+            return {}
+        out["dirFp"] = dfp
+        raw_fps = raw.get("dirFps")
+        clean_fps: list[str] = []
+        if isinstance(raw_fps, list):
+            for item in raw_fps[:8]:
+                if isinstance(item, str) and (item == "" or _HEX_FP_RE.fullmatch(item)) and item not in clean_fps:
+                    clean_fps.append(item)
+        if dfp not in clean_fps:
+            clean_fps.append(dfp)
+        if "" not in clean_fps:
+            clean_fps.append("")
+        # 优先保留自身目录与仓库根指纹，避免极深目录按字典序截断时丢失关键锚点
+        anchors = list(dict.fromkeys([dfp, ""]))
+        extras = sorted(fp for fp in clean_fps if fp not in anchors)
+        out["dirFps"] = sorted([*anchors, *extras[: max(0, 8 - len(anchors))]])
+        if runner == "unittest":
+            pat = str(raw.get("pattern") or "")
+            if not _SCOPE_PATTERN_RE.fullmatch(pat):
+                return {}
+            out["pattern"] = pat
+    else:
+        raw_fps = raw.get("dirFps")
+        if not isinstance(raw_fps, list) or not raw_fps:
+            return {}
+        clean_fps: list[str] = []
+        for item in raw_fps[:8]:
+            if not isinstance(item, str):
+                continue
+            if item == "" or _HEX_FP_RE.fullmatch(item):
+                if item not in clean_fps:
+                    clean_fps.append(item)
+        if not clean_fps:
+            return {}
+        out["dirFps"] = clean_fps
+        if runner == "unittest":
+            raw_pats = raw.get("patterns")
+            if not isinstance(raw_pats, list):
+                return {}
+            clean_pats = [
+                p for p in raw_pats[:8]
+                if isinstance(p, str) and p in _UNITTEST_STD_PATTERNS
+            ]
+            out["patterns"] = list(dict.fromkeys(clean_pats))
+    raw_flags = raw.get("flags")
+    clean_flags: list[str] = []
+    if isinstance(raw_flags, list):
+        for fl in raw_flags[:8]:
+            if isinstance(fl, str) and _SCOPE_FLAG_RE.fullmatch(fl) and fl not in clean_flags:
+                clean_flags.append(fl)
+    if clean_flags:
+        out["flags"] = sorted(clean_flags)
+    return out
+
+
+def infer_check_scope(command: str) -> dict[str, Any]:
+    """从单条可靠测试命令提取脱敏作用域元数据，用于判定全量单测是否为旧版局部失败的严格超集。"""
+    norm = normalize_check_command(command)
+    if not norm or re.search(r"[;&|\n`]|&&|\|\|", norm):
+        return {}
+    try:
+        tokens = shlex.split(norm)
+    except ValueError:
+        return {}
+    if not tokens:
+        return {}
+    # 含环境变量赋值或外部修饰符（env/cd 等）的命令语义受上下文影响，保守不参与超集判定
+    if _ENV_ASSIGN_CHECK_RE.match(tokens[0]) or tokens[0].lower() in _CMD_MODIFIER_TOKENS:
+        return {}
+
+    head_name = Path(tokens[0]).name
+
+    # 1. Python unittest / pytest（python -m unittest ... / python -m pytest ...）
+    if _PYTHON_BIN_RE.fullmatch(head_name):
+        idx = 1
+        while idx < len(tokens) and tokens[idx] in ("-u", "-B"):
+            idx += 1
+        if idx + 1 >= len(tokens) or tokens[idx] != "-m":
+            return {}
+        mod = tokens[idx + 1]
+        rest = tokens[idx + 2 :]
+        if mod == "unittest":
+            return _infer_unittest_scope(rest)
+        if mod == "pytest":
+            return _infer_pytest_scope(rest)
+        return {}
+
+    # 2. 直接调用 pytest
+    if _PYTEST_BIN_RE.fullmatch(head_name):
+        return _infer_pytest_scope(tokens[1:])
+
+    # 3. Go test（go test ...）
+    if head_name.lower() in ("go", "go.exe") and len(tokens) >= 2 and tokens[1] == "test":
+        return _infer_go_test_scope(tokens[2:])
+
+    return {}
+
+
+def _infer_unittest_scope(rest: list[str]) -> dict[str, Any]:
+    """解析 python -m unittest 的全量 discover 或局部目标作用域。"""
+    benign_flags = frozenset({
+        "-v", "--verbose", "-q", "--quiet", "-f", "--failfast",
+        "-b", "--buffer", "-c", "--catch", "--locals",
+    })
+    if not rest:
+        return sanitize_check_scope({
+            "runner": "unittest", "mode": "all", "dirFp": "", "pattern": "test*.py",
+        })
+    if rest[0] == "discover":
+        start_dir = "."
+        pattern = "test*.py"
+        i = 1
+        while i < len(rest):
+            tok = rest[i]
+            if tok in benign_flags:
+                i += 1
+            elif tok in ("-s", "--start-directory") and i + 1 < len(rest):
+                start_dir = rest[i + 1]
+                i += 2
+            elif tok.startswith("--start-directory="):
+                start_dir = tok.split("=", 1)[1]
+                i += 1
+            elif tok in ("-p", "--pattern") and i + 1 < len(rest):
+                pattern = rest[i + 1]
+                i += 2
+            elif tok.startswith("--pattern="):
+                pattern = tok.split("=", 1)[1]
+                i += 1
+            elif tok in ("-t", "--top-level-directory") and i + 1 < len(rest):
+                top = _norm_rel_dir(rest[i + 1])
+                if top is None or top != ".":
+                    return {}
+                i += 2
+            elif tok.startswith("--top-level-directory="):
+                top = _norm_rel_dir(tok.split("=", 1)[1])
+                if top is None or top != ".":
+                    return {}
+                i += 1
+            else:
+                # 出现 -k 过滤或未知参数时保守不判为全量
+                return {}
+        norm_dir = _norm_rel_dir(start_dir)
+        if norm_dir is None or not _SCOPE_PATTERN_RE.fullmatch(pattern):
+            return {}
+        return sanitize_check_scope({
+            "runner": "unittest",
+            "mode": "all",
+            "dirFp": _dir_fp(norm_dir),
+            "dirFps": sorted(_ancestor_dir_fps(norm_dir)),
+            "pattern": pattern,
+        })
+
+    # 局部目标模式（支持路径写法 tests/test_a.py 与模块写法 tests.test_a[.Class.method]）
+    targets: list[str] = []
+    has_k_filter = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in benign_flags:
+            i += 1
+        elif tok == "-k" and i + 1 < len(rest):
+            has_k_filter = True
+            i += 2
+        elif tok.startswith("-k="):
+            has_k_filter = True
+            i += 1
+        elif tok.startswith("-"):
+            return {}
+        else:
+            targets.append(tok)
+            i += 1
+    if not targets:
+        if has_k_filter:
+            return sanitize_check_scope({
+                "runner": "unittest",
+                "mode": "subset",
+                "dirFps": [""],
+                "patterns": list(_UNITTEST_STD_PATTERNS),
+            })
+        return sanitize_check_scope({
+            "runner": "unittest", "mode": "all", "dirFp": "", "pattern": "test*.py",
+        })
+
+    common_dir_fps: set[str] | None = None
+    common_patterns: set[str] | None = None
+    for tgt in targets:
+        raw_t = tgt.strip().replace("\\", "/")
+        if not raw_t or raw_t.startswith("/") or re.match(r"^[A-Za-z]:", raw_t) or ".." in raw_t.split("/"):
+            return {}
+        if "/" in raw_t or raw_t.endswith(".py"):
+            parts = [seg for seg in raw_t.split("/") if seg and seg != "."]
+            if not parts:
+                return {}
+            leaf = parts[-1]
+            parent_dir = "/".join(parts[:-1]) if len(parts) > 1 else "."
+            if not leaf.endswith(".py"):
+                leaf = f"{leaf}.py"
+        else:
+            # 点分模块路径（如 tests.test_hooks 或 tests.test_hooks.TestCls.test_fn）
+            segs = [seg for seg in raw_t.split(".") if seg]
+            if not segs:
+                return {}
+            # 识别模块名段（约定第一个测试模块段；若无显式类段则末段即模块）
+            mod_idx = len(segs) - 1
+            for idx_s, seg in enumerate(segs):
+                if seg[0].isupper() and idx_s > 0:
+                    mod_idx = idx_s - 1
+                    break
+            leaf = f"{segs[mod_idx]}.py"
+            parent_dir = "/".join(segs[:mod_idx]) if mod_idx > 0 else "."
+        norm_parent = _norm_rel_dir(parent_dir)
+        if norm_parent is None:
+            return {}
+        anc = _ancestor_dir_fps(norm_parent)
+        matched_pats = {p for p in _UNITTEST_STD_PATTERNS if fnmatch.fnmatchcase(leaf, p)}
+        common_dir_fps = anc if common_dir_fps is None else (common_dir_fps & anc)
+        common_patterns = matched_pats if common_patterns is None else (common_patterns & matched_pats)
+    if not common_dir_fps:
+        return {}
+    return sanitize_check_scope({
+        "runner": "unittest",
+        "mode": "subset",
+        "dirFps": sorted(common_dir_fps),
+        "patterns": [p for p in _UNITTEST_STD_PATTERNS if common_patterns and p in common_patterns],
+    })
+
+
+def _infer_pytest_scope(rest: list[str]) -> dict[str, Any]:
+    """解析 pytest 的全量或局部目标作用域。"""
+    benign_noarg = frozenset({
+        "-v", "-vv", "-vvv", "-q", "-qq", "-s", "-x", "--exitfirst",
+        "--verbose", "--quiet", "--no-header", "--no-summary",
+    })
+    benign_witharg = frozenset({"--tb", "--maxfail", "--color", "--durations", "-r", "-n"})
+    filter_flags = frozenset({"-k", "-m", "--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise"})
+    key_flags: set[str] = set()
+    targets: list[str] = []
+    filtered = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in benign_noarg:
+            i += 1
+        elif tok in benign_witharg and i + 1 < len(rest):
+            i += 2
+        elif any(tok.startswith(f"{bf}=") for bf in benign_witharg):
+            i += 1
+        elif tok == "--strict-markers":
+            key_flags.add("--strict-markers")
+            i += 1
+        elif tok == "--cov" or tok.startswith("--cov="):
+            key_flags.add("--cov")
+            i += 2 if tok == "--cov" and i + 1 < len(rest) and not rest[i + 1].startswith("-") else 1
+        elif tok in filter_flags:
+            filtered = True
+            i += 2 if tok in ("-k", "-m") and i + 1 < len(rest) else 1
+        elif tok.startswith(("-k=", "-m=")):
+            filtered = True
+            i += 1
+        elif tok.startswith("-"):
+            return {}
+        else:
+            targets.append(tok)
+            i += 1
+
+    if not targets:
+        if filtered:
+            return sanitize_check_scope({
+                "runner": "pytest", "mode": "subset", "dirFps": [""], "flags": sorted(key_flags),
+            })
+        return sanitize_check_scope({
+            "runner": "pytest", "mode": "all", "dirFp": "", "flags": sorted(key_flags),
+        })
+
+    if not filtered and len(targets) == 1 and "::" not in targets[0] and not targets[0].endswith(".py"):
+        norm_dir = _norm_rel_dir(targets[0])
+        if norm_dir is None:
+            return {}
+        return sanitize_check_scope({
+            "runner": "pytest",
+            "mode": "all",
+            "dirFp": _dir_fp(norm_dir),
+            "dirFps": sorted(_ancestor_dir_fps(norm_dir)),
+            "flags": sorted(key_flags),
+        })
+
+    common_dir_fps: set[str] | None = None
+    for tgt in targets:
+        path_part = tgt.split("::", 1)[0].strip().replace("\\", "/")
+        if not path_part or path_part.startswith("/") or re.match(r"^[A-Za-z]:", path_part):
+            return {}
+        if path_part.endswith(".py"):
+            parts = [seg for seg in path_part.split("/") if seg and seg != "."]
+            parent = "/".join(parts[:-1]) if len(parts) > 1 else "."
+        else:
+            parent = path_part
+        norm_parent = _norm_rel_dir(parent)
+        if norm_parent is None:
+            return {}
+        anc = _ancestor_dir_fps(norm_parent)
+        common_dir_fps = anc if common_dir_fps is None else (common_dir_fps & anc)
+    if not common_dir_fps:
+        return {}
+    return sanitize_check_scope({
+        "runner": "pytest",
+        "mode": "subset",
+        "dirFps": sorted(common_dir_fps),
+        "flags": sorted(key_flags),
+    })
+
+
+def _infer_go_test_scope(rest: list[str]) -> dict[str, Any]:
+    """解析 go test 的全量（./... 或 ./pkg/...）或局部包作用域，严格保留 -race 与 -tags 约束。"""
+    benign_noarg = frozenset({"-v", "-json", "-failfast"})
+    benign_witharg = frozenset({"-count", "-timeout", "-parallel", "-p", "-cpu"})
+    filter_noarg = frozenset({"-short"})
+    filter_witharg = frozenset({"-run", "-skip", "-bench", "-fuzz"})
+    key_flags: set[str] = set()
+    targets: list[str] = []
+    filtered = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in benign_noarg:
+            i += 1
+        elif tok in benign_witharg and i + 1 < len(rest):
+            i += 2
+        elif any(tok.startswith(f"{bf}=") for bf in benign_witharg):
+            i += 1
+        elif tok == "-race":
+            key_flags.add("-race")
+            i += 1
+        elif tok == "-tags" and i + 1 < len(rest):
+            tag_norm = ",".join(sorted(t for t in re.split(r"[\s,]+", rest[i + 1].strip()) if t))
+            if tag_norm:
+                key_flags.add(f"tags:{fingerprint(tag_norm)[:12]}")
+            i += 2
+        elif tok.startswith("-tags="):
+            tag_norm = ",".join(sorted(t for t in re.split(r"[\s,]+", tok.split("=", 1)[1].strip()) if t))
+            if tag_norm:
+                key_flags.add(f"tags:{fingerprint(tag_norm)[:12]}")
+            i += 1
+        elif tok in filter_noarg:
+            filtered = True
+            i += 1
+        elif tok in filter_witharg and i + 1 < len(rest):
+            filtered = True
+            i += 2
+        elif any(tok.startswith(f"{ff}=") for ff in filter_witharg):
+            filtered = True
+            i += 1
+        elif tok.startswith("-"):
+            return {}
+        else:
+            targets.append(tok)
+            i += 1
+
+    if not targets:
+        return {}
+    if not filtered and len(targets) == 1:
+        t0 = targets[0].strip().replace("\\", "/")
+        if t0 == "./..." or t0 == "...":
+            return sanitize_check_scope({
+                "runner": "go_test", "mode": "all", "dirFp": "", "flags": sorted(key_flags),
+            })
+        if t0.endswith("/..."):
+            base = _norm_rel_dir(t0[:-4])
+            if base is None:
+                return {}
+            return sanitize_check_scope({
+                "runner": "go_test",
+                "mode": "all",
+                "dirFp": _dir_fp(base),
+                "dirFps": sorted(_ancestor_dir_fps(base)),
+                "flags": sorted(key_flags),
+            })
+
+    common_dir_fps: set[str] | None = None
+    for tgt in targets:
+        raw_t = tgt.strip().replace("\\", "/")
+        if raw_t == "./..." or raw_t == "...":
+            anc = {""}
+        else:
+            trimmed = raw_t[:-4] if raw_t.endswith("/...") else raw_t
+            norm_dir = _norm_rel_dir(trimmed)
+            if norm_dir is None:
+                return {}
+            anc = _ancestor_dir_fps(norm_dir)
+        common_dir_fps = anc if common_dir_fps is None else (common_dir_fps & anc)
+    if not common_dir_fps:
+        return {}
+    return sanitize_check_scope({
+        "runner": "go_test",
+        "mode": "subset",
+        "dirFps": sorted(common_dir_fps),
+        "flags": sorted(key_flags),
+    })
+
+
+def _scope_supersedes(sup: dict[str, Any], sub: dict[str, Any]) -> bool:
+    """判定当前版本已真实通过的全量检查作用域 sup 是否严格覆盖更早版本的局部或子目录检查 sub。"""
+    if not isinstance(sup, dict) or not isinstance(sub, dict):
+        return False
+    if sup.get("mode") != "all" or sub.get("mode") not in ("subset", "all"):
+        return False
+    runner = sup.get("runner")
+    if runner not in _SCOPE_RUNNERS or runner != sub.get("runner"):
+        return False
+    sup_dir = str(sup.get("dirFp") or "")
+    sub_dirs = sub.get("dirFps")
+    if not isinstance(sub_dirs, list) or sup_dir not in sub_dirs:
+        return False
+    if runner == "unittest":
+        sup_pat = str(sup.get("pattern") or "")
+        if sub.get("mode") == "all":
+            sub_pat = str(sub.get("pattern") or "")
+            if sup_pat != sub_pat and not (sup_pat == "test*.py" and sub_pat == "test_*.py"):
+                return False
+        else:
+            sub_pats = sub.get("patterns")
+            if not isinstance(sub_pats, list) or sup_pat not in sub_pats:
+                return False
+    sup_flags = set(sup.get("flags") or ())
+    sub_flags = set(sub.get("flags") or ())
+    # Go 构建标签支持否定条件（如 //go:build !integration），非单调超集，必须精确相等；
+    # 其余单调加强标志（-race/--cov/--strict-markers）要求原失败标志被全量检查覆盖。
+    sup_tags = {fl for fl in sup_flags if fl.startswith("tags:")}
+    sub_tags = {fl for fl in sub_flags if fl.startswith("tags:")}
+    if sup_tags != sub_tags:
+        return False
+    sup_mono = sup_flags - sup_tags
+    sub_mono = sub_flags - sub_tags
+    if not sub_mono.issubset(sup_mono):
+        return False
+    return True
 
 
 def required_commands(config: dict) -> list[str]:
@@ -719,6 +1212,20 @@ def snapshot(session: dict) -> list[dict[str, Any]]:
     rev = session["revision"]
     required = session["requiredChecks"]
     truncated = bool(session.get("evidenceTruncated"))
+    # 收集当前版本已真实可信通过的全量测试作用域，仅用于消解更早版本的非必需同运行器局部 priorFailure
+    cur_superset_scopes: list[dict[str, Any]] = []
+    for entry in (session.get("checks") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("revision") == rev
+            and entry.get("status") == "passed"
+            and entry.get("exitCode") == 0
+            and str(entry.get("treeStatus") or "") in ("", "ok")
+        ):
+            scope = sanitize_check_scope(entry.get("checkScope"))
+            if scope.get("mode") == "all":
+                cur_superset_scopes.append(scope)
     rows = []
     for key in dict.fromkeys([*required, *session["checks"]]):
         entry = session["checks"].get(key)
@@ -744,18 +1251,33 @@ def snapshot(session: dict) -> list[dict[str, Any]]:
         )
         if tree_unverified:
             status = "unknown"
+        # 更早版本的非必需局部失败项，若被当前版本已真实通过的同运行器严格全量测试覆盖，则不再永久阻塞
+        superseded_prior_fail = False
+        if (
+            status == "stale"
+            and entry["status"] == "failed"
+            and key not in required
+            and type(entry.get("revision")) is int
+            and entry["revision"] < rev
+            and cur_superset_scopes
+        ):
+            sub_scope = sanitize_check_scope(entry.get("checkScope"))
+            if sub_scope and any(_scope_supersedes(sup, sub_scope) for sup in cur_superset_scopes):
+                superseded_prior_fail = True
         # 仅安全降级/截断产生的硬阻塞 unknown 跨版本延续阻塞；旧版本普通非必需 unknown 仅保留可见 stale 记录
         hard_block = entry["status"] == "unknown" and (bool(entry.get("hardBlock")) or truncated)
         if status == "stale":
-            needs_rerun = entry["status"] == "failed" or hard_block
+            needs_rerun = (entry["status"] == "failed" and not superseded_prior_fail) or hard_block
         else:
             needs_rerun = entry["status"] in ("failed", "unknown") or legacy_unverified or tree_unverified
         row_item: dict[str, Any] = {
             "name": entry["name"], "status": status, "revision": entry["revision"],
             "exitCode": entry.get("exitCode"), "required": key in required,
-            "priorFailure": status == "stale" and entry["status"] == "failed",
+            "priorFailure": status == "stale" and entry["status"] == "failed" and not superseded_prior_fail,
             "blocking": status != "passed" and (key in required or needs_rerun),
         }
+        if superseded_prior_fail:
+            row_item["superseded"] = True
         if entry.get("source"):
             row_item["source"] = str(entry["source"])[:32]
         if entry.get("reason"):
@@ -1962,13 +2484,20 @@ def record(
     open_command = " && ".join(scope) if group else commands[0]
     root_identity = identity(open_command)
     resolved_key = check_key or root_identity
-    # 仅项目根作用域的检查生成无目录语义指纹，防止子目录执行的同名命令借 semKey 冒充项目根交付项
+    # 仅项目根作用域的检查生成无目录语义指纹与脱敏作用域，防止子目录命令借 semKey/checkScope 冒充项目根交付项
     resolved_sem_key = semantic_identity(open_command) if resolved_key == root_identity else ""
+    resolved_scope = infer_check_scope(open_command) if (resolved_key == root_identity and not group) else {}
     resolved_label = command_label(check_label) if check_label else command_label(open_command)
     if member_pairs is not None:
         members_pairs = [[m[0], command_label(m[1])] for m in member_pairs] if group else []
     else:
         members_pairs = [[identity(part), command_label(part)] for part in original_commands] if group else []
+    member_scopes: dict[str, dict[str, Any]] = {}
+    if group and not dir_fp:
+        for part in original_commands:
+            p_scope = infer_check_scope(part)
+            if p_scope:
+                member_scopes[identity(part)] = p_scope
 
     # 仅对可靠命令的 unknown 状态按调用独立入队，供后续日志落盘后逐条回填
     item: dict[str, Any] | None = None
@@ -1993,6 +2522,10 @@ def record(
             item["dirFp"] = str(dir_fp)[:64]
         if resolved_sem_key:
             item["semKey"] = resolved_sem_key[:32]
+        if resolved_scope:
+            item["checkScope"] = resolved_scope
+        if member_scopes:
+            item["memberScopes"] = member_scopes
         if unverified_launch:
             item["unverifiedLaunch"] = True
         clean_start_tree = compact_snapshot(start_tree)
@@ -2046,6 +2579,8 @@ def record(
                 source=source,
                 tree=tree,
                 sem_key=resolved_sem_key,
+                check_scope=resolved_scope,
+                member_scopes=member_scopes,
             )
             _sync_verdict(session)
         return
@@ -2067,14 +2602,22 @@ def record(
             source=source,
             tree=tree,
             sem_key=resolved_sem_key,
+            check_scope=resolved_scope,
+            member_scopes=member_scopes,
         )
     else:
-        target_entries = [(resolved_key, resolved_label, resolved_sem_key)] if (group or check_key) else [
-            (identity(part), command_label(part), semantic_identity(part)) for part in commands
+        target_entries = [(resolved_key, resolved_label, resolved_sem_key, resolved_scope)] if (group or check_key) else [
+            (
+                identity(part),
+                command_label(part),
+                semantic_identity(part),
+                infer_check_scope(part) if (not dir_fp and resolved_key == root_identity) else {},
+            )
+            for part in commands
         ]
         # 全部条目均为被跳过的不可靠非必需 unknown 时，不覆写先前可靠通过记录的 lastTestCmd
         handled_any = False
-        for key, label, part_sem_key in target_entries:
+        for key, label, part_sem_key, part_scope in target_entries:
             # 非必需检查以管道/分号/掩盖退出码等不可靠形式运行且未报错时，拒绝认证通过但不写入永久阻塞债
             if not reliable and status == "unknown" and key not in session["requiredChecks"]:
                 continue
@@ -2098,6 +2641,11 @@ def record(
             eff_sem = part_sem_key or (str(old.get("semKey") or "") if isinstance(old, dict) else "")
             if eff_sem:
                 row_out["semKey"] = eff_sem[:32]
+            eff_scope = sanitize_check_scope(part_scope) or (
+                sanitize_check_scope(old.get("checkScope")) if isinstance(old, dict) else {}
+            )
+            if eff_scope:
+                row_out["checkScope"] = eff_scope
             if reason:
                 row_out["reason"] = str(reason)[:48]
             if old.get("status") == "unknown" and old.get("hardBlock") is True:
@@ -2722,6 +3270,7 @@ def _build_check_row(
     sem_key: str = "",
     source: str = "",
     tree: dict[str, Any] | None = None,
+    check_scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """统一构造确定检查结果的 checks 行并附加可选元数据与工作树摘要。"""
     row: dict[str, Any] = {
@@ -2734,6 +3283,9 @@ def _build_check_row(
     }
     if sem_key:
         row["semKey"] = sem_key[:32]
+    clean_scope = sanitize_check_scope(check_scope)
+    if clean_scope:
+        row["checkScope"] = clean_scope
     if source:
         row["source"] = str(source)[:32]
     if tree is not None:
@@ -2759,6 +3311,8 @@ def _apply_result(
     source: str = "",
     tree: dict[str, Any] | None = None,
     sem_key: str = "",
+    check_scope: dict[str, Any] | None = None,
+    member_scopes: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """即时回调与日志延迟回填共用的确定结果写回逻辑：有效版本按 (revision, seq, sub) 全序竞争，旧版通过不补建检查项但记录通过水位。"""
     if revision < 0:
@@ -2810,6 +3364,7 @@ def _apply_result(
                             sem_key=sem_key,
                             source=source,
                             tree=tree,
+                            check_scope=check_scope or (old_grp.get("checkScope") if isinstance(old_grp, dict) else None),
                         )
             else:
                 checks.pop(key, None)
@@ -2828,6 +3383,9 @@ def _apply_result(
                 continue
             if not _reserve_slot(session, m_key):
                 continue
+            m_scope = (member_scopes or {}).get(m_key) if isinstance(member_scopes, dict) else None
+            if not m_scope and isinstance(old_m, dict):
+                m_scope = old_m.get("checkScope")
             checks[m_key] = _build_check_row(
                 name=command_label(m_label),
                 revision=revision,
@@ -2838,6 +3396,7 @@ def _apply_result(
                 sub=eff_sub,
                 source=source,
                 tree=tree,
+                check_scope=m_scope,
             )
     elif not _superseded(session, key, revision, seq, sub=eff_sub):
         entry = checks.get(key)
@@ -2851,6 +3410,9 @@ def _apply_result(
                          revision=revision, exitCode=code, status=status, seq=seq, checkedAt=now_ts)
             if sem_key:
                 entry["semKey"] = sem_key[:32]
+            clean_scope = sanitize_check_scope(check_scope)
+            if clean_scope:
+                entry["checkScope"] = clean_scope
             if source:
                 entry["source"] = str(source)[:32]
             else:
@@ -2874,6 +3436,7 @@ def _apply_result(
                         sem_key=sem_key,
                         source=source,
                         tree=tree if status == "passed" else None,
+                        check_scope=check_scope,
                     )
             else:
                 # 旧版本单项通过无既有条目时不补建 checks（避免把 untested 改成 stale），仅登记通过水位抵消更早的旧失败
@@ -3315,6 +3878,19 @@ def settle(
         rsm = sc.get("requiredSemKeys") if isinstance(sc.get("requiredSemKeys"), dict) else {}
         if isinstance(rsm.get(item_key), str):
             item_sem = rsm[item_key]
+    item_scope = sanitize_check_scope(item.get("checkScope"))
+    if not item_scope:
+        prev_ck_sc = (session.get("checks") or {}).get(item_key)
+        if isinstance(prev_ck_sc, dict):
+            item_scope = sanitize_check_scope(prev_ck_sc.get("checkScope"))
+    raw_mscopes = item.get("memberScopes")
+    item_mscopes: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_mscopes, dict):
+        for mk, mv in list(raw_mscopes.items())[:32]:
+            if isinstance(mk, str) and mk:
+                cm = sanitize_check_scope(mv)
+                if cm:
+                    item_mscopes[mk[:64]] = cm
     _apply_result(
         session,
         key=item_key,
@@ -3331,6 +3907,8 @@ def settle(
         source=source,
         tree=item.get("startTree") if status == "passed" else None,
         sem_key=item_sem,
+        check_scope=item_scope,
+        member_scopes=item_mscopes,
     )
     _sync_verdict(session)
 

@@ -88,8 +88,14 @@ _SWARM_WORKER_MARKER_RE = re.compile(
 )
 _GOAL_SLASH_RE = re.compile(r"(?:^|\s)/goal\b", re.IGNORECASE)
 _GOAL_DONE_RE = re.compile(r"(?:goal\s+(?:completed|ended|stopped|cancelled)|已结束\s*/goal)", re.IGNORECASE)
-_COMPACT_MARKER_RE = re.compile(
-    r"(?:^|\s)/compact\b|conversation\s+compacted|compacted\s+summary|<compacted_conversation>",
+_COMPACT_USER_SLASH_RE = re.compile(r"^\s*/compact(?:\s|$)", re.IGNORECASE)
+_COMPACT_SYSTEM_MARKER_RE = re.compile(
+    r"(?:^|\n)\s*#\s*Resuming\s+from\s+a\s+compaction\b|<compacted_conversation>|\bconversation\s+compacted\b|\bcompacted\s+summary\b",
+    re.IGNORECASE,
+)
+_USER_REQUEST_BLOCK_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.IGNORECASE | re.DOTALL)
+_ASYNC_TASK_NOTICE_RE = re.compile(
+    r"(?:^|\n)\s*\[Message\]\s+timestamp=|\bsender\s*=\s*[^\s]+\s+priority=|\bTask\s+id\s+\"",
     re.IGNORECASE,
 )
 _HOST_IDLE_NOTICE_RE = re.compile(
@@ -3016,6 +3022,7 @@ def inspect_stop_brakes(
     *,
     tx_pos: dict[str, Any] | None = None,
     tx_anchors: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    compact_since_step: int | None = None,
 ) -> dict[str, bool]:
     """单次尾读检测 429 限流、原生 /goal 或 /swarm 活跃态以及 /compact 发生痕迹（打开前校验官方路径与锚点）。"""
     result = {
@@ -3043,25 +3050,50 @@ def inspect_stop_brakes(
             result["rateLimited"] = True
             break
 
-    # 2. 扫描尾部窗口判定原生 /goal、/swarm 活跃态与 /compact
+    # 2. 扫描尾部窗口判定原生 /goal、/swarm 活跃态与真实 /compact / CHECKPOINT 压缩事件
     goal_active = False
     swarm_active = False
     compact_seen = False
+    has_compact_floor = type(compact_since_step) is int
+
+    def _after_compact_floor(step_val: Any) -> bool:
+        if not has_compact_floor:
+            return True
+        if type(step_val) is not int:
+            return True
+        return step_val > compact_since_step  # type: ignore[operator]
 
     for rec in tail[-40:]:
         rec_type = str(rec.get("type") or "").upper()
         content = str(rec.get("content") or "")
+        rec_step = rec.get("step_index")
 
         if rec_type == "USER_INPUT":
             if _GOAL_SLASH_RE.search(content):
                 goal_active = True
-            if _COMPACT_MARKER_RE.search(content):
+            req_match = _USER_REQUEST_BLOCK_RE.search(content)
+            user_body = req_match.group(1) if req_match else content
+            if _COMPACT_USER_SLASH_RE.match(user_body) and _after_compact_floor(rec_step):
                 compact_seen = True
-        elif rec_type in ("SYSTEM_MESSAGE", "GENERIC"):
+        elif rec_type == "CHECKPOINT":
+            # 宿主自动上下文压缩落盘为 CHECKPOINT 节点，按步号去重避免跨轮反复重触发
+            rec_source = str(rec.get("source") or "").upper()
+            if rec_source in ("", "SYSTEM", "SYSTEM_SDK") and _after_compact_floor(rec_step):
+                compact_seen = True
+        elif rec_type == "SYSTEM_MESSAGE":
             if _GOAL_DONE_RE.search(content):
                 goal_active = False
-            if _COMPACT_MARKER_RE.search(content):
+            # 排除后台任务通知正文（如单测日志 docstring 中的 /compact），仅认系统级压缩标记
+            if (
+                not _ASYNC_TASK_NOTICE_RE.search(content)
+                and _COMPACT_SYSTEM_MARKER_RE.search(content)
+                and _after_compact_floor(rec_step)
+            ):
                 compact_seen = True
+        elif rec_type == "GENERIC":
+            # 工具输出与文件读取正文绝不参与 /compact 判定，仅保留 /goal 结束标记检测
+            if _GOAL_DONE_RE.search(content):
+                goal_active = False
         elif rec_type == "PLANNER_RESPONSE":
             tool_calls = rec.get("tool_calls")
             if isinstance(tool_calls, list):

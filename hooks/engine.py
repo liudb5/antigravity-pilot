@@ -2300,7 +2300,7 @@ def _policy_messages(
     # (当前是否开启, 上次注入时开启状态的指纹, 开启文案, 关闭文案)：仅在开启或刚从开启翻转为关闭时注入
     toggles = (
         (pred_on, "pred=1",
-         "[AGY Pilot 下一条消息预测] 已开启：请在每次正式回复正文末尾，结合当前线程上下文附带 2–3 条具体可执行的下一条消息建议（编号 1/2/3，用户可直接回复数字执行）。",
+         "[AGY Pilot 下一条消息预测] 已开启：请在每次正式回复正文末尾，结合当前线程上下文附带 2–3 条具体可执行的下一条消息建议（编号 1/2/3，用户可直接回复数字执行）；同一用户回合内若因 Stop Hook 拉回仅作补充执行或简要说明，且前一条回复已给出有效建议、无需更新时，请勿重复附带。",
          "[AGY Pilot 下一条消息预测] 已关闭：请停止在回复末尾附加下一条消息建议。"),
         (quota_on, "quota=1",
          "[AGY Pilot 省额保缓存] 优先最低足够档。本轮选型允许时可直接升到所需档一次，不逐级试跑。其他委派仍受限。"
@@ -3161,11 +3161,16 @@ def _handle_pre_invocation(
                 and isinstance(last_invocation, int)
                 and invocation_num > last_invocation
             )
-            # 若上一轮修改了源码尚未验证且期间触发了 /compact，跨压缩延续交付测试门禁状态（在多步切分前采样脏标记）
+            # 若上一轮修改了源码尚未验证且期间触发了真实 /compact 或宿主 CHECKPOINT，跨压缩延续交付测试门禁状态（在多步切分前采样脏标记）
+            prev_compact_floor = session.get("lastUserInputStep")
+            if type(prev_compact_floor) is not int:
+                prev_compact_floor = session.get("lastTurnInitialSteps")
             is_compact_turn = bool(
-                re.search(r"(?:^|\s)/compact\b", user_input.lower())
+                re.match(r"^\s*/compact(?:\s|$)", user_input, re.IGNORECASE)
                 or inspect_stop_brakes(
-                    transcript_path, tx_anchors=_session_active_tx_anchors(session)
+                    transcript_path,
+                    tx_anchors=_session_active_tx_anchors(session),
+                    compact_since_step=prev_compact_floor if type(prev_compact_floor) is int else None,
                 ).get("compactDetected")
             )
             if is_compact_turn and prev_dirty_for_compact:
@@ -6443,7 +6448,12 @@ def _handle_stop(
             _attach_stop_receipt_summary(session, config)
             if matches_stop_turn:
                 _set_session_advice_phase(session, "blocked")
-            decision_payload = {"decision": "continue", "reason": reason}
+            model_reason = reason
+            if _effective_predictions(config, session):
+                model_reason = (
+                    f"{reason}（仅作补充执行或简要说明；若本回合前一条回复已附带有效「下一条建议」且无需更新，请勿重复总结或再次附带建议。）"
+                )
+            decision_payload = {"decision": "continue", "reason": model_reason}
             audit_reason = (audit_text if audit_text is not None else reason) if audit else None
             return True
 
