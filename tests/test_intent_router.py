@@ -93,9 +93,16 @@ class TestIntentRouterCommands(unittest.TestCase):
         r_team_free = advise_task("对整个仓库做多里程碑大型迁移改造", account_tier="free")
         self.assertEqual(r_team_free["command"], "/swarm")
 
-        # 多文件同清单批处理 -> /run-workflow + Helium 低
-        r_wf = advise_task("把 docs 下所有文件逐个检查死链并输出汇总表")
-        self.assertEqual((r_wf["command"], r_wf["effort"]), ("/run-workflow", "低"))
+        # 多文件同清单批处理 -> /run-workflow + Helium 低（含带语言/类型修饰词写法与单文件反例）
+        for batch_prompt in (
+            "把 docs 下所有文件逐个检查死链并输出汇总表",
+            "把 docs 目录下所有 markdown 文件逐个检查死链",
+            "对每个 Python 测试文件批量扫描超时问题",
+            "audit every python file in hooks for missing docstrings",
+        ):
+            r_wf = advise_task(batch_prompt)
+            self.assertEqual((r_wf["command"], r_wf["effort"]), ("/run-workflow", "低"), batch_prompt)
+        self.assertNotEqual(advise_task("帮我修改这个 markdown 文件的错别字")["command"], "/run-workflow")
 
         # 页面布局/浏览器验收 -> /browser
         r_ui = advise_task("检查 localhost:3000 登录页面的响应式布局和 Console 报错")

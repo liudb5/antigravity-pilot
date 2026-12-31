@@ -111,11 +111,11 @@ _LONG_GOAL_RE = re.compile(
     re.I,
 )
 _BATCH_WORKFLOW_RE = re.compile(
-    r"(?:对|把|将).{0,16}(?:每个文件|所有文件|全部文件|各个模块|所有模块).{0,16}(?:逐一|逐个|批量|按同一|用同一|检查|审查|扫描|核对)"
-    r"|(?:逐个|逐一|批量)(?:检查|审查|扫描|验证|核对|跑一遍).{0,16}(?:文件|模块|目录|文档|链接|脚本)"
+    r"(?:对|把|将).{0,20}(?:每个|所有|全部|各个)[^，,。；;！!？?\n]{0,16}(?:文件|模块|文档|脚本).{0,16}(?:逐一|逐个|批量|按同一|用同一|检查|审查|扫描|核对)"
+    r"|(?:逐个|逐一|批量)(?:检查|审查|扫描|验证|核对|跑一遍).{0,20}(?:文件|模块|目录|文档|链接|脚本)"
     r"|(?:固定(?:顺序|流水线|步骤|清单).{0,12}(?:批量|多文件|逐个))"
-    r"|\b(?:review|check|audit|scan|validate) (?:every|each|all) (?:files?|modules?|docs?)\b"
-    r"|\bfor each file in\b|\brun[- ]workflow\b",
+    r"|\b(?:review|check|audit|scan|validate)\s+(?:every|each|all)\s+(?:[a-z0-9_.-]+\s+){0,2}(?:files?|modules?|docs?)\b"
+    r"|\bfor each\s+(?:[a-z0-9_.-]+\s+){0,2}file in\b|\brun[- ]workflow\b",
     re.I,
 )
 _VISUAL_RE = re.compile(
