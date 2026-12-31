@@ -3713,7 +3713,7 @@ def _handle_pre_tool_use(
 
     task_model_claimed = False
     if tool_name == "invoke_subagent":
-        from hooks.routing import AUTO_EXECUTORS, AUTO_ROLE_PREFIX, TASK_AGENT_NAMES  # noqa: PLC0415
+        from hooks.routing import AUTO_ROLE_PREFIX, TASK_AGENT_NAMES  # noqa: PLC0415
 
         role = str(args.get("Role") or args.get("role") or "").strip().strip('"').lower()
         name = str(args.get("TypeName") or args.get("typeName") or "").strip().strip('"')
@@ -3723,12 +3723,8 @@ def _handle_pre_tool_use(
                 return decide("deny", "[AGY Pilot] 本轮自动执行不可用或已发起。不要重派，核对已有结果后在主会话继续。")
             task_model_claimed = True
         elif role.startswith(AUTO_ROLE_PREFIX):
-            # Recheck at dispatch. Policy may have changed since PreInvocation.
-            # A matching tag never grants permission or bypasses other guards.
-            profile = AUTO_EXECUTORS.get(name)
-            if (is_subagent or _nested_conversation(payload) or _auto_main_only(config, session) or not profile
-                    or role[len(AUTO_ROLE_PREFIX):] not in profile[1]):
-                return decide("deny", "[AGY Pilot] 本次自动选型不可委派。请在主会话继续，保留原限制，不要重派或询问选型。")
+            # 旧版 pilot-auto/<depth> 多角色选型已退役，仅允许当轮持票据的 pilot-deep 升档调用
+            return decide("deny", "[AGY Pilot] 本次自动选型不可委派。请在主会话继续，保留原限制，不要重派或询问选型。")
 
     if not is_subagent and tool_name == "swarm" and is_swarm_destructive(args):
         if read_only or plan_locked:

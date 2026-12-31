@@ -3760,25 +3760,28 @@ class TestAutomaticModelRouting(unittest.TestCase):
         self.assertEqual(load_session("router", data_dir=self.data)["lastModelName"], "default-model")
         self.assertNotIn("SECRET_EXAMPLE_967", str(load_session("router", data_dir=self.data)))
 
-    def test_model_selected_roles_match_shipped_agent_tiers_and_allowed_depths(self):
+    def test_shipped_agents_slimmed_to_pilot_deep_and_legacy_auto_roles_denied(self):
+        """阶段 3 精简后 agents/ 仅保留刚需 pilot-deep.md，任何退役的旧版 pilot-auto/<depth> 派发一律 fail-closed 拒绝。"""
+        agents_dir = Path(__file__).resolve().parents[1] / "agents"
+        shipped = sorted(p.name for p in agents_dir.glob("*.md"))
+        self.assertEqual(shipped, ["pilot-deep.md"])
+        header = (agents_dir / "pilot-deep.md").read_text(encoding="utf-8").split("---", 2)[1].splitlines()
+        self.assertIn("name: pilot-deep", header)
+        self.assertIn("subagent: true", header)
+        self.assertIn("mainAgent: false", header)
+        self.assertIn("excludeDefaultComponents: true", header)
+
         self.pre("开发新的数据同步模块")
-        for name, tier, depth in (
-            ("pilot-scout", "flash_lite", "low"),
-            ("pilot-explorer", "flash", "medium"),
-            ("pilot-implementer", "flash", "medium"),
-            ("pilot-architect", "pro", "high"),
-            ("pilot-deep-implementer", "pro", "high"),
-            ("pilot-deep-implementer", "pro", "xhigh"),
+        for name, depth in (
+            ("pilot-scout", "low"),
+            ("pilot-explorer", "medium"),
+            ("pilot-implementer", "medium"),
+            ("pilot-architect", "high"),
+            ("pilot-deep-implementer", "xhigh"),
+            ("self", "low"),
         ):
             with self.subTest(name=name, depth=depth):
-                agent = Path(__file__).resolve().parents[1] / "agents" / (name + ".md")
-                header = agent.read_text(encoding="utf-8").split("---", 2)[1].splitlines()
-                self.assertIn("name: " + name, header)
-                self.assertIn("model: " + tier, header)
-                self.assertIn("subagent: true", header)
-                self.assertEqual(self.dispatch(name, depth), {"decision": "allow"})
-        for name, depth in (("pilot-implementer", "xhigh"), ("self", "low"), ("pilot-architect", "other")):
-            self.assertEqual(self.dispatch(name, depth)["decision"], "deny")
+                self.assertEqual(self.dispatch(name, depth)["decision"], "deny")
 
     def test_auto_dispatch_stays_local_under_locks_and_user_constraints(self):
         for task in ("不要使用子 Agent，新增同步模块", "只看别改", "保持当前模型，处理迁移",
@@ -3787,9 +3790,9 @@ class TestAutomaticModelRouting(unittest.TestCase):
                 self.pre(task)
                 self.assertEqual(self.dispatch("pilot-deep-implementer", "high")["decision"], "deny")
         self.pre("同意，按计划执行")
-        self.assertEqual(self.dispatch("pilot-implementer", "medium"), {"decision": "allow"})
+        self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
         self.pre("给帮助文案添加“不要切换模型”示例")
-        self.assertEqual(self.dispatch("pilot-implementer", "medium"), {"decision": "allow"})
+        self.assertEqual(self.dispatch("pilot-implementer", "medium")["decision"], "deny")
 
     def test_no_auto_prompt_or_recursion_for_workers_or_guard_only(self):
         self.assertEqual(self.pre("开发功能", isSubagent=True), {})

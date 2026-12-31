@@ -22,7 +22,8 @@ class TestSkillsEvalSuite(unittest.TestCase):
         """仓库内全部 Skill、rules/AGENTS.md 与离线评估集必须全部达标。"""
         report = run_skill_eval(PLUGIN_ROOT)
         self.assertTrue(report["passed"], f"Skill 评估未通过: {report['violations']}")
-        self.assertGreaterEqual(report["skillCount"], 7)
+        self.assertGreaterEqual(report["skillCount"], 6)
+        self.assertNotIn("outer-loop-learn", report["skills"])
         self.assertGreaterEqual(report["baselineControlCount"], 2)
         self.assertLessEqual(report["agentsMd"]["lines"], 60)
         for skill_name, metrics in report["skills"].items():
@@ -92,7 +93,8 @@ class TestSkillsEvalSuite(unittest.TestCase):
         matrix = export_retire_matrix_markdown(PLUGIN_ROOT)
         self.assertIn("# AGY Pilot Skill 触发与退化（Retire）评估矩阵", matrix)
         self.assertIn("## `session-handoff`", matrix)
-        self.assertIn("## `outer-loop-learn`", matrix)
+        self.assertIn("## `release-check`", matrix)
+        self.assertNotIn("## `outer-loop-learn`", matrix)
 
     def test_a7_dispatch_skill_risk_and_minimal_context_contract(self) -> None:
         """A7 委派 Skill 必须明示固定流程归代码、高风险优先独立复核、无实测收益保持默认及极简上下文边界。"""

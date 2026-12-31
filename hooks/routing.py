@@ -16,13 +16,6 @@ from core.model_catalog import (
 # TypeName selects a real plugin agent. Depth is a work instruction, never a
 # native model override or evidence that the host used a particular model.
 AUTO_ROLE_PREFIX = "pilot-auto/"
-AUTO_EXECUTORS = {
-    "pilot-scout": ("flash_lite", ("low",), "批量核对"),
-    "pilot-explorer": ("flash", ("medium",), "独立检索"),
-    "pilot-implementer": ("flash", ("medium",), "常规实现"),
-    "pilot-architect": ("pro", ("high", "xhigh"), "复杂设计或诊断，只读"),
-    "pilot-deep-implementer": ("pro", ("high", "xhigh"), "复杂实现"),
-}
 
 # The desktop's invoke_subagent Model menu accepts named options. The YAML
 # model field only has coarse tiers. Never infer actual usage from the role.

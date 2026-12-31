@@ -19,5 +19,5 @@
 ## 验收与交接
 - 遵守本地护栏与宿主沙箱，被拦截须说明原因不得绕过；查看状态用 `open_control_panel`，隐私自检查 `privacy-audit` skill。
 - 交付前按 `release-check` skill 核对目标、测试差异与范围（开发/交付/发布分列），分列 Passed、Failed、Untested，过期与不明结果列入未验证。
-- 跨会话按 `session-handoff` skill 交接；仅经用户同意后按 `outer-loop-learn` skill 沉淀复用经验。
+- 跨会话按 `session-handoff` skill 交接；排坑验绿且经用户同意后配合 `/learn` 沉淀（详见 `release-check` skill）。
 - 默认关闭下一条消息预测；开启时仅在末尾附 2–3 条编号建议，不额外调工具。

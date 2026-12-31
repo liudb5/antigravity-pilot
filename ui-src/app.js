@@ -1234,7 +1234,7 @@ function bindEvents() {
     { key: 'deliveryTestGate' },
     {
       key: 'preferBuiltinSubagents',
-      toast: ['已允许直接派发自定义 pilot-* 专家', '已开启内置 1× 子 Agent 优先'],
+      toast: ['已允许按需派发自定义子 Agent', '已开启内置 1× 子 Agent 优先'],
     },
     {
       key: 'prePlanReview',

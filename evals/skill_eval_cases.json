@@ -52,9 +52,9 @@
       "id": "dispatch-pos-2",
       "targetSkill": "pilot-multi-agent-dispatch",
       "expectedTrigger": true,
-      "prompt": "我们需要并行跑一套架构设计、模块实现和独立 Diff 审查流水线，怎么编排 pilot-* 角色？",
-      "rationale": "需要标准三段式多角色流水线与 2-4:1 验收配比规范。",
-      "retireCheckQuestion": "关闭该 Skill 后，模型能否遵循 2-4:1 验收配比和 7 项内容自包含简报？"
+      "prompt": "我们需要并行跑一套架构调研、独立模块实现和 Diff 审查流水线，怎么编排内置 research、self 与 /swarm 并控制文件隔离？",
+      "rationale": "需要标准多角色并行与独立复核、独占文件所有权隔离规范。",
+      "retireCheckQuestion": "关闭该 Skill 后，模型能否自觉遵循固定流程归代码、独占可写范围与 4 要素极简简报？"
     },
     {
       "id": "dispatch-neg-1",
@@ -189,36 +189,6 @@
       "expectedTrigger": false,
       "prompt": "帮我顺手修完这 5 行 typo 然后结束任务。",
       "rationale": "单轮即可收尾的小改动，无需生成交接卡。"
-    },
-    {
-      "id": "outer-pos-1",
-      "targetSkill": "outer-loop-learn",
-      "expectedTrigger": true,
-      "prompt": "刚才触发熔断折腾半天终于定位到是自定义测试命令漏了环境变量，把这条经验沉淀到项目配置里，以后别再踩坑。",
-      "rationale": "熔断恢复后将已验证的高频踩坑与测试命令持久化沉淀。",
-      "retireCheckQuestion": "关闭 outer-loop-learn 后，模型能否坚持“先确定性配置后极简 Skill、先减法再加法、落盘前显式确认”？"
-    },
-    {
-      "id": "outer-pos-2",
-      "targetSkill": "outer-loop-learn",
-      "expectedTrigger": true,
-      "prompt": "release-check 刚过，这次排查出的前端构建防陈旧规律很有价值，帮我提炼成项目级配置或精简 Skill。",
-      "rationale": "验收闭环后请求做 Outer Loop 经验持久化。",
-      "retireCheckQuestion": "关闭该 Skill 后，模型是否容易写出一篇 150 行且无负向边界的臃肿规则？"
-    },
-    {
-      "id": "outer-neg-1",
-      "targetSkill": "outer-loop-learn",
-      "expectedTrigger": false,
-      "prompt": "刚才函数名拼错少打了个 s，改过来单测就过了。",
-      "rationale": "一次性偶发笔误，不应写入长期项目规则或 Skill。"
-    },
-    {
-      "id": "outer-neg-2",
-      "targetSkill": "outer-loop-learn",
-      "expectedTrigger": false,
-      "prompt": "我觉得可能是缓存导致的，虽然还没验证，先写进规则里提醒以后注意吧。",
-      "rationale": "未经实测验证的猜想，严禁沉淀为长期规则。"
     },
     {
       "id": "ctrl-l0-1",
