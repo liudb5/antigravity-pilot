@@ -656,6 +656,111 @@ class TestV13DeepGuards(unittest.TestCase):
         )
         self.assertEqual(res_sub.get("decision"), "allow")
 
+    def test_truncated_private_key_redaction_and_zero_doc_false_positive(self) -> None:
+        """截断私钥块（含多行/加密头/单行长 PEM 首行）必须脱敏并保留后续提示；单行文档或占位示例零误伤。"""
+        from core.redaction import redact_tool_output  # noqa: PLC0415
+
+        hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        b64_line1 = "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M5J0s9f2k1L4m6N8"
+        b64_line2 = "Q2w4E6r8T0y2U4i6O8p0A2s4D6f8G0h2J4k6L8z0X2c4V6b8N0m2Q4w6E8r0T2y4"
+        b64_tail = "aBcDeFgHiJkLmN"
+
+        # 1. 多行截断私钥（无 END 尾）+ 后续截断提示行
+        trunc_multi = f"Command exited with code 0.\n\n{hdr}\n{b64_line1}\n{b64_line2}\n{b64_tail}\n... [truncated]\n"
+        out_multi, cats_multi = redact_tool_output(trunc_multi)
+        self.assertEqual(cats_multi, ["private_key"])
+        for secret in (b64_line1, b64_line2, b64_tail):
+            self.assertNotIn(secret, out_multi)
+        self.assertIn("[REDACTED:private_key]", out_multi)
+        self.assertIn("... [truncated]", out_multi)
+
+        # 2. 带 PEM 加密头 + 空行 + 截断密文
+        trunc_enc = (
+            f"{hdr}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n"
+            f"{b64_line1}\n{b64_tail}\n"
+        )
+        out_enc, cats_enc = redact_tool_output(trunc_enc)
+        self.assertEqual(cats_enc, ["private_key"])
+        self.assertNotIn("DEK-Info", out_enc)
+        self.assertNotIn(b64_line1, out_enc)
+
+        # 3. 极短截断（head -n 2 仅暴露 1 行标准 64 字符 PEM 首行）
+        trunc_one = f"{hdr}\n{b64_line1}\n"
+        out_one, cats_one = redact_tool_output(trunc_one)
+        self.assertEqual(cats_one, ["private_key"])
+        self.assertNotIn(b64_line1, out_one)
+
+        # 4. 完整私钥与截断私钥共存时均脱敏且类别去重
+        full_pem = f"{hdr}\nMIIEowIBAAKCAQEAfullbody12345\n-----END RSA " + "PRIVATE KEY-----"
+        both_out, both_cats = redact_tool_output(f"{full_pem}\nmid=ok\n{trunc_one}")
+        self.assertEqual(both_cats, ["private_key"])
+        self.assertNotIn("fullbody12345", both_out)
+        self.assertNotIn(b64_line1, both_out)
+        self.assertIn("mid=ok", both_out)
+
+        # 5. 文档说明/grep 仅含单行 header 或占位符时零误伤
+        doc_sample = f"Expected PEM header:\n{hdr}\n<your-base64-key-here>\nSee docs for format.\n"
+        out_doc, cats_doc = redact_tool_output(doc_sample)
+        self.assertEqual(out_doc, doc_sample)
+        self.assertEqual(cats_doc, [])
+
+    def test_define_subagent_writable_vs_readonly_under_readonly_and_plan_lock(self) -> None:
+        """只读模式禁止定义可写子 Agent（deny），Plan 锁下弹窗确认（ask）；只读子 Agent 均不误拦。"""
+        save_config(
+            {"quotaSaverMode": False, "routingMode": "plan_first", "planApprovalGuard": True},
+            data_dir=self.data_dir,
+        )
+
+        def _call(conv_id: str, extra_args: dict | None = None, **top: object) -> dict:
+            args = {"Name": "temp-worker", "Description": "d", "SystemPrompt": "p"}
+            if extra_args:
+                args.update(extra_args)
+            payload = {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv_id,
+                "toolCall": {"name": "define_subagent", "args": args},
+            }
+            payload.update(top)
+            return process_hook_event(payload, data_dir=self.data_dir)
+
+        # 1. 只读模式（“只看别改”）：可写子 Agent 硬拦截（兼容 PascalCase 与 snake_case），只读子 Agent 放行
+        conv_ro = "c-define-ro"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv_ro, "lastUserInput": "只看别改，排查一下认证模块"},
+            data_dir=self.data_dir,
+        )
+        res_ro_write = _call(conv_ro, {"EnableWriteTools": True})
+        self.assertEqual(res_ro_write.get("decision"), "deny")
+        self.assertIn("只读守卫", res_ro_write.get("reason", ""))
+        res_ro_snake = _call(conv_ro, {"enable_write_tools": True})
+        self.assertEqual(res_ro_snake.get("decision"), "deny")
+        res_ro_read = _call(conv_ro, {"EnableWriteTools": False})
+        self.assertEqual(res_ro_read.get("decision"), "allow")
+
+        # 2. Plan 锁未批：可写子 Agent 返回 ask，只读子 Agent 放行；批准计划后可写子 Agent 放行
+        conv_plan = "c-define-plan"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv_plan, "lastUserInput": "重构整个认证模块"},
+            data_dir=self.data_dir,
+        )
+        res_plan_write = _call(conv_plan, {"EnableWriteTools": True})
+        self.assertEqual(res_plan_write.get("decision"), "ask")
+        self.assertIn("Plan 守卫", res_plan_write.get("reason", ""))
+        res_plan_read = _call(conv_plan)
+        self.assertEqual(res_plan_read.get("decision"), "allow")
+
+        # 子 Agent 自身不受主会话只读/Plan 锁误拦
+        res_child = _call("c-define-child", {"EnableWriteTools": True}, rootConversationId=conv_ro)
+        self.assertEqual(res_child.get("decision"), "allow")
+
+        # 批准计划后可写子 Agent 放行
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv_plan, "lastUserInput": "同意，按计划执行"},
+            data_dir=self.data_dir,
+        )
+        res_plan_approved = _call(conv_plan, {"EnableWriteTools": True})
+        self.assertEqual(res_plan_approved.get("decision"), "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

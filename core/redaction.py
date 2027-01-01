@@ -174,6 +174,14 @@ def _get_output_redaction_patterns() -> dict[str, re.Pattern[str]]:
             "private_key": re.compile(
                 r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
             ),
+            # 兜底被终端截断、缺少 END 尾的私钥块：要求头后紧跟连续多行 Base64 密文或单行标准长 PEM 首行，零误伤文档示例
+            "private_key_truncated": re.compile(
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*\r?\n"
+                r"(?:[ \t]*(?:Proc-Type|DEK-Info):[^\r\n]*\r?\n){0,4}"
+                r"(?:[ \t]*\r?\n)?"
+                r"(?:(?:[ \t]*[A-Za-z0-9+/]{20,}={0,2}[ \t]*\r?\n){1,}[ \t]*[A-Za-z0-9+/]{8,}={0,2}"
+                r"|[ \t]*[A-Za-z0-9+/]{48,}={0,2})[ \t]*(?=\r?\n|$)"
+            ),
             "provider_token": re.compile(
                 r"(?<![A-Za-z0-9_/-])(?:"
                 r"sk-ant-[A-Za-z0-9_-]{20,}"
@@ -230,7 +238,15 @@ def redact_tool_output(text: str) -> tuple[str, list[str]]:
     out = text
     hits: list[str] = []
 
-    for cat in ("private_key", "provider_token", "jwt"):
+    if patterns["private_key"].search(out):
+        out = patterns["private_key"].sub("[REDACTED:private_key]", out)
+        hits.append("private_key")
+    if patterns["private_key_truncated"].search(out):
+        out = patterns["private_key_truncated"].sub("[REDACTED:private_key]", out)
+        if "private_key" not in hits:
+            hits.append("private_key")
+
+    for cat in ("provider_token", "jwt"):
         pat = patterns[cat]
         if pat.search(out):
             out = pat.sub(f"[REDACTED:{cat}]", out)

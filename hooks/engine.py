@@ -85,6 +85,7 @@ from hooks.guards import (  # noqa: E402
     extract_command_line,
     extract_file_paths,
     is_artifact_only_path,
+    is_define_subagent_writable,
     is_outside_workspace,
     is_protected_guard_config_path,
     is_lock_safe_command,
@@ -3799,6 +3800,17 @@ def _handle_pre_tool_use(
     if not is_subagent and tool_name in SUBAGENT_DEFINE_TOOLS:
         if overrides.get("noAgents"):
             return decide("deny", "[AGY Pilot] 本轮用户已明确禁用多 Agent，禁止定义新的自定义子 Agent。")
+        if is_define_subagent_writable(args):
+            if read_only:
+                return decide(
+                    "deny",
+                    "[AGY Pilot 只读守卫] 用户要求本轮“只看别改”，禁止定义带写工具权限的自定义子 Agent。",
+                )
+            if plan_locked:
+                return decide(
+                    "ask",
+                    "[AGY Pilot Plan 守卫] 计划尚未获批，定义带写工具权限的自定义子 Agent 可能绕过主会话修改源码，请确认是否继续。",
+                )
         if _effective_quota_saver(config, session):
             def _bump_define_confirm(current: dict[str, Any]) -> bool:
                 _bump_runtime_metric(current, config, "quotaConfirmPrompts")

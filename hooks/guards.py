@@ -39,6 +39,19 @@ def is_swarm_dispatch(args: dict[str, Any] | None) -> bool:
 def is_swarm_destructive(args: dict[str, Any] | None) -> bool:
     return swarm_action(args) in SWARM_DESTRUCTIVE_ACTIONS
 
+
+def is_define_subagent_writable(args: dict[str, Any] | None) -> bool:
+    """判断 define_subagent 参数是否显式请求了写工具权限（兼容 PascalCase / camelCase / snake_case）。"""
+    if not isinstance(args, dict):
+        return False
+    for key in ("EnableWriteTools", "enableWriteTools", "enable_write_tools"):
+        raw = args.get(key)
+        if raw is True:
+            return True
+        if isinstance(raw, str) and raw.strip().lower() in ("true", "1", "yes"):
+            return True
+    return False
+
 # 文档或纯说明文件扩展名（不触发源码交付测试门禁）
 NON_SOURCE_EXTENSIONS: frozenset[str] = frozenset({
     ".md", ".mdx", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp"
