@@ -4,6 +4,18 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from core.intent_router import (
+    ARCH_CHANGE_SUBJECT_RE as _ARCH_CHANGE_SUBJECT,
+    CORE_IMPLEMENT_RE as _IMPLEMENTATION,
+    DIAGNOSE_REQUEST_RE as _DIAGNOSE_REQUEST,
+    DIRECT_FACT_RE as _DIRECT,
+    DISTRIBUTED_RE as _DISTRIBUTED,
+    FAULT_SUBJECT_RE as _FAULT_SUBJECT,
+    STRICT_GUARANTEE_RE as _STRICT_GUARANTEE,
+    TEXT_TRANSFORM_RE as _TEXT_TRANSFORM,
+    TRADEOFF_REQUEST_RE as _TRADEOFF_REQUEST,
+    strip_quoted_examples as _core_strip_quoted_examples,
+)
 from core.model_catalog import (
     EFFORT_LABELS,
     PRO_ULTRA_TASK_MODELS,
@@ -20,39 +32,12 @@ AUTO_ROLE_PREFIX = "pilot-auto/"
 # The desktop's invoke_subagent Model menu accepts named options. The YAML
 # model field only has coarse tiers. Never infer actual usage from the role.
 DEEP_AGENT = "pilot-deep"
+# 保留已退役角色名（pilot-quick / pilot-standard）用于 PreToolUse 持续 fail-closed 拦截历史调用
 TASK_AGENT_NAMES = frozenset((DEEP_AGENT, "pilot-quick", "pilot-standard"))
 _EFFORTS = ("low", *TASK_MODELS)
-_DEEP_SUBJECT = re.compile(
-    r"并发|竞态|死锁|分布式|跨(?:区|机房|服务|系统)|网络分区|幂等|一致性|分片|容灾|架构|事务|故障恢复"
-    r"|锁顺序|内存泄漏|竞争条件|数据迁移|回滚|性能瓶颈|状态机|故障重试"
-    r"|\b(?:concurren(?:t|cy)|deadlock|race condition|distributed|partition|idempoten\w*|consistency|architecture|migration)\b"
-)
-_DEEP_REQUEST = re.compile(
-    r"证明|论证|反例|不变量|推演|根因|最小复现|权衡|取舍|正确性|能否同时|恰好一次|定位|排查|回滚方案|最小修复"
-    r"|\b(?:prove|proof|counterexample|invariant|root cause|trade-?offs?|exactly.once|correctness|diagnose|debug)\b"
-)
-_DISTRIBUTED = re.compile(
-    r"分布式|网络分区|跨(?:区|服务|机房|系统)|多机房|双写|多活|第三方|异步复制|分区读写"
-    r"|\b(?:distributed|partition|multi.region|cross.service|third.party)\b"
-)
-_STRICT_GUARANTEE = re.compile(
-    r"反例|不变量|证明|论证|恰好一次|能否同时|不可兼得|线性一致|绝不|一致性保证"
-    r"|\b(?:prove|proof|counterexample|invariant|exactly.once|linearizability)\b"
-)
-_IMPLEMENTATION = re.compile(
-    r"函数|接口|代码|脚本|查询|算法|实现|解析器|正则|编写|\b(?:sql|python|javascript|function|implement|query|parser)\b"
-)
 _BOUNDARIES = re.compile(
     r"去重|合并|排序|分组|并列|保留|空值|缺失|边界|异常|复杂度|断言|测试用例|时区|重叠|校验"
     r"|\b(?:deduplicate|merge|ties|sort|group by|null|edge cases?|complexity|assertions?|validation)\b"
-)
-_TEXT_TRANSFORM = re.compile(
-    r"^(?:请|帮我|麻烦|仅|只需|只|\s)*(?:翻译|润色|改写|摘录|提取|转写|排版|校对|复述|总结|概括|摘要"
-    r"|translate\b|rewrite\b|summari[sz]e\b|reformat\b|proofread\b)"
-)
-_DIRECT = re.compile(
-    r"换算|是多少秒|是多少分钟|多少厘米|只回(?:复)?数字|只给(?:出)?数字|什么是|是什么[？?。]?$|解释一下|一句话解释"
-    r"|\b(?:convert|what is|define)\b|^[\d\s()+*/=.%?？×÷-]+$"
 )
 _SNIPPET = re.compile(r"函数|\bfunction\b")
 _REPLY_CODE = re.compile(
@@ -96,13 +81,21 @@ def desktop_output_rule(text: str) -> str:
               "低信心标签、徽章、预测或任何附言。必要的不确定性在允许的正文中说明。")
 
 
+def _has_deep_subject(task: str) -> bool:
+    return bool(_FAULT_SUBJECT.search(task) or _ARCH_CHANGE_SUBJECT.search(task))
+
+
+def _has_deep_request(task: str) -> bool:
+    return bool(_DIAGNOSE_REQUEST.search(task) or _TRADEOFF_REQUEST.search(task))
+
+
 def task_level_hint(text: str, *, save_quota: bool = False, child: bool = False) -> str:
     """Recognize clear cases locally. Leave uncertain work to the active model."""
     task = _strip_quoted_examples(text).strip()
     transform = _TEXT_TRANSFORM.match(task)
     if transform and not child:
         return "low"
-    if _DEEP_REQUEST.search(task) and _DEEP_SUBJECT.search(task):
+    if _has_deep_request(task) and _has_deep_subject(task):
         if _DISTRIBUTED.search(task) and _STRICT_GUARANTEE.search(task):
             return "xhigh"
         return "high"
@@ -112,7 +105,7 @@ def task_level_hint(text: str, *, save_quota: bool = False, child: bool = False)
     # A small self-contained snippet rarely repays a second context.
     if (save_quota and len(text) <= 320 and "```" not in text
             and _SNIPPET.search(task) and _REPLY_CODE.search(task)
-            and not (_DEEP_SUBJECT.search(task) or _DEEP_REQUEST.search(task)
+            and not (_has_deep_subject(task) or _has_deep_request(task)
                      or _COMPLEX_CODE.search(task))):
         return "low"
     if _IMPLEMENTATION.search(task) and len(set(_BOUNDARIES.findall(task))) >= 2:
@@ -120,7 +113,7 @@ def task_level_hint(text: str, *, save_quota: bool = False, child: bool = False)
     if len(task) <= 100 and _DIRECT.search(task):
         return "low"
     if child:
-        return "high" if _DEEP_SUBJECT.search(task) else "medium"
+        return "high" if _has_deep_subject(task) else "medium"
     return "auto"
 
 
@@ -392,28 +385,9 @@ def _match_plan_approval(lower: str) -> str | None:
     return "explicit" if _match_safe_clause(lower, _APPROVAL_EXPLICIT_RE, reject_questions=True) else None
 
 
-# 切分标点前先剥离行首围栏代码块、正文夹带的 Markdown 引用行与引号/行内三反引号示例，保持引号最左优先语义。
-_FENCED_CODE_RE = re.compile(r"(?m)^[ \t]*\x60{3}[^\n]*\n[\s\S]*?^[ \t]*\x60{3}[ \t]*\r?$")
-_MD_BLOCKQUOTE_LINE_RE = re.compile(r"^\s*>.*$")
-_MD_BLOCKQUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)+")
-_QUOTED_EXAMPLE_RE = re.compile(
-    r'“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<!\w)\x27[^\x27\n]*\x27(?!\w)'
-    r'|\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60'
-)
-
-
 def _strip_quoted_examples(text: str) -> str:
-    """规范化为小写并剥离代码块、正文夹带的 Markdown 引用行与引号/反引号示例。"""
-    lower = _FENCED_CODE_RE.sub(" ", text.lower())
-    if ">" in lower:
-        lines = lower.splitlines()
-        non_quote = [line for line in lines if not _MD_BLOCKQUOTE_LINE_RE.match(line)]
-        if any(line.strip() for line in non_quote):
-            lower = "\n".join(non_quote)
-        else:
-            # 全篇仅含引用行时去除行首 `>` 前缀，确保中英文带 `^` 锚点的指令解析对称
-            lower = "\n".join(_MD_BLOCKQUOTE_PREFIX_RE.sub("", line) for line in lines)
-    return _QUOTED_EXAMPLE_RE.sub(" ", lower)
+    """规范化为小写并剥离代码块、正文夹带的 Markdown 引用行与引号/反引号示例（复用 core.intent_router 单源）。"""
+    return _core_strip_quoted_examples(text, lowercase=True)
 
 
 _PLAN_REQUEST_RE = re.compile(

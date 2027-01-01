@@ -122,6 +122,7 @@ class TestMcpStdioServer(unittest.TestCase):
             )
             entrypoints = open_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]
             self.assertEqual(entrypoints[0]["type"], "aux_pane")
+            self.assertEqual(entrypoints[0].get("tabKey"), "resourceUri")
 
             res_item = by_id[3]["result"]["resources"][0]
             self.assertEqual(res_item["mimeType"], "text/html;profile=mcp-app")

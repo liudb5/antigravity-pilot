@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -512,6 +511,8 @@ def _normalize_git_blobs_batch(
 
 
 def _run_git(cwd: Path, args: list[str], timeout_s: float) -> tuple[bool, bytes, str]:
+    import subprocess  # noqa: PLC0415
+
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],

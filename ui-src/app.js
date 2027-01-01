@@ -1016,11 +1016,25 @@ function updateListRule(configKey, op, value, toastMessage = '配置已保存到
   return task;
 }
 
-async function syncContextHint(text) {
+async function syncContextHint(text, label = 'AGY Pilot 状态同步') {
   const caps = app.getHostCapabilities?.();
   if (!caps?.updateModelContext) return;
+  const brief = String(text || '').trim().slice(0, 120);
   try {
-    await app.updateModelContext({ content: [{ type: 'text', text }] });
+    await app.updateModelContext({
+      content: [
+        {
+          type: 'text',
+          text,
+          _meta: {
+            'com.google.antigravity/ui': {
+              label,
+              description: brief,
+            },
+          },
+        },
+      ],
+    });
   } catch {
     // 忽略 global 等无对话上下文的视图
   }
@@ -1247,6 +1261,7 @@ function bindEvents() {
     {
       key: 'nextPromptPredictions',
       toast: ['已关闭下一条消息预测', '已开启下一条消息预测'],
+      hintLabel: 'AGY Pilot · 下一条预测',
       hint: [
         '[AGY Pilot 下一条消息预测] 用户已在控制面板关闭此功能：请停止在回复末尾附加下一条消息建议。',
         '[AGY Pilot 下一条消息预测] 用户已在控制面板开启此功能：请在每次正式回复末尾附加 2–3 条编号（1/2/3）的下一条消息建议。',
@@ -1255,13 +1270,14 @@ function bindEvents() {
     {
       key: 'quotaSaverMode',
       toast: ['已关闭省额保缓存模式', '已开启省额保缓存模式'],
+      hintLabel: 'AGY Pilot · 省额保缓存',
       hint: [
-        '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发专家子 Agent（仍优先保护长上下文 Prompt Cache）。',
-        '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发插件子 Agent。',
+        '[AGY Pilot 省额保缓存] 用户已在控制面板关闭省额保缓存模式：恢复按任务规模自动路由与按需派发子 Agent（仍优先保护长上下文 Prompt Cache）。',
+        '[AGY Pilot 省额保缓存] 用户已在控制面板开启省额保缓存模式：请优先在当前单主模型会话内按需读取 Skills 完成任务以吃满 Prompt Cache，避免自动派发子 Agent。',
       ],
     },
   ];
-  for (const { key, toast, hint } of toggleBindings) {
+  for (const { key, toast, hint, hintLabel } of toggleBindings) {
     document.getElementById(`cfg-${key}`)?.addEventListener('change', async (e) => {
       const enabled = Boolean(e.target.checked);
       const ok = toast
@@ -1271,7 +1287,7 @@ function bindEvents() {
         e.target.checked = !enabled;
         return;
       }
-      if (hint) await syncContextHint(hint[Number(enabled)]);
+      if (hint) await syncContextHint(hint[Number(enabled)], hintLabel);
     });
   }
 
@@ -1491,7 +1507,8 @@ async function init() {
   await app.connect();
   applyHostTheme(app.getHostContext());
 
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  // 给宿主预留充裕窗口投递 open_control_panel 的 ontoolresult，避免与兜底拉取竞态重复扫描
+  await new Promise((resolve) => setTimeout(resolve, 350));
   if (!receivedInitialResult) {
     await callServer('pilot_get_dashboard');
   }

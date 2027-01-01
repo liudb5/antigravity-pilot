@@ -15,23 +15,31 @@ AGY Pilot 是一个在本地运行的 Google Antigravity 插件。交付前，�
 
 需要支持本地插件的 Antigravity 和 Python 3.8+。分发包已包含面板，安装和日常使用无需 Node.js、联网服务或 API 密钥。
 
-**1. 安装插件。** 在解压后的目录或源码根目录执行对应命令。升级会替换原有的 `~/.gemini/config/plugins/agy-pilot` 目录，自定义改动请先备份。会话和配置单独保存。
+**1. 安装插件。** 可直接使用官方 Antigravity CLI 原生安装，或在解压目录 / 源码根目录运行本地安装脚本。升级会替换原有的 `~/.gemini/config/plugins/agy-pilot` 目录，自定义改动请先备份。会话和配置单独保存。
 
-macOS 或 Linux
+官方 Antigravity CLI（跨平台，推荐）
+
+```bash
+agy plugin install https://github.com/liudb5/antigravity-pilot
+# 或在本地克隆/解压后的插件目录执行：
+agy plugin install .
+```
+
+macOS 或 Linux（脚本安装 / 本地软链开发）
 
 ```bash
 bash scripts/install.sh
 python3 scripts/pilot_cli.py --privacy-audit
 ```
 
-Windows PowerShell
+Windows PowerShell（若本机仅有 `python` 命令，脚本会自动适配副本入口）
 
 ```powershell
 .\scripts\install.ps1
 python scripts\pilot_cli.py --privacy-audit
 ```
 
-开发者可用 `git clone https://github.com/liudb5/antigravity-pilot.git` 获取仓库，再进入 `antigravity-pilot`。macOS 和 Linux 也可运行 `bash scripts/install.sh --link` 进行本地联调。Windows 安装脚本会在仅有 `python` 时调整安装副本的启动命令。
+开发者可用 `git clone https://github.com/liudb5/antigravity-pilot.git` 获取仓库，再进入 `antigravity-pilot`。macOS 和 Linux 也可运行 `bash scripts/install.sh --link` 进行本地联调。
 
 **2. 打开面板。** 重载 Antigravity，在右侧栏 `+` 中选择 **AGY Pilot**，或请求“打开 AGY Pilot 右侧控制面板”。在「护栏」页按行填入项目实际使用的检查命令。需要在交付前提醒补测时，开启「交付测试门禁」。新安装默认关闭此开关。
 

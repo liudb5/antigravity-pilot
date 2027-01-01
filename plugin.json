@@ -11,6 +11,7 @@
   },
   "homepage": "https://github.com/liudb5/antigravity-pilot",
   "repository": "https://github.com/liudb5/antigravity-pilot",
+  "license": "MIT",
   "keywords": [
     "antigravity",
     "guardrails",

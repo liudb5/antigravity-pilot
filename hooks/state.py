@@ -34,27 +34,77 @@ from core.verification import (
     snapshot,
     verdict,
 )
-from core.diagnostics import (
-    build_revision_diagnostics,
-    percentile,
-    sanitize_diagnostic_history,
-    sanitize_diagnostics,
-)
-from core.execution_receipt import (
-    WAIT_LIMIT_STOP_REASONS,
-    classify_receipt_state,
-    compute_build_identity,
-    compute_runtime_identity,
-    sanitize_build_identity,
-    sanitize_dispatch_ledger,
-    sanitize_execution_receipts,
-    sanitize_receipt_summary,
-    sanitize_reuse_advice,
-    sanitize_runtime_identity,
-    should_redispatch_execution,
-)
-from core.worktree import compact_snapshot
 from hooks.config import atomic_write_json, file_lock, load_config, resolve_data_dir
+
+
+def _lazy_compact_snapshot(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    from core.worktree import compact_snapshot  # noqa: PLC0415
+
+    return compact_snapshot(raw)
+
+
+def _lazy_sanitize_diagnostics(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    from core.diagnostics import sanitize_diagnostics  # noqa: PLC0415
+
+    return sanitize_diagnostics(raw)
+
+
+def _lazy_sanitize_diagnostic_history(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or not raw:
+        return []
+    from core.diagnostics import sanitize_diagnostic_history  # noqa: PLC0415
+
+    return sanitize_diagnostic_history(raw)
+
+
+def _lazy_sanitize_execution_receipts(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or not raw:
+        return []
+    from core.execution_receipt import sanitize_execution_receipts  # noqa: PLC0415
+
+    return sanitize_execution_receipts(raw)
+
+
+def _lazy_sanitize_dispatch_ledger(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    from core.execution_receipt import sanitize_dispatch_ledger  # noqa: PLC0415
+
+    return sanitize_dispatch_ledger(raw)
+
+
+def _lazy_sanitize_reuse_advice(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    from core.execution_receipt import sanitize_reuse_advice  # noqa: PLC0415
+
+    return sanitize_reuse_advice(raw)
+
+
+def _lazy_sanitize_build_identity(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    from core.execution_receipt import sanitize_build_identity  # noqa: PLC0415
+
+    return sanitize_build_identity(raw)
+
+
+def _lazy_sanitize_receipt_summary(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    from core.execution_receipt import sanitize_receipt_summary  # noqa: PLC0415
+
+    return sanitize_receipt_summary(raw)
+
+
+def _lazy_build_revision_diagnostics(session: dict[str, Any]) -> dict[str, Any]:
+    from core.diagnostics import build_revision_diagnostics  # noqa: PLC0415
+
+    return build_revision_diagnostics(session)
 
 MAX_AUDIT_LINES = 100
 SESSION_TTL_SECONDS = 7 * 24 * 3600
@@ -626,11 +676,11 @@ def _sanitize_call_ledgers(session: dict[str, Any]) -> None:
                         session["stateRecovered"] = True
                 _copy_opt_pos_sub(v, entry, session)
                 if "startTree" in v:
-                    clean_st = compact_snapshot(v["startTree"])
+                    clean_st = _lazy_compact_snapshot(v["startTree"])
                     if clean_st:
                         entry["startTree"] = clean_st
                 if "buildIdentity" in v:
-                    clean_bi = sanitize_build_identity(v["buildIdentity"])
+                    clean_bi = _lazy_sanitize_build_identity(v["buildIdentity"])
                     if clean_bi:
                         entry["buildIdentity"] = clean_bi
                 if "txPos" in v:
@@ -952,13 +1002,13 @@ def _sanitize_stats_and_runtime_fields(session: dict[str, Any]) -> None:
         session["evidenceStats"] = clean_ev_stats
     else:
         session["evidenceStats"] = DEFAULT_EVIDENCE_STATS.copy()
-    session["worktree"] = compact_snapshot(session.get("worktree"))
-    session["diagnostics"] = sanitize_diagnostics(session.get("diagnostics"))
-    session["diagnosticHistory"] = sanitize_diagnostic_history(session.get("diagnosticHistory"))
-    session["executionReceipts"] = sanitize_execution_receipts(session.get("executionReceipts"))
-    session["dispatchLedger"] = sanitize_dispatch_ledger(session.get("dispatchLedger"))
-    session["reuseAdvice"] = sanitize_reuse_advice(session.get("reuseAdvice"))
-    session["buildIdentity"] = sanitize_build_identity(session.get("buildIdentity"))
+    session["worktree"] = _lazy_compact_snapshot(session.get("worktree"))
+    session["diagnostics"] = _lazy_sanitize_diagnostics(session.get("diagnostics"))
+    session["diagnosticHistory"] = _lazy_sanitize_diagnostic_history(session.get("diagnosticHistory"))
+    session["executionReceipts"] = _lazy_sanitize_execution_receipts(session.get("executionReceipts"))
+    session["dispatchLedger"] = _lazy_sanitize_dispatch_ledger(session.get("dispatchLedger"))
+    session["reuseAdvice"] = _lazy_sanitize_reuse_advice(session.get("reuseAdvice"))
+    session["buildIdentity"] = _lazy_sanitize_build_identity(session.get("buildIdentity"))
     session["blindReview"] = compact_blind_review(session.get("blindReview"))
     if type(session.get("reviewSeq")) is not int or session["reviewSeq"] < 0:
         session["reviewSeq"] = 0
@@ -989,7 +1039,7 @@ def _sanitize_stats_and_runtime_fields(session: dict[str, Any]) -> None:
                     "hasId": bool(pv.get("hasId", False)),
                     "taskFp": str(pv.get("taskFp") or "")[:32],
                 }
-                st_snap = compact_snapshot(pv.get("startTree"))
+                st_snap = _lazy_compact_snapshot(pv.get("startTree"))
                 if st_snap:
                     pbr_entry["startTree"] = st_snap
                 sub_id = pv.get("subagentId")
@@ -1073,7 +1123,7 @@ def _sanitize_stats_and_runtime_fields(session: dict[str, Any]) -> None:
         raw_gaps = raw_stop_sum.get("remainingGaps")
         if isinstance(raw_gaps, list):
             clean_ss["remainingGaps"] = [redact(str(g))[:120] for g in raw_gaps[:8] if isinstance(g, str) and g]
-        clean_rs = sanitize_receipt_summary(raw_stop_sum.get("receiptSummary"))
+        clean_rs = _lazy_sanitize_receipt_summary(raw_stop_sum.get("receiptSummary"))
         if clean_rs:
             clean_ss["receiptSummary"] = clean_rs
         session["stopSummary"] = clean_ss
@@ -1252,6 +1302,10 @@ def record_run_command_payload(
 
 def _percentile(values: list[int], pct: float) -> float | None:
     """复用 core.diagnostics.percentile，保持无样本时返回 None 的契约。"""
+    if not values:
+        return None
+    from core.diagnostics import percentile  # noqa: PLC0415
+
     return percentile(values, pct)
 
 
@@ -1461,11 +1515,11 @@ def _sanitize_pending_reconciles(session: dict[str, Any]) -> None:
         _copy_opt_true_bool(raw, item, "planBound", session)
         _copy_opt_pos_sub(raw, item, session)
         if "startTree" in raw:
-            clean_st = compact_snapshot(raw.get("startTree"))
+            clean_st = _lazy_compact_snapshot(raw.get("startTree"))
             if clean_st:
                 item["startTree"] = clean_st
         if "buildIdentity" in raw:
-            clean_bi = sanitize_build_identity(raw.get("buildIdentity"))
+            clean_bi = _lazy_sanitize_build_identity(raw.get("buildIdentity"))
             if clean_bi:
                 item["buildIdentity"] = clean_bi
         if "txPos" in raw:
@@ -2012,6 +2066,18 @@ def _export_target(conv_id: str | None, directory: Path) -> tuple[dict, bool, st
 
 def build_receipt_summary(session: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Stop / CLI / 面板 / 交接卡四端共用的唯一回执与构建身份摘要真源。"""
+    from core.execution_receipt import (  # noqa: PLC0415
+        WAIT_LIMIT_STOP_REASONS,
+        classify_receipt_state,
+        compute_build_identity,
+        compute_runtime_identity,
+        sanitize_build_identity,
+        sanitize_dispatch_ledger,
+        sanitize_execution_receipts,
+        sanitize_reuse_advice,
+        should_redispatch_execution,
+    )
+
     receipts = sanitize_execution_receipts(session.get("executionReceipts"))
     ledger = sanitize_dispatch_ledger(session.get("dispatchLedger"))
     dispatches = sorted(ledger.values(), key=lambda d: int(d.get("seq") or 0))
@@ -2212,7 +2278,7 @@ def build_verification_report(conv_id: str | None, data_dir: str | Path | None =
         "checks": snapshot(session), "passed": verdict(session),
         "scopes": scopes,
         "blindReview": br,
-        "diagnostics": build_revision_diagnostics(session),
+        "diagnostics": _lazy_build_revision_diagnostics(session),
         "receiptSummary": build_receipt_summary(session, cfg),
         "findings": session["assertionFindings"],
         "markdown": f"# 交付验收 · {session['conversationId']}\n\n" + notice + proj_line + report(session, cfg) + "\n",
@@ -2330,7 +2396,7 @@ def build_session_handoff_markdown(
         "locked": locked,
         "scopes": scopes,
         "blindReview": br,
-        "diagnostics": build_revision_diagnostics(session),
+        "diagnostics": _lazy_build_revision_diagnostics(session),
         "receiptSummary": receipt,
         "markdown": "\n".join(lines),
     }

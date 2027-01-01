@@ -15,8 +15,8 @@ The screenshots show the bundled panel populated with synthetic checkout events.
 
 Use a local Antigravity installation with plugin support and Python 3.8 or later. The panel is prebuilt. Only contributors rebuilding it need Node.js.
 
-1. Extract the release ZIP or clone `https://github.com/liudb5/antigravity-pilot.git`. Open a terminal in the extracted folder or repository root. Back up any local edits to `~/.gemini/config/plugins/agy-pilot` before replacing the installed copy.
-2. On macOS or Linux run `bash scripts/install.sh`. On Windows run `.\scripts\install.ps1` in PowerShell. Run `python3 scripts/pilot_cli.py --privacy-audit` to check the local plugin files. On Windows use `python` if needed.
+1. Install directly with the official Antigravity CLI (`agy plugin install https://github.com/liudb5/antigravity-pilot` or `agy plugin install .` inside the extracted/cloned folder), or extract the release ZIP / clone the repository and use the local scripts below. Back up any local edits to `~/.gemini/config/plugins/agy-pilot` before replacing the installed copy.
+2. For script installation: on macOS or Linux run `bash scripts/install.sh`; on Windows run `.\scripts\install.ps1` in PowerShell (automatically adapts `python3` to `python` when needed). Run `python3 scripts/pilot_cli.py --privacy-audit` to check the local plugin files, and optionally `agy plugin validate --strict .` to validate the plugin manifest.
 3. Reload Antigravity and select **AGY Pilot** in the side pane's **+** menu. Choose **护栏** to set required checks, one per line. The delivery reminder is off by default.
 4. To scope these settings to one project, create `.agents/agy-pilot.json` at its root. Use the actual checks for that project.
 

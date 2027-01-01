@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import re
 import stat
 import sys
@@ -190,6 +189,8 @@ def compute_build_identity(plugin_root: Path | None = None) -> dict[str, Any]:
 
 def compute_env_identity() -> dict[str, str]:
     """提取脱敏的解释器与平台版本信息（不含主机名、用户名或绝对路径）。"""
+    import platform  # noqa: PLC0415
+
     return {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "platform": str(platform.system() or "").lower()[:24],

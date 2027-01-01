@@ -13,6 +13,12 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.intent_router import (
+    BA_TRANSFORM_RE,
+    DIRECT_FACT_RE,
+    FORMAL_PROOF_RE,
+    TEXT_TRANSFORM_RE,
+)
 from core.model_catalog import (
     DESKTOP_RECOGNIZED_FAMILIES as RECOGNIZED_FAMILIES,
     EFFORT_LABELS,
@@ -42,21 +48,25 @@ _EXECUTE = re.compile(
     r"改动|改代码|修改|实际修复|直接修复|修复并|实现|重构|写入|复现|运行|回归|测试|部署|上线|生产环境|仓库"
     r"|\b(?:implement|apply|edit|refactor|reproduce|run|test|deploy|production|repository)\b", re.I
 )
-_FULL_REASONING = re.compile(
-    r"幂等|重试|不变量|线性一致|恰好一次|绝不|形式化|严格证明|完整证明|逐步证明|严谨证明|"
-    r"推导|审计|安全|事故|迁移|故障恢复|深度思考|最高档|极高"
-    r"|\b(?:idempoten\w*|retr(?:y|ies)|invariants?|linearizability|exactly.once|"
-    r"formal|rigorous|audit|security|xhigh)\b", re.I
+_FULL_REASONING_EXTRA = re.compile(
+    r"幂等|重试|完整证明|逐步证明|推导|审计|安全|事故|迁移|故障恢复|深度思考|最高档|极高"
+    r"|\b(?:idempoten\w*|retr(?:y|ies)|rigorous|audit|security|xhigh)\b", re.I
 )
 _RELATED = re.compile(
     r"继续|刚才|刚刚|前面|之前|上面|上述|上文|上次|上题|上一[条轮步个]|这个|这些|该方案|原方案|沿用|接着|"
     r"基于此|再检查|重新|同一(?:个|批)|\b(?:previous|above|earlier|continue|follow.up|that|same)\b", re.I
 )
-_SIMPLE = re.compile(
-    r"换算|多少(?:秒|分钟|小时|厘米)|^\s*[\d\s()+*/=.%?？×÷-]+$|"
-    r"^(?:请|帮我|麻烦|仅|只需|只|\s)*(?:翻译|润色|转写|校对|排版|(?:把|将)(?:下[面列]|这).{0,24}翻译)|"
-    r"\b(?:convert|translate|rewrite|reformat|proofread)\b", re.I
-)
+
+
+def _is_full_reasoning(text: str) -> bool:
+    """判断是否涉及形式化/严格证明、幂等安全审计或显式极高推理信号（复用 core.intent_router 共享基元）。"""
+    return bool(FORMAL_PROOF_RE.search(text) or _FULL_REASONING_EXTRA.search(text))
+
+
+def _is_simple_downgrade(text: str) -> bool:
+    """判断是否为明确的独立降档轻量任务（换算、翻译、润色等，复用 core.intent_router 共享基元）。"""
+    stripped = text.strip()
+    return bool(TEXT_TRANSFORM_RE.match(stripped) or BA_TRANSFORM_RE.match(stripped) or DIRECT_FACT_RE.search(stripped))
 
 
 def choose_level(text: str, *, conservative=False) -> str | None:
@@ -122,9 +132,9 @@ def route_level(text, model, context):
         return None
     if followup and EFFORTS.index(level) < EFFORTS.index(current):
         # 缓存只用于相关或不明确的追问。独立任务不必逐级降档。
-        if _RELATED.search(text) or _FULL_REASONING.search(text):
+        if _RELATED.search(text) or _is_full_reasoning(text):
             return None
-        if level == "low" and not _SIMPLE.search(text.strip()):
+        if level == "low" and not _is_simple_downgrade(text):
             return None
         if level == "medium" and task_level_hint(text) != "medium":
             return None
@@ -138,7 +148,7 @@ def selection(text, model, context, level, *, account_tier="free"):
     cur_family = parsed[0] if parsed else ""
     if (level == "xhigh" and context[0] == "existing"
             and cur_family in ("Gemini Helium", "Gemini Hydrogen") and cur_family != family
-            and len(text) <= 640 and not _EXECUTE.search(text) and not _FULL_REASONING.search(text)
+            and len(text) <= 640 and not _EXECUTE.search(text) and not _is_full_reasoning(text)
             and not re.search(r"字节|~~~|```|^>", text, re.M)):
         caps = list(_BRIEF.finditer(text))
         if len(caps) == 1:

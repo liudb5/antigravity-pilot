@@ -77,7 +77,7 @@ def _reuse_for_brief_answer(job, current, text, rows, *, account_tier="free"):
             or job["model"] == MODEL_IDS[default_family] + "-xhigh"
             or cur_tier not in ("medium", "high")
             or not re.search(r"举例|反例|解释|说明|比较|取舍|权衡|\b(?:explain|compare|example|trade-?offs?)\b", text, re.I)
-            or dr._FULL_REASONING.search(text)):
+            or dr._is_full_reasoning(text)):
         return False
     # A previous response in another chat, after a tool, or before a failed
     # turn cannot establish a cache hit on this exact conversation boundary.

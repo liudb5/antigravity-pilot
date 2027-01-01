@@ -345,7 +345,7 @@ class PilotMcpServer:
                  meta={
                      "ui": {"resourceUri": PANEL_RESOURCE_URI},
                      "com.google.antigravity/ui": {"entrypoints": [
-                         {"type": "aux_pane", "title": "AGY Pilot"},
+                         {"type": "aux_pane", "title": "AGY Pilot", "tabKey": "resourceUri"},
                          {"type": "global", "title": "AGY Pilot"},
                      ]},
                  }),

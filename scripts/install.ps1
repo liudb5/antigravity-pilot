@@ -89,7 +89,7 @@ if ($conflicts.Count -gt 0) {
   foreach ($item in $conflicts) {
     Write-Host "  - $item"
   }
-  Write-Host "AGY Pilot 已内置对应的 pilot-* 专家与路由规范，建议按需手动备份并清理上述旧配置以免重复。"
+  Write-Host "AGY Pilot 已改用官方内置 research/self 角色与按需 pilot-deep 升档及统一路由规范，建议按需手动备份并清理上述旧配置以免重复。"
 }
 
 Write-Host ""

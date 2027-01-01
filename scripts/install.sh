@@ -46,7 +46,7 @@ check_legacy_conflicts() {
     for item in "${conflicts[@]}"; do
       echo "  - ${item}"
     done
-    echo "AGY Pilot 已内置对应的 pilot-* 专家与路由规范，建议按需手动备份并清理上述旧配置，避免上下文重复注入。"
+    echo "AGY Pilot 已改用官方内置 research/self 角色与按需 pilot-deep 升档及统一路由规范，建议按需手动备份并清理上述旧配置，避免上下文重复注入。"
   fi
 }
 

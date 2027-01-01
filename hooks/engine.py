@@ -17,10 +17,62 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from core import diagnostics, execution_receipt, failure_tracker, handoff, verification, worktree  # noqa: E402
+from core import failure_tracker, verification  # noqa: E402
 from core.redaction import command_label, fingerprint, redact, safe_path  # noqa: E402
-from hooks import results  # noqa: E402
 from hooks.config import load_config, resolve_data_dir  # noqa: E402
+
+
+class _LazyModule:
+    """纯静态按需懒加载代理，避免高频只读 PreToolUse 冷启动加载非必要重模块。"""
+
+    __slots__ = ("_loader", "_mod")
+
+    def __init__(self, loader: Any) -> None:
+        self._loader = loader
+        self._mod: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        mod = self._mod
+        if mod is None:
+            mod = self._mod = self._loader()
+        return getattr(mod, name)
+
+
+def _load_diagnostics() -> Any:
+    from core import diagnostics as mod  # noqa: PLC0415
+
+    return mod
+
+
+def _load_execution_receipt() -> Any:
+    from core import execution_receipt as mod  # noqa: PLC0415
+
+    return mod
+
+
+def _load_handoff() -> Any:
+    from core import handoff as mod  # noqa: PLC0415
+
+    return mod
+
+
+def _load_worktree() -> Any:
+    from core import worktree as mod  # noqa: PLC0415
+
+    return mod
+
+
+def _load_results() -> Any:
+    from hooks import results as mod  # noqa: PLC0415
+
+    return mod
+
+
+diagnostics: Any = _LazyModule(_load_diagnostics)
+execution_receipt: Any = _LazyModule(_load_execution_receipt)
+handoff: Any = _LazyModule(_load_handoff)
+worktree: Any = _LazyModule(_load_worktree)
+results: Any = _LazyModule(_load_results)
 from hooks.guards import (  # noqa: E402
     FILE_READ_TOOLS,
     FILE_WRITE_TOOLS,
@@ -61,7 +113,6 @@ from hooks.transcript_tail import (  # noqa: E402
     lookup_result_text,
     inspect_stop_brakes,
     inspect_wakeup_details,
-    inspect_wakeup_steps,
     inspect_wakeup_user_rows,
     is_host_idle_notice,
     is_trusted_transcript_against_anchors,
@@ -72,7 +123,6 @@ from hooks.transcript_tail import (  # noqa: E402
     lookup_planner_launch_call_id,
     lookup_planner_step_bounds,
     lookup_planner_step_calls,
-    lookup_step_call_id,
     lookup_step_call_info,
     lookup_subagent_launch_cancellation,
     lookup_subagent_launch_receipt,
@@ -89,7 +139,14 @@ def _session_active_tx_anchors(session: dict[str, Any] | None) -> list[dict[str,
     """收集会话当前活跃或本修订相关的 transcript 本地位置锚点（用于 Stop/Pre/Post 零打开防替换与防缩小校验）。"""
     if not isinstance(session, dict):
         return []
-    anchors = results.collect_tx_anchors(session, current_rev_only=True)
+    # 无活跃/待对账/已结算命令记录时跳过加载 6K 行 hooks.results，保持与 collect_tx_anchors 严格等价
+    has_result_records = bool(
+        session.get("calls")
+        or session.get("pendingReconciles")
+        or session.get("pendingPlainOutcomes")
+        or session.get("settledCalls")
+    )
+    anchors = results.collect_tx_anchors(session, current_rev_only=True) if has_result_records else []
     seen: set[tuple[tuple[str, int], ...]] = {tuple(sorted(a.items())) for a in anchors}
 
     def _add(raw_pos: Any) -> None:

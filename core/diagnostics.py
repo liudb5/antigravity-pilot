@@ -15,15 +15,35 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    import subprocess
+
+
+def __getattr__(name: str) -> Any:
+    """PEP 562 按需延迟暴露重型标准库，兼顾冷启动提速与外部/测试对 diagnostics.shutil 等属性访问。"""
+    if name == "shutil":
+        import shutil as mod  # noqa: PLC0415
+
+        globals()["shutil"] = mod
+        return mod
+    if name == "subprocess":
+        import subprocess as mod  # noqa: PLC0415
+
+        globals()["subprocess"] = mod
+        return mod
+    if name == "tempfile":
+        import tempfile as mod  # noqa: PLC0415
+
+        globals()["tempfile"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from core.redaction import command_label, redact
 
@@ -501,6 +521,8 @@ def terminate_process_cleanly(proc: subprocess.Popen[Any] | None, *, grace_s: fl
     """安全终止探测子进程并回收，防止到期/取消遗留孤儿进程。"""
     if proc is None:
         return True
+    import subprocess  # noqa: PLC0415
+
     try:
         if proc.poll() is not None:
             return True
@@ -1388,6 +1410,10 @@ def run_real_mcp_cold_start_probe(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """启动全新独立 MCP 子进程执行真实 initialize + resources/read 冷启动探测并干净回收。"""
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
     started = time.monotonic()
     proc: subprocess.Popen[str] | None = None
     tmp_dir = tempfile.mkdtemp(prefix="pilot-mcp-cold-")
@@ -1762,6 +1788,9 @@ def run_real_first_screen_probe(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """启动真实 Chrome + 独立 MCP 执行首屏请求与渲染探测（绝不信任安装态未验证依赖或热缓存 RPC）。"""
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
     dep_ok, dep_reason = _verify_local_browser_dependency(plugin_root)
     if not dep_ok:
         return {

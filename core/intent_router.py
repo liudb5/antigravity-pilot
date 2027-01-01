@@ -49,6 +49,18 @@ OFFICIAL_COMMANDS: dict[str, dict[str, str]] = {
         "label": "/goal · 长耗时自治闭环",
         "summary": "围绕明确验收目标持续推进直至自证完成，中途不频繁停顿",
     },
+    "/automation": {
+        "label": "/automation · 周期后台自动化",
+        "summary": "创建按 cron 定时在后台运行的独立自动化任务（Sidecar，App/Web 可用）",
+    },
+    "/schedule": {
+        "label": "/schedule · 会话定时唤醒",
+        "summary": "在当前会话内单次或按计划定时唤醒 Agent 复查或继续执行",
+    },
+    "/generative_ui": {
+        "label": "/generative_ui · 交互式图解组件",
+        "summary": "即时生成一次性交互式架构图、图表或可视化演示组件（App 可用）",
+    },
     "/btw": {
         "label": "/btw · 旁路只读插问",
         "summary": "在只读分叉中回答顺带问题，不中断当前任务也不污染主对话历史",
@@ -67,28 +79,31 @@ OFFICIAL_COMMANDS: dict[str, dict[str, str]] = {
     },
 }
 
-# 剥离代码块、引号内示例与粘贴日志，避免示例文本误触发路由
+# 共享底层文本清洗正则（同时服务于 core.intent_router、hooks.routing 与 hooks.desktop_router）
 _FENCED_RE = re.compile(r"(?m)^[ \t]*`{3}[^\n]*\n[\s\S]*?^[ \t]*`{3}[ \t]*\r?$")
-_MD_QUOTE_RE = re.compile(r"(?m)^\s*>.*$")
+_MD_QUOTE_RE = re.compile(r"^\s*>.*$")
+_MD_QUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)+")
 _INLINE_QUOTE_RE = re.compile(
-    r'“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|‘[^’\n]*’|"[^"\n]*"|(?<!\w)\'[^\'\n]*\'(?!\w)|`[^`\n]*`'
+    r'“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<!\w)\'[^\'\n]*\'(?!\w)'
+    r'|`{3}[\s\S]*?`{3}|`[^`\n]*`'
 )
 _LOG_LINE_RE = re.compile(
     r"^\s*(?:\[?(?:error|warn(?:ing)?|info|fatal|debug|trace)\b|\d{4}[-/]\d\d[-/]\d\d[ T]|at \S+\(|traceback \(most recent)",
     re.I,
 )
 _LEADING_SLASH_RE = re.compile(
-    r"^\s*(/(?:plan|grill-me|swarm|teamwork|run-workflow|boost|browser|goal|btw|fork|compact|learn)\b(?:\s+/(?:plan|grill-me)\b)?)",
+    r"^\s*(/(?:plan|grill-me|swarm|teamwork|run-workflow|boost|browser|goal|automation|schedule|generative_ui|btw|fork|compact|learn)\b(?:\s+/(?:plan|grill-me)\b)?)",
     re.I,
 )
 
-# 各类意图信号正则
-_CONTINUE_RE = re.compile(
+# 共享原子意图/复杂度基元（单一事实源，上层按各自语义边界组合使用）
+CONTINUE_RE = re.compile(
     r"^(?:(?:嗯|好[的吧]?|行|可以|没问题|确认|同意|批准|ok(?:ay)?|yes|lgtm|approved?)[,，。.!！ ]*){0,2}"
     r"(?:(?:请|那就)?(?:继续|接着|往下)(?:吧|做|执行|推进|实施|下一步)?|下一步|照做|"
     r"(?:please )?(?:go ahead|proceed|continue|carry on|resume)(?: as planned)?)[!！,.。?\s]*$",
     re.I,
 )
+_CONTINUE_RE = CONTINUE_RE
 _BLOCKED_RE = re.compile(
     r"(?:没有|缺少|缺失|未开通|拿不到|无法提供|未上传).{0,10}(?:权限|凭证|凭据|访问权|附件|原图|日志|测试账号|密钥|token)"
     r"|权限不足|无权访问|拒绝访问|访问被拒|连不上|网络不通|限流|额度(?:用完|耗尽)"
@@ -103,6 +118,18 @@ _SIDE_QUESTION_RE = re.compile(
 _FORK_RE = re.compile(
     r"(?:另试|平行对比|并行对比|尝试另一[个种套]|对比两[种个套]实现|别弄脏(?:当前|原)(?:分支|工作区|主线)|分叉(?:出来|试一下))"
     r"|\b(?:try an? alternative|compare two implementations|without touching (?:the )?(?:current|main)|fork (?:this|the) (?:thread|conversation|branch)|side by side)\b",
+    re.I,
+)
+_SCHEDULE_RE = re.compile(
+    r"(?:(?:过|等|每隔)?\s*(?:\d+|半|一|两|三|五|十)\s*(?:秒|分钟|小时)(?:后|之后|以后)?\s*(?:提醒我?|唤醒|再(?:检查|复查|跑|看|确认)|继续|轮询))"
+    r"|(?:在?(?:当前|这个)会话(?:里|中)?(?:定时|按计划|周期)(?:提醒|唤醒|检查|运行|复查))"
+    r"|\b(?:in \d+\s*(?:seconds?|mins?|minutes?|hours?)\s+(?:remind|check|wake|re-?run|follow up)|schedule (?:a )?(?:timer|reminder|check) in this (?:chat|session|conversation))\b",
+    re.I,
+)
+_AUTOMATION_RE = re.compile(
+    r"(?:每(?:天|日|周[一二三四五六日天]?|月|隔\s*\d+\s*(?:天|小时)).{0,16}(?:自动|定时|后台|定期|巡检|检查|汇总|扫描|发报告))"
+    r"|(?:创建|新建|设置|配一个)(?:一个)?(?:周期性?|定期|定时|后台)?自动化(?:任务|巡检)"
+    r"|\b(?:every\s+(?:day|morning|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|weekday)\b.{0,24}\b(?:automatically|auto|check|audit|summariz|report|triage)|recurring background (?:task|automation)|set up (?:an? )?automation)\b",
     re.I,
 )
 _LONG_GOAL_RE = re.compile(
@@ -121,6 +148,12 @@ _BATCH_WORKFLOW_RE = re.compile(
 _VISUAL_RE = re.compile(
     r"(?:页面|界面|前端|浏览器|布局|样式|白屏|错位|响应式|视口|截图|渲染|弹窗|按钮点击|交互流程|console\s*报错|控制台报错|404\s*资源)"
     r"|\b(?:browser|ui layout|screenshot|viewport|blank page|console error|visual check|render cleanly|live page|localhost:\d+)\b",
+    re.I,
+)
+_GENERATIVE_UI_RE = re.compile(
+    r"(?:(?:画|生成|做|构建|展示)(?:一个|张|套)?(?:可)?交互式?.{0,12}(?:图表|架构图|流程图|图解|看板|演示|原型|可视化|组件|卡片))"
+    r"|(?:交互式(?:图表|图解|可视化|演示组件|解释器))"
+    r"|\b(?:interactive (?:diagram|chart|visuali[sz]ation|explainer|widget|dashboard)|generative[_ ]ui)\b",
     re.I,
 )
 _CLARIFY_RE = re.compile(
@@ -143,57 +176,112 @@ _COUPLED_MULTI_RE = re.compile(
     r"|\b(?:full[- ]?stack|end[- ]to[- ]end|backend.{0,20}frontend|frontend.{0,20}backend|across (?:files|layers|modules))\b",
     re.I,
 )
-_DEEP_SUBJECT_RE = re.compile(
+FAULT_SUBJECT_RE = re.compile(
     r"并发|竞态|死锁|分布式|跨(?:区|机房|服务|系统)|网络分区|幂等|一致性|分片|容灾|事务|故障恢复"
     r"|锁顺序|内存泄漏|竞争条件|性能瓶颈|状态机|故障重试|重复(?:扣款|发奖|支付)|偶发|崩溃|丢单|脏读"
     r"|\b(?:concurren(?:t|cy)|deadlock|race condition|distributed|partition|idempoten\w*|consistency|memory leak|intermittent|flaky|double[- ]charge)\b",
     re.I,
 )
-_DEEP_REQUEST_RE = re.compile(
+ARCH_CHANGE_SUBJECT_RE = re.compile(
+    r"架构|数据迁移|回滚|\b(?:architecture|migration)\b",
+    re.I,
+)
+DIAGNOSE_REQUEST_RE = re.compile(
     r"证明|论证|反例|不变量|推演|根因|最小复现|正确性|能否同时|恰好一次|定位|排查|最小修复|诊断|查明|为什么会|为何会"
     r"|\b(?:prove|proof|counterexample|invariant|root cause|exactly[- ]once|correctness|diagnose|debug|investigate)\b",
     re.I,
 )
-_DISTRIBUTED_RE = re.compile(
+TRADEOFF_REQUEST_RE = re.compile(
+    r"权衡|取舍|回滚方案|\btrade-?offs?\b",
+    re.I,
+)
+DISTRIBUTED_RE = re.compile(
     r"分布式|网络分区|跨(?:区|服务|机房|系统)|多机房|双写|多活|第三方|异步复制|分区读写"
     r"|\b(?:distributed|partition|multi[- ]region|cross[- ]service|third[- ]party)\b",
     re.I,
 )
-_STRICT_GUARANTEE_RE = re.compile(
+FORMAL_PROOF_RE = re.compile(
+    r"不变量|线性一致|恰好一次|绝不|形式化|严格证明|严谨证明"
+    r"|\b(?:invariants?|linearizability|exactly[- ]once|formal)\b",
+    re.I,
+)
+STRICT_GUARANTEE_RE = re.compile(
     r"反例|不变量|证明|论证|恰好一次|能否同时|不可兼得|线性一致|绝不|一致性保证|严谨证明|形式化"
     r"|\b(?:prove|proof|counterexample|invariant|exactly[- ]once|linearizability|formal)\b",
     re.I,
 )
+_DEEP_SUBJECT_RE = FAULT_SUBJECT_RE
+_DEEP_REQUEST_RE = DIAGNOSE_REQUEST_RE
+_DISTRIBUTED_RE = DISTRIBUTED_RE
+_STRICT_GUARANTEE_RE = STRICT_GUARANTEE_RE
 _DESIGN_PLAN_RE = re.compile(
     r"(?:架构|重构|方案|计划|规划|设计|迁移|改造|回滚策略|分阶段|落地步骤|先给方案|等我审|不要直接改)"
     r"|\b(?:architect(?:ure)?|refactor|design (?:a|an|the)|migration plan|rollout|rollback|plan first|before (?:editing|writing))\b",
     re.I,
 )
-_IMPLEMENT_RE = re.compile(
+CORE_IMPLEMENT_RE = re.compile(
+    r"函数|接口|代码|脚本|查询|算法|实现|解析器|正则|编写"
+    r"|\b(?:sql|python|javascript|function|implement|query|parser)\b",
+    re.I,
+)
+IMPLEMENT_RE = re.compile(
     r"函数|接口|代码|脚本|查询|算法|实现|修复|新增|添加|编写|补测|单测|解析器|正则"
     r"|\b(?:implement|fix|add|build|write|create|function|endpoint|parser|test|sql|python|typescript)\b",
     re.I,
 )
-_SIMPLE_LIGHT_RE = re.compile(
+_IMPLEMENT_RE = IMPLEMENT_RE
+TEXT_TRANSFORM_RE = re.compile(
+    r"^(?:请|帮我|麻烦|仅|只需|只|\s)*(?:翻译|润色|改写|摘录|提取|转写|排版|校对|复述|总结|概括|摘要"
+    r"|translate\b|rewrite\b|summari[sz]e\b|reformat\b|proofread\b)",
+    re.I,
+)
+BA_TRANSFORM_RE = re.compile(
+    r"^(?:请|帮我|麻烦|仅|只需|只|\s)*(?:把|将)[^，。！？：:\n]{0,24}(?:翻译|润色|改写|整理|总结|转写)",
+    re.I,
+)
+DIRECT_FACT_RE = re.compile(
+    r"换算|是多少秒|是多少分钟|多少(?:秒|分钟|小时|厘米)|只回(?:复)?数字|只给(?:出)?数字|什么是|是什么[？?。]?$|解释一下|一句话解释"
+    r"|\b(?:convert|what is|what does|define)\b|^[\d\s()+*/=.%?？×÷-]+$",
+    re.I,
+)
+SIMPLE_LIGHT_RE = re.compile(
     r"^(?:请|帮我|麻烦|仅|只需|只|\s)*(?:(?:把|将)[^，。！？：:\n]{0,24}(?:翻译|润色|改写|整理|总结|转写)"
     r"|翻译|润色|改写|摘录|提取|转写|排版|校对|复述|总结|概括|摘要|解释|说明|什么是|是什么|换算|多少(?:秒|分钟|小时|厘米))"
     r"|^(?:translate|rewrite|summari[sz]e|reformat|proofread|explain|what is|what does|define|convert)\b"
     r"|^[\d\s()+*/=.%?？×÷-]+$",
     re.I,
 )
+_SIMPLE_LIGHT_RE = SIMPLE_LIGHT_RE
+
+
+def strip_quoted_examples(
+    text: str, *, drop_log_lines: bool = False, lowercase: bool = False
+) -> str:
+    """统一剥离围栏代码块、Markdown 引用行、可选纯日志行与引号/反引号内示例。"""
+    src = str(text or "")
+    if lowercase:
+        src = src.lower()
+    stripped = _FENCED_RE.sub(" ", src)
+    if ">" in stripped or drop_log_lines:
+        lines = stripped.splitlines()
+        non_quote = [ln for ln in lines if not _MD_QUOTE_RE.match(ln)]
+        if any(ln.strip() for ln in non_quote):
+            kept = non_quote
+        else:
+            # 全篇仅含引用行时去除行首 `>` 前缀，确保中英文带 `^` 锚点的指令解析对称
+            kept = [_MD_QUOTE_PREFIX_RE.sub("", ln) for ln in lines]
+        if drop_log_lines:
+            no_log = [ln for ln in kept if not _LOG_LINE_RE.match(ln)]
+            if any(ln.strip() for ln in no_log):
+                kept = no_log
+        stripped = "\n".join(kept)
+    cleaned = _INLINE_QUOTE_RE.sub(" ", stripped)
+    return cleaned.strip() if drop_log_lines else cleaned
 
 
 def _clean_for_intent(text: str) -> str:
     """剥离代码块、引用块、引号内示例与纯日志行，只保留用户真实诉求文本。"""
-    stripped = _FENCED_RE.sub(" ", str(text or ""))
-    lines = [
-        ln for ln in stripped.splitlines()
-        if not _MD_QUOTE_RE.match(ln) and not _LOG_LINE_RE.match(ln)
-    ]
-    joined = "\n".join(lines).strip()
-    if not joined:
-        joined = stripped.strip()
-    return _INLINE_QUOTE_RE.sub(" ", joined).strip()
+    return strip_quoted_examples(text, drop_log_lines=True)
 
 
 def _model_for_effort(effort: str, account_tier: str) -> tuple[str, str, str]:
@@ -277,7 +365,7 @@ def advise_task(
     if slash_match:
         chosen = " ".join(slash_match.group(1).lower().split())
         effort = "high" if chosen in ("/plan", "/plan /grill-me", "/boost") else "medium"
-        if chosen in ("/btw", "/compact", "/fork", "/learn"):
+        if chosen in ("/btw", "/compact", "/fork", "/learn", "/schedule"):
             return _pack(
                 "explicit_command", chosen, "保持当前", "保持当前", "keep",
                 f"已显式使用 {chosen}，保留当前模型和缓存即可。",
@@ -319,6 +407,24 @@ def advise_task(
             "fork", "/fork", "保持当前", "保持当前", "keep",
             "想平行尝试替代方案且不污染当前主线，用官方分叉最安全。",
             "在 App 气泡菜单选 Fork in New Git Worktree（或 CLI 运行 /fork）后在新分支试错。",
+        )
+
+    # 3.5 当前会话定时唤醒 -> /schedule；跨会话后台周期自动化 -> /automation
+    if _SCHEDULE_RE.search(body):
+        return _pack(
+            "schedule", "/schedule", "保持当前", "保持当前", "keep",
+            "需要在当前会话内定时或按间隔唤醒复查，使用 /schedule 最轻量且保留上下文。",
+            "在任务前加上 /schedule 并写清延时或 cron 计划（若需跨会话独立后台运行，改用 /automation）。",
+            alt_command="/automation",
+        )
+
+    if _AUTOMATION_RE.search(body):
+        m_name, m_lbl, m_key = _model_for_effort("medium", tier)
+        return _pack(
+            "automation", "/automation", m_name, m_lbl, m_key,
+            "属于跨会话长期周期后台巡检，用 /automation 创建托管定时 Sidecar 任务最稳妥（App/Web 可用）。",
+            "在任务前加上 /automation，明确触发时间、目标仓库与所需最小只读权限；仅限当前会话定时请用 /schedule。",
+            alt_command="/schedule",
         )
 
     # 4. 边界清晰的长耗时自治闭环 -> /goal
@@ -413,6 +519,15 @@ def advise_task(
             "visual", "/browser", m_name, m_lbl, m_key,
             "页面布局、白屏与 Console 报错无法仅靠单测覆盖，须真实浏览器核验。",
             "在任务前加上 /browser，指明目标 URL（如 localhost 端口）和要核对的交互步骤。",
+        )
+
+    # 10.5 一次性交互式架构图/图表/可视化解释 -> /generative_ui（App 可用）
+    if _GENERATIVE_UI_RE.search(body) and not _VISUAL_RE.search(body):
+        m_name, m_lbl, m_key = _model_for_effort("medium", tier)
+        return _pack(
+            "generative_ui", "/generative_ui", m_name, m_lbl, m_key,
+            "适合用 /generative_ui 直接渲染一次性交互式图表或图解组件，无需搭建独立 MCP App。",
+            "在任务前加上 /generative_ui，说明需要交互的维度与核心数据（若需持久化面板则构建 MCP App）。",
         )
 
     # 11. 架构设计 / 重构 / 高风险变更 -> /plan

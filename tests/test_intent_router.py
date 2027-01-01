@@ -124,6 +124,21 @@ class TestIntentRouterCommands(unittest.TestCase):
         self.assertEqual(advise_task("不要中途停，一直修到所有集成测试全部通过")["command"], "/goal")
         self.assertEqual(advise_task("别弄脏当前分支，分叉出来平行对比两种实现")["command"], "/fork")
 
+        # 定时唤醒 -> /schedule；跨会话后台周期巡检 -> /automation；交互式图解 -> /generative_ui
+        r_sched = advise_task("10 分钟后提醒我复跑构建并检查结果")
+        self.assertEqual((r_sched["command"], r_sched["model"]), ("/schedule", "保持当前"))
+        r_auto = advise_task("每天早上 9 点自动检查 PR 失败项并汇总")
+        self.assertEqual((r_auto["command"], r_auto["effort"]), ("/automation", "中"))
+        r_genui = advise_task("帮我画一个可交互的系统架构图展示模块调用关系")
+        self.assertEqual((r_genui["command"], r_genui["effort"]), ("/generative_ui", "中"))
+        # 防误判：页面/localhost 实测仍走 /browser，普通架构重构仍走 /plan
+        self.assertEqual(advise_task("检查 localhost:3000 仪表盘图表渲染和 Console 报错")["command"], "/browser")
+        self.assertEqual(advise_task("重构支付模块架构并给出回滚方案")["command"], "/plan")
+        # 显式新斜杠命令尊重用户选择
+        self.assertEqual(advise_task("/schedule 15m 复查日志")["model"], "保持当前")
+        self.assertEqual(advise_task("/automation 每周一巡检依赖")["command"], "/automation")
+        self.assertEqual(advise_task("/generative_ui 对比三种缓存策略")["command"], "/generative_ui")
+
         # 中途旁路问 -> 仅在已有会话历史时推 /btw
         self.assertEqual(advise_task("顺便问一句，Python 的 GIL 是什么？", has_history=True)["command"], "/btw")
         self.assertNotEqual(advise_task("顺便问一句，Python 的 GIL 是什么？", has_history=False)["command"], "/btw")
@@ -140,9 +155,10 @@ class TestIntentRouterCommands(unittest.TestCase):
         r_blk = advise_task("缺少生产库访问权限，查一下线上慢 SQL")
         self.assertEqual((r_blk["command"], r_blk["model"]), ("", "保持当前"))
 
-        # 官方命令注册表覆盖全量 13 个命令/组合
+        # 官方命令注册表覆盖全量 16 个命令/组合
         for cmd in ("/plan", "/grill-me", "/plan /grill-me", "/swarm", "/teamwork",
-                    "/run-workflow", "/boost", "/browser", "/goal", "/btw", "/fork", "/compact", "/learn"):
+                    "/run-workflow", "/boost", "/browser", "/goal", "/automation",
+                    "/schedule", "/generative_ui", "/btw", "/fork", "/compact", "/learn"):
             self.assertIn(cmd, OFFICIAL_COMMANDS)
 
     def test_pre_invocation_command_hint_dedup(self):
