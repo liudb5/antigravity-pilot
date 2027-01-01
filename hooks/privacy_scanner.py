@@ -198,7 +198,10 @@ def scan_panel_html(plugin_root: Path) -> tuple[bool, int, list[dict[str, Any]]]
 # 与 ui-src/build.mjs 保持完全一致的面板源码哈希输入清单
 PANEL_HASH_SOURCES: tuple[str, ...] = (
     "ui-src/app.js",
+    "ui-src/constants.js",
     "ui-src/delivery.js",
+    "ui-src/session_guide.js",
+    "ui-src/views.js",
     "ui-src/index.html",
     "ui-src/styles.css",
     "ui-src/build.mjs",

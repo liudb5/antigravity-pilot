@@ -1,13 +1,25 @@
 import {
   bindDelivery,
   renderDelivery,
-  selectReview,
   confirmAction,
-  shortSessionId,
-  sessionDisplayTitle,
   sessionCompactLabel,
-  sessionTooltip,
 } from './delivery.js';
+import {
+  BREAKER_MODE_DESC,
+  ROUTING_MODE_DESC,
+  formatRelativeTime,
+  syncSegmentValue,
+} from './constants.js';
+import { createSessionGuide } from './session_guide.js';
+import {
+  renderAuditLogs,
+  renderModelRoutingControl,
+  renderPrivacy,
+  renderSessions,
+  renderTagList,
+  renderTaskNavigatorResult,
+  renderWeeklyAudit,
+} from './views.js';
 import {
   App,
   applyDocumentTheme,
@@ -17,51 +29,6 @@ import {
 // 版本号由 build.mjs 从 plugin.json 注入（esbuild define），避免多处硬编码漂移
 /* global __AGY_PILOT_VERSION__ */
 const app = new App({ name: 'AGY Pilot', version: __AGY_PILOT_VERSION__ }, {});
-
-const ROUTING_MODE_DESC = {
-  auto: '结合任务风险、用户指令和模块依赖在 L0–L4 之间选择。',
-  plan_first: '修改源码前默认进入 Plan 审批锁，经你明确同意后再动手改代码。',
-  guard_only: '保留原生对话节奏，仅运行隐私、外传、高危命令与熔断等确定性护栏。',
-};
-
-const MODEL_ROUTING_MODE_META = {
-  off: {
-    tag: '关闭',
-    desc: '保持当前主模型不变，由你手动切换模型与思考力度（发前导航仍可随时参考）。',
-  },
-  subagent_only: {
-    tag: '仅子 Agent',
-    desc: '主会话模型不动；新建无指定模型的子 Agent 时自动按子任务难度分派低/中/高/极高档。',
-  },
-  pilot_deep: {
-    tag: '按需升档',
-    desc: '不操控桌面 UI：遇到复杂或疑难文本任务时，按需通过单次高档子任务完成推理（Free 全档 Helium；Pro/Ultra 极高升 Neon）。',
-  },
-  desktop_draft: {
-    tag: '桌面草稿(兼容)',
-    desc: '兼容旧配置：仅在发送前按草稿预选桌面主模型，提交后不自动重排。可随时切换到下方 4 档之一。',
-  },
-  desktop_auto: {
-    tag: 'macOS 桌面全自动',
-    desc: 'macOS 专属：发送前预选 + 提交时自动切换到方案 A1 目标主模型与思考力度（Free 全档 Helium；Pro/Ultra 极高升 Neon）。',
-  },
-};
-
-const BREAKER_MODE_DESC = {
-  force_ask: '连续失败达阈值后，下次写操作强制弹窗确认，点击允许即当场解锁继续当前回合。',
-  deny: '连续失败达阈值后严格锁定写操作，需回复「解除熔断」或在控制面板解锁。',
-  off: '关闭连续失败熔断保护，不再对写操作施加失败计数门禁。',
-};
-
-const ACTION_META = {
-  deny: { label: '硬拦截', cls: 'pill-danger', group: 'block' },
-  force_ask: { label: '强制确认', cls: 'pill-warn', group: 'block' },
-  ask: { label: '边界确认', cls: 'pill-warn', group: 'block' },
-  redact_output: { label: '输出脱敏', cls: 'pill-warn', group: 'block' },
-  continue: { label: '自动重试', cls: 'pill-ok', group: 'retry' },
-  circuit_breaker: { label: '熔断触发', cls: 'pill-danger', group: 'breaker' },
-  breaker_unlocked: { label: '弹窗解锁', cls: 'pill-ok', group: 'breaker' },
-};
 
 let currentDashboard = null;
 let currentAuditFilter = 'all';
@@ -86,246 +53,7 @@ function showToast(text, isError = false) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
-function formatRelativeTime(tsSeconds) {
-  if (!tsSeconds || Number.isNaN(Number(tsSeconds))) return '刚刚';
-  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - Number(tsSeconds)));
-  if (diffSec < 60) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
-}
-
-function formatAuditTime(isoStr) {
-  if (!isoStr) return '';
-  const dt = new Date(isoStr);
-  if (Number.isNaN(dt.getTime())) return String(isoStr).slice(11, 19);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
-}
-
-function formatBytes(bytes) {
-  const num = Number(bytes) || 0;
-  if (num < 1024) return `${num} B`;
-  return `${(num / 1024).toFixed(1)} KB`;
-}
-
-function syncSegmentValue(containerId, value) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-  const valStr = String(value || '');
-  container.dataset.value = valStr;
-  for (const btn of container.querySelectorAll('button[data-value]')) {
-    const active = btn.dataset.value === valStr;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-checked', active ? 'true' : 'false');
-  }
-}
-
-// A preview belongs to one host-confirmed thread, turn and draft. Only an explicit
-// click can arm it. Polling never reads a draft from the native composer.
-function createSessionGuide() {
-  const el = name => document.getElementById('guide-' + name);
-  const titles = { stay: '留在当前会话', compact: '建议压缩上下文', handoff: '建议带摘要续接', new: '建议新开会话' };
-  const modes = { remind: '仅提醒', assist: '智能辅助', auto: '自动续接' };
-  const policy = {
-    remind: '只给出建议和可复制的消息，不会发送。',
-    assist: '预览后由你点击发送，在同一项目启动后台会话。',
-    auto: '可为一条独立任务授权等待，当前回合正常完成后自动新建并发送。离开总览、关闭面板或等待 15 分钟后取消。',
-  };
-  let source, preview, timer, deadline = 0, version = 0, sending = false;
-  const status = text => { el('status').textContent = text; };
-  const visible = () => !document.hidden && document.getElementById('tab-home').classList.contains('active');
-  // Antigravity 2.43.1+ (2.x) documents target:new and its ID receipt.
-  // Generic ui/message support alone could post to the current thread.
-  const isSupportedDesktopVersion = ver => {
-    const match = typeof ver === 'string' && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(ver);
-    if (!match) return false;
-    const [major, minor, patch] = match.slice(1).map(Number);
-    return major === 2 && (minor > 43 || (minor === 43 && patch >= 1));
-  };
-  const desktopBridge = () => app.getHostVersion()?.version === '1.0.0' && Boolean(source?.panelBinding);
-  const supported = (proof = preview) => {
-    const host = app.getHostVersion();
-    return Boolean(app.getHostCapabilities()?.message && /^(?:google )?antigravity(?: app)?$/i.test(host?.name)
-      && (isSupportedDesktopVersion(host.version)
-        || (desktopBridge() && isSupportedDesktopVersion(proof?.desktopVersion))));
-  };
-  const reset = (note = '') => {
-    ++version;
-    clearTimeout(timer);
-    preview = null;
-    deadline = 0;
-    el('cancel').classList.add('hidden');
-    el('result').classList.add('hidden');
-    el('message').textContent = '';
-    el('check').disabled = false;
-    status(note);
-  };
-  function collapse() {
-    reset();
-    el('form').classList.add('hidden');
-    el('open').setAttribute('aria-expanded', 'false');
-    el('open').textContent = '判断下一步';
-  }
-  function leave() {
-    if (deadline || sending) reset('已停止等待。若正在提交，请先核对项目侧栏。');
-  }
-  function render(data) {
-    const active = data.sessions?.find(s => s.conversationId === data.activeConversationId);
-    const advice = active?.sessionAdvice;
-    const mode = data.config.sessionMode;
-    const id = active?.conversationId;
-    const turnKey = advice?.turnKey;
-    const panelBinding = data.panelBinding;
-    if (source?.conversationId !== id || source?.turnKey !== turnKey || source?.panelBinding !== panelBinding) {
-      collapse();
-      el('task').value = '';
-    } else if (source?.mode !== mode) reset();
-    source = { conversationId: id, turnKey, mode, panelBinding };
-    document.getElementById('session-guide').classList.toggle('hidden', !advice);
-    if (!advice) return;
-    el('title').textContent = titles[advice.action];
-    el('reason').textContent = advice.reason;
-    el('meta').textContent = modes[mode] + ' · 已观察 ' + advice.turns + ' 轮';
-    el('policy').textContent = policy[mode];
-    el('open').disabled = !turnKey;
-  }
-  async function request(operation, extra = {}) {
-    const result = await app.callServerTool({ name: 'pilot_session_transition',
-      arguments: { ...source, operation, ...extra, ...(desktopBridge() ? {desktopBridge: true} : {}) } });
-    if (result?.isError || !result?.structuredContent || result.structuredContent.turnKey !== source.turnKey) {
-      throw new Error(result?.content?.[0]?.text || '无法核对回合，请刷新后重试。');
-    }
-    return result.structuredContent;
-  }
-  function showPreview() {
-    const blank = el('blank').checked;
-    const { draft, summary, block, canWait, project, advisor, advice } = preview;
-    el('message').textContent = blank ? draft : draft + '\n\n' + summary;
-    el('decision').textContent = titles[advice.action] + ' · ' + advice.reason;
-    el('model').textContent = '本地导航建议  ' + [advisor.model, advisor.effort, advisor.mode].join(' · ')
-      + '（' + advisor.source + '）。' + (advisor.warning || '');
-    const wait = blank && canWait;
-    const enabled = source.mode !== 'remind' && supported() && (!block || wait);
-    el('launch').classList.toggle('hidden', !enabled);
-    el('launch').textContent = wait ? '授权空闲后自动发送一次' : '新建并发送';
-    el('result').classList.remove('hidden');
-    if (source.mode === 'remind') return status('仅提醒模式，消息可手动复制。');
-    if (!supported()) {
-      const host = app.getHostVersion();
-      const label = [host?.name, host?.version].filter(Boolean).join(' ').slice(0, 80);
-      return status('未确认宿主支持定向新建会话（' + (label || '未知宿主') + '），请复制后手动新建。');
-    }
-    if (!enabled) return status(block + (canWait ? '仅独立任务可预约。' : '可复制后手动处理。'));
-    status('目标项目 ' + project + '。将向宿主请求新会话，请先确认版本支持并核对消息。');
-  }
-  async function analyze() {
-    const draft = el('task').value.trim();
-    reset();
-    if (!draft) return status('请先写下下一步任务。');
-    const seq = version;
-    el('check').disabled = true;
-    try {
-      const result = await request('preview', { draft });
-      if (seq !== version) return;
-      preview = { ...result, draft };
-      el('blank').checked = result.advice.action === 'new';
-      showPreview();
-    } catch (error) {
-      if (seq === version) status(error.message);
-    } finally {
-      if (seq === version) el('check').disabled = false;
-    }
-  }
-  async function launch(seq) {
-    if (seq !== version || !preview || !visible() || !supported() || sending) return;
-    const valid = () => seq === version && visible() && (!deadline || Date.now() < deadline);
-    try {
-      let evidence = preview;
-      if (deadline) {
-        if (!valid()) return reset('等待已到期，未发送。');
-        evidence = await request('status');
-        if (seq !== version) return;
-        if (!valid()) return reset('等待已结束，未发送。');
-        if (evidence.canWait) {
-          timer = setTimeout(() => launch(seq), 4000);
-          return;
-        }
-      }
-      if (evidence.block) return reset(evidence.block + ' 未发送。');
-      const text = el('message').textContent;
-      sending = true;
-      el('cancel').classList.add('hidden');
-      status('正在核对当前回合并登记一次性请求…');
-      const result = await request('claim', { updatedAt: evidence.updatedAt });
-      if (!valid() || !result.reserved || !supported(result)) {
-        if (seq === version) reset('会话状态已变化，未发送。');
-        return;
-      }
-      deadline = 0;
-      status('正在请求新会话，请勿重复提交…');
-      const origin = source.conversationId;
-      let note = '发送结果不明，请核对项目侧栏。不会自动重试。';
-      try {
-        const reply = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }],
-          _meta: { 'com.google.antigravity/message': { target: 'new' } } }, { timeout: 15000 });
-        const cid = reply?._meta?.['com.google.antigravity/message']?.conversationId;
-        if (reply?.isError) note = '宿主拒绝了请求，请核对项目侧栏。不会自动重试。';
-        else if (typeof cid === 'string' && /^[\w-]{1,80}$/.test(cid) && cid !== origin) {
-          note = '宿主返回新会话 ID ' + cid + '，请在项目侧栏核对。';
-        }
-      } catch { /* no fallback to the current thread, even on timeout */ }
-      if (seq === version) {
-        el('task').value = '';
-        reset(note);
-      } else showToast(note);
-    } catch (error) {
-      if (seq === version) reset(error.message + ' 未发送。');
-    } finally {
-      sending = false;
-    }
-  }
-  el('open').onclick = () => {
-    if (!el('form').classList.contains('hidden')) return collapse();
-    el('form').classList.remove('hidden');
-    el('open').setAttribute('aria-expanded', 'true');
-    el('open').textContent = '留在当前会话';
-    el('task').focus();
-  };
-  el('check').onclick = analyze;
-  el('task').oninput = () => reset();
-  el('blank').onchange = () => {
-    if (deadline || sending) reset('选择已变化，请重新预览。');
-    else if (preview) showPreview();
-  };
-  el('launch').onclick = () => {
-    if (!preview || !visible() || !supported() || sending || deadline || source.mode === 'remind') return;
-    if (preview.canWait && el('blank').checked && source.mode === 'auto') {
-      deadline = Date.now() + 900000;
-      status('正在等待本轮正常结束。保持总览打开，最多等待 15 分钟。');
-      el('cancel').classList.remove('hidden');
-    }
-    el('launch').classList.add('hidden');
-    el('check').disabled = true;
-    launch(version);
-  };
-  el('cancel').onclick = () => reset('已取消等待，未发送。');
-  document.getElementById('cfg-sessionMode').addEventListener('click', () => reset());
-  document.addEventListener('visibilitychange', () => { if (document.hidden) leave(); });
-  window.addEventListener('pagehide', leave);
-  for (const name of ['copy', 'compact']) {
-    el(name).onclick = async () => {
-      const text = name === 'compact' ? '/compact' : el('message').textContent;
-      try {
-        await navigator.clipboard.writeText(text);
-        showToast(name === 'compact' ? '已复制 /compact，请在当前会话粘贴执行' : '已复制新会话消息');
-      } catch { showToast(name === 'compact' ? '请手动输入 /compact' : '请直接选中预览内容复制', true); }
-    };
-  }
-  return { render, leave };
-}
-
-const sessionGuide = createSessionGuide();
+const sessionGuide = createSessionGuide({ app, showToast });
 
 function switchTab(targetTab) {
   if (targetTab !== 'home') sessionGuide.leave();
@@ -339,373 +67,36 @@ function switchTab(targetTab) {
   });
 }
 
-function renderTagList(containerId, items, configKey) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-  container.replaceChildren();
-  if (!items || items.length === 0) {
-    const empty = document.createElement('span');
-    empty.className = 'control-desc';
-    empty.textContent = '暂无自定义条目';
-    container.appendChild(empty);
-    return;
-  }
-
-  for (const item of items) {
-    const tag = document.createElement('span');
-    tag.className = 'tag-item';
-    const text = document.createElement('span');
-    text.textContent = item;
-    const btn = document.createElement('button');
-    btn.className = 'tag-remove';
-    btn.type = 'button';
-    btn.textContent = '×';
-    btn.title = '移除规则';
-    btn.addEventListener('click', () => {
-      updateListRule(configKey, 'remove', item);
-    });
-    tag.append(text, btn);
-    container.appendChild(tag);
-  }
+function setTaskNavigatorResult(advice) {
+  currentNavAdvice = advice || null;
+  renderTaskNavigatorResult(advice);
 }
 
-const UNGROUPED_PROJECT = '__ungrouped__';
-
-function renderProjectFilters(sessions) {
-  const bar = document.getElementById('session-project-filters');
-  if (!bar) return;
-  bar.replaceChildren();
-  const counts = new Map();
-  let ungroupedCount = 0;
-  for (const sess of sessions || []) {
-    const proj = String(sess.projectName || '').trim();
-    if (proj) {
-      counts.set(proj, (counts.get(proj) || 0) + 1);
-    } else {
-      ungroupedCount += 1;
-    }
-  }
-  const groupCount = counts.size + (ungroupedCount > 0 ? 1 : 0);
-  if (counts.size === 0 || groupCount < 2) {
-    currentProjectFilter = 'all';
-    bar.classList.add('hidden');
-    return;
-  }
-  if (
-    currentProjectFilter !== 'all' &&
-    currentProjectFilter !== UNGROUPED_PROJECT &&
-    !counts.has(currentProjectFilter)
-  ) {
-    currentProjectFilter = 'all';
-  }
-  if (currentProjectFilter === UNGROUPED_PROJECT && ungroupedCount === 0) {
-    currentProjectFilter = 'all';
-  }
-  bar.classList.remove('hidden');
-
-  const items = [
-    { key: 'all', label: `全部 (${sessions.length})` },
-    ...[...counts.entries()].map(([name, cnt]) => ({ key: name, label: `${name} (${cnt})` })),
-  ];
-  if (ungroupedCount > 0) {
-    items.push({ key: UNGROUPED_PROJECT, label: `未归类 (${ungroupedCount})` });
-  }
-
-  for (const item of items) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `filter-pill${currentProjectFilter === item.key ? ' active' : ''}`;
-    btn.dataset.projectFilter = item.key;
-    btn.textContent = item.label;
-    btn.addEventListener('click', () => {
-      currentProjectFilter = item.key;
-      renderSessions(currentDashboard?.sessions || [], currentDashboard?.activeConversationId || null);
-    });
-    bar.appendChild(btn);
-  }
-}
-
-function renderSessions(sessions, activeConvId = null) {
-  const container = document.getElementById('sessions-list');
-  if (!container) return;
-  renderProjectFilters(sessions || []);
-  container.replaceChildren();
-  if (!sessions || sessions.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent = '暂无活跃本地会话记录';
-    container.appendChild(empty);
-    return;
-  }
-
-  const filtered = sessions.filter((sess) => {
-    if (currentProjectFilter === 'all') return true;
-    const proj = String(sess.projectName || '').trim();
-    if (currentProjectFilter === UNGROUPED_PROJECT) return !proj;
-    return proj === currentProjectFilter;
-  });
-
-  if (filtered.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent = '当前项目筛选下暂无会话记录';
-    container.appendChild(empty);
-    return;
-  }
-
-  for (const sess of filtered) {
-    const rawId = String(sess.conversationId || 'default');
-    const shortId = shortSessionId(rawId);
-    const proj = String(sess.projectName || '').trim();
-    const display = sessionDisplayTitle(sess);
-    const tooltip = sessionTooltip(sess);
-    const isCurrent = Boolean(activeConvId && rawId === activeConvId);
-    const locked = Boolean(
-      sess.circuitBreakerTripped || (sess.planLockActive && !sess.planApproved)
+const sessionViewCtx = {
+  getProjectFilter: () => currentProjectFilter,
+  setProjectFilter: (next) => {
+    currentProjectFilter = next;
+  },
+  rerenderSessions: () => {
+    renderSessions(
+      currentDashboard?.sessions || [],
+      currentDashboard?.activeConversationId || null,
+      sessionViewCtx
     );
-    const card = document.createElement('div');
-    card.className = `session-item${locked ? ' is-locked' : ''}${isCurrent ? ' is-current' : ''}`;
-
-    const head = document.createElement('div');
-    head.className = 'session-head';
-
-    const idWrap = document.createElement('div');
-    idWrap.className = 'session-id-wrap';
-
-    const dot = document.createElement('span');
-    dot.className = 'test-dot';
-    if (sess.lastTestPassed === true) {
-      dot.classList.add('pass');
-      dot.title = '最近测试通过';
-    } else if (sess.lastTestPassed === false) {
-      dot.classList.add('fail');
-      dot.title = '最近测试失败';
-    } else {
-      dot.title = '尚未运行测试';
-    }
-    idWrap.appendChild(dot);
-
-    if (proj) {
-      const projBadge = document.createElement('span');
-      projBadge.className = 'session-project-badge';
-      projBadge.textContent = proj;
-      projBadge.title = `所属项目：${proj}`;
-      idWrap.appendChild(projBadge);
-    }
-
-    if (isCurrent) {
-      const currentBadge = document.createElement('span');
-      currentBadge.className = 'pill-badge pill-current';
-      currentBadge.textContent = '当前对话';
-      idWrap.appendChild(currentBadge);
-    }
-
-    const badge = document.createElement('span');
-    badge.className = 'pill-badge';
-    if (sess.circuitBreakerTripped) {
-      badge.classList.add('pill-danger');
-      badge.textContent = '熔断锁定';
-    } else if (sess.planLockActive && !sess.planApproved) {
-      badge.classList.add('pill-warn');
-      badge.textContent = '待审批';
-    } else {
-      badge.classList.add('pill-ok');
-      badge.textContent = '正常';
-    }
-    idWrap.appendChild(badge);
-
-    const timeEl = document.createElement('span');
-    timeEl.className = 'session-time';
-    timeEl.textContent = formatRelativeTime(sess.updatedAt);
-
-    head.append(idWrap, timeEl);
-
-    const titleEl = document.createElement('div');
-    titleEl.className = `session-title${display.isFallback ? ' is-fallback' : ''}`;
-    titleEl.textContent = display.text;
-    titleEl.title = tooltip;
-
-    const foot = document.createElement('div');
-    foot.className = 'session-foot';
-
-    const meta = document.createElement('div');
-    meta.className = 'session-meta';
-    const leftMeta = document.createElement('span');
-    const idCode = document.createElement('span');
-    idCode.className = 'session-id';
-    idCode.textContent = `#${shortId}`;
-    idCode.title = rawId;
-    const statsSpan = document.createElement('span');
-    statsSpan.textContent = ` · 改源码 ${sess.editedCount || 0} 个 · 重试 ${sess.retryCount || 0} 次`;
-    leftMeta.append(idCode, statsSpan);
-    meta.appendChild(leftMeta);
-
-    const actions = document.createElement('div');
-    actions.className = 'session-actions';
-
-    const handoffBtn = document.createElement('button');
-    handoffBtn.type = 'button';
-    handoffBtn.className = 'btn btn-xs btn-ghost';
-    handoffBtn.textContent = '交接卡';
-    handoffBtn.title = '导出该会话的结构化 Markdown 交接卡骨架';
-    handoffBtn.addEventListener('click', () => exportSessionHandoff(rawId));
-    actions.appendChild(handoffBtn);
-
-    if (locked) {
-      const unlockBtn = document.createElement('button');
-      unlockBtn.type = 'button';
-      unlockBtn.className = 'btn btn-xs btn-warning';
-      unlockBtn.textContent = '解锁';
-      unlockBtn.addEventListener('click', () => {
-        callServer('pilot_reset_session', {
-          action: 'unlock_sessions',
-          conversationId: rawId,
-        });
-      });
-      actions.appendChild(unlockBtn);
-    }
-
-    const review = document.createElement('button');
-    review.type = 'button';
-    review.className = 'btn btn-xs btn-secondary';
-    review.textContent = '验收';
-    review.addEventListener('click', () => { selectReview(rawId); switchTab('verify'); });
-
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'btn btn-xs btn-danger-ghost';
-    remove.textContent = '清理';
-    const confirmLabel = sessionCompactLabel(sess);
-    remove.addEventListener('click', () => confirmAction(
-      '清理此会话？',
-      `移除 ${confirmLabel} 的 Pilot 状态、锁与审计记录。保留宿主对话和项目文件。`,
-      '确认清理',
-      async () => {
-        if (await callServer('pilot_reset_session', {action: 'clear_session', conversationId: rawId})) {
-          document.getElementById('handoff-preview-box').classList.add('hidden');
-          document.getElementById('handoff-preview-text').textContent = '';
-        }
-      }
-    ));
-    actions.append(review, remove);
-    foot.append(meta, actions);
-
-    card.append(head, titleEl, foot);
-    container.appendChild(card);
-  }
-}
-
-function renderAuditLogs(logs) {
-  const container = document.getElementById('audit-list');
-  if (!container) return;
-  container.replaceChildren();
-
-  const filtered = (logs || []).filter((log) => {
-    if (currentAuditFilter === 'all') return true;
-    const meta = ACTION_META[log.action] || { group: 'block' };
-    return meta.group === currentAuditFilter;
-  });
-
-  if (filtered.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent =
-      currentAuditFilter === 'all' ? '暂无拦截或重试记录' : '当前筛选分类下暂无记录';
-    container.appendChild(empty);
-    return;
-  }
-
-  for (const log of filtered) {
-    const meta = ACTION_META[log.action] || {
-      label: log.action || '事件',
-      cls: '',
-    };
-
-    const item = document.createElement('div');
-    item.className = 'audit-item';
-
-    const head = document.createElement('div');
-    head.className = 'audit-head';
-
-    const tags = document.createElement('div');
-    tags.className = 'audit-tags';
-
-    const actionPill = document.createElement('span');
-    actionPill.className = `pill-badge ${meta.cls}`;
-    actionPill.textContent = meta.label;
-    tags.appendChild(actionPill);
-
-    if (log.event) {
-      const eventPill = document.createElement('span');
-      eventPill.className = 'pill-badge';
-      eventPill.textContent = log.event;
-      tags.appendChild(eventPill);
-    }
-
-    if (log.tool) {
-      const toolCode = document.createElement('code');
-      toolCode.textContent = log.tool;
-      tags.appendChild(toolCode);
-    }
-
-    const timeEl = document.createElement('span');
-    timeEl.className = 'audit-time';
-    timeEl.textContent = formatAuditTime(log.ts);
-    timeEl.title = log.ts || '';
-    head.append(tags, timeEl);
-
-    const body = document.createElement('div');
-    body.className = 'audit-body';
-    body.textContent = log.reason || '';
-
-    item.append(head, body);
-    container.appendChild(item);
-  }
-}
-
-function renderPrivacy(privacy) {
-  if (!privacy) return;
-  const passed = Boolean(privacy.passed);
-  const violations =
-    (privacy.pythonViolations?.length || 0) + (privacy.htmlViolations?.length || 0);
-
-  document.getElementById('privacy-dot')?.classList.toggle('warn', !passed);
-  document.getElementById('privacy-ring')?.classList.toggle('warn', !passed);
-  document.getElementById('cert-badge-icon')?.classList.toggle('warn', !passed);
-
-  const statusEl = document.getElementById('privacy-status-text');
-  if (statusEl) {
-    statusEl.textContent = passed
-      ? `100% 离线零外联 · 已审 ${privacy.pythonFilesScanned || 0} 个模块`
-      : `自检发现 ${violations} 项异常，请查看审计详情`;
-  }
-
-  const certTitle = document.getElementById('cert-title');
-  const certSub = document.getElementById('cert-sub');
-  if (certTitle) {
-    certTitle.textContent = passed ? '离线零外联审计通过' : '发现潜在外联异常项';
-  }
-  if (certSub) {
-    certSub.textContent = passed
-      ? '纯标准库 stdio 通信 · 无监听端口 · 物理 CSP 阻断外联'
-      : '请展开下方原始审计 JSON 检查具体违规位置';
-  }
-
-  const pyCount = document.getElementById('cert-py-count');
-  if (pyCount) pyCount.textContent = `${privacy.pythonFilesScanned ?? 0} 个`;
-
-  const violEl = document.getElementById('cert-violations');
-  if (violEl) violEl.textContent = String(violations);
-
-  const sizeEl = document.getElementById('cert-panel-size');
-  if (sizeEl) sizeEl.textContent = formatBytes(privacy.panelHtmlBytes);
-
-  const cspEl = document.getElementById('cert-csp-text');
-  if (cspEl && privacy.cspPolicy) cspEl.textContent = privacy.cspPolicy;
-
-  const detailEl = document.getElementById('privacy-detail');
-  if (detailEl) detailEl.textContent = JSON.stringify(privacy, null, 2);
-}
+  },
+  onExportHandoff: (rawId) => exportSessionHandoff(rawId),
+  onUnlock: (rawId) =>
+    callServer('pilot_reset_session', {
+      action: 'unlock_sessions',
+      conversationId: rawId,
+    }),
+  onSwitchTab: switchTab,
+  onClearSession: (rawId) =>
+    callServer('pilot_reset_session', {
+      action: 'clear_session',
+      conversationId: rawId,
+    }),
+};
 
 function renderDashboard(data, { showActionToast = true } = {}) {
   if (!data || !data.config) return;
@@ -764,8 +155,9 @@ function renderDashboard(data, { showActionToast = true } = {}) {
 
   const allowlist = cfg.sensitivePathAllowlist || [];
   const denylist = cfg.sensitivePathPatterns || [];
-  renderTagList('allowlist-tags', allowlist, 'sensitivePathAllowlist');
-  renderTagList('denylist-tags', denylist, 'sensitivePathPatterns');
+  const onRemove = (configKey, item) => updateListRule(configKey, 'remove', item);
+  renderTagList('allowlist-tags', allowlist, 'sensitivePathAllowlist', { onRemove });
+  renderTagList('denylist-tags', denylist, 'sensitivePathPatterns', { onRemove });
 
   const rulesMeta = document.getElementById('rules-count-meta');
   if (rulesMeta) {
@@ -797,115 +189,13 @@ function renderDashboard(data, { showActionToast = true } = {}) {
     learnBanner.dataset.convId = showLearn ? String(activeSess.conversationId || '') : '';
   }
 
-  renderSessions(data.sessions || [], data.activeConversationId || null);
-  renderAuditLogs(data.auditLogs || []);
+  renderSessions(data.sessions || [], data.activeConversationId || null, sessionViewCtx);
+  renderAuditLogs(data.auditLogs || [], currentAuditFilter);
   renderPrivacy(data.privacy);
 
   if (showActionToast && actionResult) {
     showToast(actionResult);
   }
-}
-
-function renderModelRoutingControl(cfg, desktopStatus) {
-  const rawMode = cfg?.modelRoutingMode || 'off';
-  const meta = MODEL_ROUTING_MODE_META[rawMode] || MODEL_ROUTING_MODE_META.off;
-  syncSegmentValue('cfg-modelRoutingMode', rawMode === 'desktop_draft' ? '' : rawMode);
-  const tagEl = document.getElementById('tag-modelRoutingMode');
-  if (tagEl) tagEl.textContent = meta.tag;
-  const descEl = document.getElementById('desc-modelRoutingMode');
-  if (descEl) descEl.textContent = meta.desc;
-
-  const isMac = desktopStatus ? Boolean(desktopStatus.supported) : true;
-  const desktopBtn = document.querySelector('#cfg-modelRoutingMode button[data-value="desktop_auto"]');
-  if (desktopBtn) {
-    desktopBtn.title = isMac
-      ? 'macOS 桌面端自动切换主模型与思考力度'
-      : '仅支持 macOS 桌面端（当前平台不可用）';
-  }
-
-  const bar = document.getElementById('desktop-status-bar');
-  if (!bar) return;
-  const showDesktopBar = rawMode === 'desktop_auto' || rawMode === 'desktop_draft';
-  bar.classList.toggle('hidden', !showDesktopBar);
-  if (!showDesktopBar) return;
-
-  if (desktopStatus && !desktopStatus.supported) {
-    bar.textContent = `当前平台 (${desktopStatus.platform || '非 macOS'}) 不支持桌面 UI 自动切换，建议改用「按需升档」或「仅子 Agent」。`;
-    return;
-  }
-  const parts = [];
-  parts.push(desktopStatus?.driverInstalled ? 'CuaDriver 已就绪' : '未检测到 CuaDriver.app');
-  if (desktopStatus?.accessibilityTrusted === true) {
-    parts.push('辅助功能已授权');
-  } else if (desktopStatus?.accessibilityTrusted === false) {
-    parts.push('待授辅助功能权限');
-  } else {
-    parts.push('权限待首次运行确认');
-  }
-  if (desktopStatus?.lastSubmitStatus) {
-    const ms = typeof desktopStatus.lastSubmitMs === 'number' ? ` (${desktopStatus.lastSubmitMs}ms)` : '';
-    parts.push(`最近提交：${desktopStatus.lastSubmitStatus}${ms}`);
-  } else if (desktopStatus?.lastPreselectStatus) {
-    const ms = typeof desktopStatus.lastPreselectMs === 'number' ? ` (${desktopStatus.lastPreselectMs}ms)` : '';
-    parts.push(`最近预选：${desktopStatus.lastPreselectStatus}${ms}`);
-  }
-  bar.textContent = `macOS 选型状态 · ${parts.join(' · ')}`;
-}
-
-function renderTaskNavigatorResult(advice) {
-  currentNavAdvice = advice || null;
-  const box = document.getElementById('nav-result');
-  const statusEl = document.getElementById('nav-status');
-  if (!box) return;
-  if (!advice) {
-    box.classList.add('hidden');
-    return;
-  }
-  if (statusEl) statusEl.textContent = '';
-  const cmdEl = document.getElementById('nav-cmd-badge');
-  if (cmdEl) cmdEl.textContent = advice.commandLabel || '直接发送（无需斜杠命令）';
-  const modelEl = document.getElementById('nav-model-badge');
-  if (modelEl) {
-    const modelText =
-      advice.model === '保持当前' ? '保持当前模型' : `${advice.model} · ${advice.effort || ''}`;
-    modelEl.textContent = modelText.replace(/\s*·\s*$/, '');
-  }
-  const autoEl = document.getElementById('nav-auto-badge');
-  if (autoEl) {
-    if (advice.model && advice.model !== '保持当前') {
-      autoEl.classList.remove('hidden');
-      autoEl.className = `pill-badge ${advice.autoHandled ? 'pill-ok' : ''}`;
-      autoEl.textContent = advice.autoHandled ? '当前模式自动切换' : '建议手选档位';
-    } else {
-      autoEl.classList.add('hidden');
-    }
-  }
-  const reasonEl = document.getElementById('nav-reason');
-  if (reasonEl) reasonEl.textContent = advice.reason || '';
-  const actionEl = document.getElementById('nav-action');
-  if (actionEl) {
-    const alt = advice.altCommand ? `（备选命令：${advice.altCommand}）` : '';
-    actionEl.textContent = `${advice.action || ''}${alt}`;
-  }
-  const tipsEl = document.getElementById('nav-tips');
-  if (tipsEl) {
-    const tips = [
-      ...(advice.warning ? [advice.warning] : []),
-      ...(Array.isArray(advice.sessionTips) ? advice.sessionTips : []),
-    ];
-    tipsEl.classList.toggle('hidden', tips.length === 0);
-    tipsEl.textContent = tips.join(' ｜ ');
-  }
-  const copyPrefixedBtn = document.getElementById('nav-copy-prefixed');
-  if (copyPrefixedBtn) {
-    copyPrefixedBtn.textContent = advice.command ? `复制 ${advice.command} + 任务` : '复制任务文本';
-  }
-  const copyCmdBtn = document.getElementById('nav-copy-cmd');
-  if (copyCmdBtn) {
-    copyCmdBtn.classList.toggle('hidden', !advice.command);
-    if (advice.command) copyCmdBtn.textContent = `仅复制 ${advice.command}`;
-  }
-  box.classList.remove('hidden');
 }
 
 async function analyzeTaskNavigation() {
@@ -914,7 +204,7 @@ async function analyzeTaskNavigation() {
   const btn = document.getElementById('nav-analyze-btn');
   const draft = (input?.value || '').trim();
   if (!draft) {
-    renderTaskNavigatorResult(null);
+    setTaskNavigatorResult(null);
     if (statusEl) statusEl.textContent = '请先输入准备发送的任务描述。';
     return;
   }
@@ -929,14 +219,14 @@ async function analyzeTaskNavigation() {
     const res = await app.callServerTool({ name: 'pilot_advise_task', arguments: args });
     if (seq !== navReqSeq) return;
     if (res?.isError || !res?.structuredContent) {
-      renderTaskNavigatorResult(null);
+      setTaskNavigatorResult(null);
       if (statusEl) statusEl.textContent = res?.content?.[0]?.text || '分析失败，请精简文本后重试。';
       return;
     }
-    renderTaskNavigatorResult(res.structuredContent);
+    setTaskNavigatorResult(res.structuredContent);
   } catch (err) {
     if (seq === navReqSeq) {
-      renderTaskNavigatorResult(null);
+      setTaskNavigatorResult(null);
       if (statusEl) statusEl.textContent = `分析失败: ${err?.message || err}`;
     }
   } finally {
@@ -966,11 +256,10 @@ async function callServer(name, args = {}, { expectedConfigSeq = null } = {}) {
           !res.structuredContent.passed
         );
       } else {
-        // Only app-initiated refreshes may retain this view's opening result.
-        // A new ontoolresult always replaces the view, even without a root.
+        // 仅应用内主动刷新才保留打开时绑定的主会话上下文；新的 ontoolresult 一律整页覆盖
         const data = res.structuredContent;
         const { activeConversationId: id, panelBinding, sessions } = currentDashboard || {};
-        const turn = rows => rows?.find(s => s.conversationId === id)?.sessionAdvice?.turnKey;
+        const turn = (rows) => rows?.find((s) => s.conversationId === id)?.sessionAdvice?.turnKey;
         if (panelBinding && id && !data.activeConversationId && turn(sessions) && turn(sessions) === turn(data.sessions)) {
           renderDashboard({ ...data, activeConversationId: id, panelBinding });
         } else {
@@ -1060,46 +349,6 @@ async function commitNumericField(inputEl, configKey, min, max) {
   await updateConfig({ [configKey]: parsed });
 }
 
-function formatCompactTokens(num) {
-  const n = Number(num) || 0;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n);
-}
-
-function renderWeeklyAudit(payload) {
-  const report = payload?.report;
-  const markdown = payload?.markdown || '';
-  if (!report || !report.summary) return;
-  currentWeeklyAuditMarkdown = markdown;
-  const s = report.summary;
-
-  document.getElementById('weekly-audit-kpis')?.classList.remove('hidden');
-  document.getElementById('weekly-audit-drawer')?.classList.remove('hidden');
-  document.getElementById('btn-copy-weekly-audit')?.classList.remove('hidden');
-
-  const cacheEl = document.getElementById('wa-cache-rate');
-  if (cacheEl) cacheEl.textContent = `${s.overallCacheHitRatePct ?? 0}%`;
-  const baseEl = document.getElementById('wa-baseline');
-  if (baseEl) baseEl.textContent = formatCompactTokens(s.avgFirstTurnBaselineTokens);
-  const xhighEl = document.getElementById('wa-xhigh-share');
-  if (xhighEl) xhighEl.textContent = `${s.xhighCallSharePct ?? 0}%`;
-  const sfEl = document.getElementById('wa-switches-fails');
-  if (sfEl) sfEl.textContent = `${s.midSessionModelSwitches ?? 0} / ${s.failedCommandEvents ?? 0}`;
-
-  const hintEl = document.getElementById('weekly-audit-hint');
-  if (hintEl) {
-    if (report.scanErrors?.length) {
-      hintEl.textContent = `已统计 ${s.activeSessions ?? 0} 个会话（部分日志目录受限，可在终端运行 pilot_cli.py --weekly-audit 查看全量）。`;
-    } else {
-      hintEl.textContent = `近 ${report.window?.days ?? 7} 天共扫描 ${s.activeSessions ?? 0} 个会话（${s.mainSessions ?? 0} 主 / ${s.subagentSessions ?? 0} 子），${s.totalPlannerCalls ?? 0} 次调用。`;
-    }
-  }
-
-  const mdEl = document.getElementById('weekly-audit-markdown');
-  if (mdEl) mdEl.textContent = markdown;
-}
-
 async function runWeeklyAudit(triggerBtn) {
   triggerBtn?.classList.add('busy');
   try {
@@ -1110,7 +359,8 @@ async function runWeeklyAudit(triggerBtn) {
       return;
     }
     if (res?.structuredContent) {
-      renderWeeklyAudit(res.structuredContent);
+      const markdown = renderWeeklyAudit(res.structuredContent);
+      if (markdown !== null) currentWeeklyAuditMarkdown = markdown;
       showToast('本地离线会话体检完成，可复制周报用于 /learn 复盘');
     }
   } catch (err) {
@@ -1373,7 +623,7 @@ function bindEvents() {
     const hasVal = Boolean(navInput.value.trim());
     navClearBtn?.classList.toggle('hidden', !hasVal);
     if (!hasVal) {
-      renderTaskNavigatorResult(null);
+      setTaskNavigatorResult(null);
       const statusEl = document.getElementById('nav-status');
       if (statusEl) statusEl.textContent = '';
     }
@@ -1388,7 +638,7 @@ function bindEvents() {
   navClearBtn?.addEventListener('click', () => {
     if (navInput) navInput.value = '';
     navClearBtn.classList.add('hidden');
-    renderTaskNavigatorResult(null);
+    setTaskNavigatorResult(null);
     const statusEl = document.getElementById('nav-status');
     if (statusEl) statusEl.textContent = '';
   });
@@ -1462,7 +712,7 @@ function bindEvents() {
     document.querySelectorAll('#audit-filter-bar .filter-pill').forEach((p) => {
       p.classList.toggle('active', p === pill);
     });
-    if (currentDashboard) renderAuditLogs(currentDashboard.auditLogs || []);
+    if (currentDashboard) renderAuditLogs(currentDashboard.auditLogs || [], currentAuditFilter);
   });
 
   // Hook 口头指令：强制复制剪贴板，防连点叠加文案
