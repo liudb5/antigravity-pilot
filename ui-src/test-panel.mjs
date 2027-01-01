@@ -211,6 +211,18 @@ update_session("checkout-revision-28", lambda s: (s.__setitem__("learnSuggested"
   assert.ok(await view.locator('#report-box').isHidden());
   recordCase('interaction:report-export-and-session-switch');
   await view.locator('[data-tab=guard]').click();
+  const redactInput = view.locator('#cfg-outputRedactionGuard');
+  const redactToggle = view.locator('label[for="cfg-outputRedactionGuard"]');
+  assert.equal(await redactInput.isChecked(), true);
+  await redactToggle.click();
+  await view.locator('#toast-bar').filter({hasText:'输出凭据脱敏'}).waitFor();
+  assert.equal(await redactInput.isChecked(), false);
+  assert.equal((await rpc('tools/call', {name:'pilot_get_dashboard', arguments:{}})).result.structuredContent.config.outputRedactionGuard, false);
+  await redactToggle.click();
+  await view.locator('#toast-bar').filter({hasText:'输出凭据脱敏'}).waitFor();
+  assert.equal(await redactInput.isChecked(), true);
+  assert.equal((await rpc('tools/call', {name:'pilot_get_dashboard', arguments:{}})).result.structuredContent.config.outputRedactionGuard, true);
+  recordCase('interaction:toggle-output-redaction-guard');
   await view.locator('#cfg-requiredChecks').fill('npm test\nnpm run lint');
   await view.locator('#btn-save-required').click();
   await view.locator('#toast-bar').filter({hasText:'已更新必需检查'}).waitFor();

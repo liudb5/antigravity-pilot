@@ -157,3 +157,125 @@ def public_config(config: dict) -> dict:
     visible = {k: v for k, v in config.items() if not k.startswith("_")}
     return {**visible, "deliveryTestCmd": redact(config.get("deliveryTestCmd", "")),
             "requiredChecks": [redact(v) for v in config.get("requiredChecks", [])]}
+
+
+# 高置信工具输出凭据脱敏规则（懒编译，严格保留换行、退出码与常规日志/URL，零误伤普通 key=val）
+_OUTPUT_REDACTION_PATTERNS: dict[str, re.Pattern[str]] | None = None
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"(?i)^(?:<[^>]+>|\$\{[^}]+\}|\$[A-Za-z_]\w*|\*{3,}|x{4,}|0{8,}|123456\d*"
+    r"|(?:your|my|test|mock|fake|dummy|sample|example|placeholder|changeme|replace[_-]?me|redacted|todo|tbd|none|null|true|false|undefined)[A-Za-z0-9_.-]*)$"
+)
+
+
+def _get_output_redaction_patterns() -> dict[str, re.Pattern[str]]:
+    global _OUTPUT_REDACTION_PATTERNS
+    if _OUTPUT_REDACTION_PATTERNS is None:
+        _OUTPUT_REDACTION_PATTERNS = {
+            "private_key": re.compile(
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            ),
+            "provider_token": re.compile(
+                r"(?<![A-Za-z0-9_/-])(?:"
+                r"sk-ant-[A-Za-z0-9_-]{20,}"
+                r"|sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}"
+                r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
+                r"|gh[pousr]_[A-Za-z0-9]{20,}"
+                r"|github_pat_[A-Za-z0-9_]{20,}"
+                r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+                r"|AIza[0-9A-Za-z_-]{35}"
+                r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+                r"|(?:hf|npm)_[A-Za-z0-9]{20,}"
+                r"|pypi-[A-Za-z0-9_-]{24,}"
+                r")(?![A-Za-z0-9_-])"
+            ),
+            "jwt": re.compile(
+                r"(?<![A-Za-z0-9_.-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_.-])"
+            ),
+            "auth_header": re.compile(
+                r"(?i)(\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{12,})"
+            ),
+            "dsn_password": re.compile(
+                r"(?i)(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@\"'`]+:)([^@\s/\"'`]{4,})(@)"
+            ),
+            "secret_env": re.compile(
+                r"(?m)^([ \t]*(?:export[ \t]+)?(?!(?:TEST|MOCK|FAKE|DUMMY|SAMPLE|EXAMPLE)_)"
+                r"[A-Z][A-Z0-9_]*?(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_KEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|SIGNING_KEY)[A-Z0-9_]*[ \t]*=[ \t]*)"
+                r"(\"[^\r\n\"]{8,}\"|'[^\r\n']{8,}'|[^\s#\"'`]{8,})"
+            ),
+        }
+    return _OUTPUT_REDACTION_PATTERNS
+
+
+def _is_placeholder_secret(raw_val: str) -> bool:
+    """过滤明显占位符、模板变量引用与掩码星号，避免对示例输出误报脱敏。"""
+    val = raw_val.strip().strip("\"'")
+    if not val or val.startswith("[REDACTED:") or "[已隐藏]" in val:
+        return True
+    if _PLACEHOLDER_VALUE_RE.fullmatch(val):
+        return True
+    if set(val) <= {"*", "•", "x", "X", "."}:
+        return True
+    return False
+
+
+def redact_tool_output(text: str) -> tuple[str, list[str]]:
+    """对工具多行输出执行高置信凭据脱敏，返回 (脱敏后文本, 命中类别有序去重列表)。
+
+    严格保留换行、退出码首行与常规代码/日志/URL；未命中任何高置信凭据时原样返回且类别列表为空。
+    """
+    if not isinstance(text, str) or len(text) < 16:
+        return (text if isinstance(text, str) else ""), []
+
+    patterns = _get_output_redaction_patterns()
+    out = text
+    hits: list[str] = []
+
+    for cat in ("private_key", "provider_token", "jwt"):
+        pat = patterns[cat]
+        if pat.search(out):
+            out = pat.sub(f"[REDACTED:{cat}]", out)
+            hits.append(cat)
+
+    auth_hit = False
+
+    def _sub_auth(m: re.Match[str]) -> str:
+        nonlocal auth_hit
+        if _is_placeholder_secret(m.group(2)):
+            return m.group(0)
+        auth_hit = True
+        return f"{m.group(1)}[REDACTED:auth_header]"
+
+    out = patterns["auth_header"].sub(_sub_auth, out)
+    if auth_hit:
+        hits.append("auth_header")
+
+    dsn_hit = False
+
+    def _sub_dsn(m: re.Match[str]) -> str:
+        nonlocal dsn_hit
+        if _is_placeholder_secret(m.group(2)):
+            return m.group(0)
+        dsn_hit = True
+        return f"{m.group(1)}[REDACTED:dsn_password]{m.group(3)}"
+
+    out = patterns["dsn_password"].sub(_sub_dsn, out)
+    if dsn_hit:
+        hits.append("dsn_password")
+
+    env_hit = False
+
+    def _sub_env(m: re.Match[str]) -> str:
+        nonlocal env_hit
+        raw_val = m.group(2)
+        if _is_placeholder_secret(raw_val):
+            return m.group(0)
+        env_hit = True
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+            return f"{m.group(1)}{raw_val[0]}[REDACTED:secret_env]{raw_val[-1]}"
+        return f"{m.group(1)}[REDACTED:secret_env]"
+
+    out = patterns["secret_env"].sub(_sub_env, out)
+    if env_hit:
+        hits.append("secret_env")
+
+    return out, hits

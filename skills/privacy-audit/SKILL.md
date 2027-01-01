@@ -23,5 +23,6 @@ description: 零外联与敏感凭据防泄露本地自检手册。当用户要�
 - **护栏配置自保护**：写文件工具修改 `hooks.json`、`mcp_config.json`、`.agents/agy-pilot.json` 或 `agy-pilot/config.json` 时强制触发确认（`ask`），防止新版 Auto 模式下无意自篡改。
 - **默认弹窗/拦截的外传命令**：`curl`/`wget`/`nc`/`ncat`/`scp`/`rsync`/`sftp` 或内联脚本向非本机（非 `localhost` / `127.0.0.1` / `::1`）上传数据的命令。
 - **环境变量整体输出强制确认**：`env`、`printenv`、`export -p`、`/proc/self/environ`、`print(os.environ)`、`console.log(process.env)` 等命令需确认后执行。
+- **命令输出侧兜底脱敏（`outputRedactionGuard`）**：默认开启（仅全局可关闭），在 `PostToolUse` 经 `overwriteResult` 遮蔽 `run_command` 输出中的私钥块、平台 API 令牌、完整 JWT、认证头、带密码 DSN 与非占位敏感环境变量，保留换行与退出码且仅落盘脱敏类别审计。
 - **能力边界**：终端检测为启发式匹配，防的是模型误操作而非蓄意对抗；真正的安全边界仍是宿主沙箱与审批。
 - **团队自定义白名单**：若某个开发测试文件需要临时读取，可在右侧控制面板添加路径白名单，或在项目根目录 `.agents/agy-pilot.json` 中配置 `sensitivePathAllowlist`（工作区白名单仅允许精确相对路径并自动绑定至当前工作区，禁止通配符或家目录凭据放行）。

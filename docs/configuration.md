@@ -174,9 +174,9 @@ python3 scripts/pilot_cli.py --set deliveryTestGate=true
 
 ## 隐私和数据生命周期
 
-`privacyGuardMode` 默认 `deny`。`outboundNetworkGuard`、`dangerousCommandGuard` 默认 `force_ask`。三项均可设置为 `deny`、`force_ask` 或 `off`。`sensitivePathPatterns` 内置常见凭据路径，`sensitivePathAllowlist` 默认为空。模板文件如 `.env.example` 可正常使用。请保持宿主审批开启。
+`privacyGuardMode` 默认 `deny`。`outboundNetworkGuard`、`dangerousCommandGuard` 默认 `force_ask`。三项均可设置为 `deny`、`force_ask` 或 `off`。`outputRedactionGuard` 默认 `true`，在 `PostToolUse` 通过 `overwriteResult` 自动脱敏 `run_command` 输出中的高置信私钥块、平台 API 令牌、完整 JWT、认证头、带密码 DSN 及非占位敏感环境变量赋值（保留换行与退出码首行）。`sensitivePathPatterns` 内置常见凭据路径，`sensitivePathAllowlist` 默认为空。模板文件如 `.env.example` 可正常使用。请保持宿主审批开启。
 
-项目配置无法修改上述三项护栏模式、全局敏感路径模式或审计保留时间，也无法放宽已开启的计划审批、交付门禁与更严格的熔断模式。项目白名单只接受受限的仓库内具体相对路径。对不熟悉的仓库，请在运行前审查其检查配置及脚本内容。
+项目配置无法修改上述安全护栏开关（含 `outputRedactionGuard`）、全局敏感路径模式或审计保留时间，也无法放宽已开启的计划审批、交付门禁与更严格的熔断模式。项目白名单只接受受限的仓库内具体相对路径。对不熟悉的仓库，请在运行前审查其检查配置及脚本内容。
 
 路径展示与交付验收分别处理。普通源码如 `tokenizer.dart` 可以展示。凭据备份和环境文件如 `server.pem.bak`、`.npmrc.backup`、`prod.env.local` 会隐藏路径，编辑事实继续计入源码版本。读取旧记录时也会应用当前的路径过滤规则，单纯查看不会改写历史文件。
 

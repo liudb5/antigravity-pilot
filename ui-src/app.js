@@ -57,6 +57,7 @@ const ACTION_META = {
   deny: { label: '硬拦截', cls: 'pill-danger', group: 'block' },
   force_ask: { label: '强制确认', cls: 'pill-warn', group: 'block' },
   ask: { label: '边界确认', cls: 'pill-warn', group: 'block' },
+  redact_output: { label: '输出脱敏', cls: 'pill-warn', group: 'block' },
   continue: { label: '自动重试', cls: 'pill-ok', group: 'retry' },
   circuit_breaker: { label: '熔断触发', cls: 'pill-danger', group: 'breaker' },
   breaker_unlocked: { label: '弹窗解锁', cls: 'pill-ok', group: 'breaker' },
@@ -742,6 +743,7 @@ function renderDashboard(data, { showActionToast = true } = {}) {
     ['deliveryTestGate', false],
     ['prePlanReview', false],
     ['postPlanBlindReview', false],
+    ['outputRedactionGuard', true],
   ]) {
     const el = document.getElementById(`cfg-${key}`);
     if (el) el.checked = defaultTrue ? cfg[key] !== false : Boolean(cfg[key]);
@@ -1257,6 +1259,10 @@ function bindEvents() {
     {
       key: 'postPlanBlindReview',
       toast: ['已关闭完工独立盲审', '已开启完工独立盲审（Plan-vs-Diff）'],
+    },
+    {
+      key: 'outputRedactionGuard',
+      toast: ['已关闭命令输出凭据脱敏', '已开启命令输出凭据脱敏'],
     },
     {
       key: 'nextPromptPredictions',

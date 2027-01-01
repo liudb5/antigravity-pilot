@@ -16,6 +16,7 @@ from hooks.config import DEFAULT_SENSITIVE_PATTERNS
 
 FILE_READ_TOOLS: frozenset[str] = frozenset({"read_file"})
 FILE_WRITE_TOOLS: frozenset[str] = frozenset({"edit_file", "write_file"})
+SUBAGENT_DEFINE_TOOLS: frozenset[str] = frozenset({"define_subagent"})
 SUBAGENT_DISPATCH_TOOLS: frozenset[str] = frozenset({"invoke_subagent", "run_workflow"})
 SWARM_DISPATCH_ACTIONS: frozenset[str] = frozenset({"add"})
 SWARM_DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset({"kill"})

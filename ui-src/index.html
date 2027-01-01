@@ -553,7 +553,7 @@
       <section class="panel-card">
         <div class="section-head">
           <span class="section-title">确定性安全守卫</span>
-          <span class="section-tag tag-safe">PreToolUse</span>
+          <span class="section-tag tag-safe">Pre / PostToolUse</span>
         </div>
 
         <div class="guard-list">
@@ -592,6 +592,20 @@
               <button class="seg-mini-btn" type="button" data-value="off">关</button>
             </div>
           </div>
+        </div>
+
+        <div class="divider"></div>
+        <div class="toggle-stack">
+          <label class="toggle-row" for="cfg-outputRedactionGuard">
+            <div class="toggle-copy">
+              <span class="toggle-title">命令输出凭据脱敏</span>
+              <span class="toggle-sub">PostToolUse 自动遮蔽终端输出中的私钥、API 令牌、JWT 与密码 DSN</span>
+            </div>
+            <span class="toggle-switch">
+              <input id="cfg-outputRedactionGuard" type="checkbox" checked />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
         </div>
       </section>
 

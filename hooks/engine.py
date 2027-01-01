@@ -76,6 +76,7 @@ results: Any = _LazyModule(_load_results)
 from hooks.guards import (  # noqa: E402
     FILE_READ_TOOLS,
     FILE_WRITE_TOOLS,
+    SUBAGENT_DEFINE_TOOLS,
     SUBAGENT_DISPATCH_TOOLS,
     check_command_sensitive_read,
     check_dangerous_command,
@@ -3795,6 +3796,20 @@ def _handle_pre_tool_use(
                 "[AGY Pilot Swarm 守卫] 当前处于只读或未批计划锁状态，swarm kill 会永久删除 worker 及其独立工作区，请确认是否继续。",
             )
 
+    if not is_subagent and tool_name in SUBAGENT_DEFINE_TOOLS:
+        if overrides.get("noAgents"):
+            return decide("deny", "[AGY Pilot] 本轮用户已明确禁用多 Agent，禁止定义新的自定义子 Agent。")
+        if _effective_quota_saver(config, session):
+            def _bump_define_confirm(current: dict[str, Any]) -> bool:
+                _bump_runtime_metric(current, config, "quotaConfirmPrompts")
+                return True
+
+            update_session(conv_id, _bump_define_confirm, data_dir=data_dir)
+            return decide(
+                "ask",
+                "[AGY Pilot 省额保缓存] 当前已开启省额保缓存模式，定义并准备派发自定义子 Agent 将带来独立冷启动与额外消耗，请确认是否继续。",
+            )
+
     if not is_subagent and (tool_name in SUBAGENT_DISPATCH_TOOLS or (tool_name == "swarm" and is_swarm_dispatch(args))):
         if overrides.get("noAgents"):
             return decide("deny", "[AGY Pilot] 本轮用户已明确禁用多 Agent。")
@@ -4867,11 +4882,42 @@ def _call_event_key(
     return fingerprint(f"{step_int}:{tool_name}")
 
 
+def _maybe_redact_command_output(
+    payload: dict[str, Any],
+    config: dict[str, Any],
+    conv_id: str | None,
+    tool_name: str,
+    data_dir: Path,
+) -> dict[str, Any]:
+    """在 PostToolUse 对 run_command 输出执行高置信凭据兜底脱敏，命中时返回 overwriteResult 并记录脱敏类别。"""
+    if tool_name != "run_command" or config.get("outputRedactionGuard", True) is False:
+        return {}
+    raw_result = payload.get("result")
+    if not isinstance(raw_result, str) or len(raw_result) < 16:
+        return {}
+    from core.redaction import redact_tool_output  # noqa: PLC0415
+
+    redacted, categories = redact_tool_output(raw_result)
+    if not categories or redacted == raw_result:
+        return {}
+    append_audit(
+        "PostToolUse",
+        "redact_output",
+        f"[AGY Pilot 输出脱敏] 已脱敏 run_command 输出中的疑似凭据（类别：{', '.join(categories)}）",
+        conv_id,
+        tool_name,
+        data_dir,
+    )
+    return {"overwriteResult": redacted}
+
+
 def _handle_post_tool_use(
     payload: dict[str, Any], config: dict[str, Any], data_dir: Path
 ) -> dict[str, Any]:
-    """纯本地加锁更新会话源码修改、测试状态、反削弱断言审计与失败熔断计数（子 Agent 自动跳过）。"""
+    """纯本地加锁更新会话源码修改、测试状态、反削弱断言审计与失败熔断计数（子 Agent 跳过路由计数但保留输出脱敏）。"""
     conv_id = payload.get("conversationId")
+    tool_call = payload.get("toolCall") or {}
+    tool_name = normalize_tool_name(tool_call.get("name"))
     transcript_path = resolve_transcript_path(payload)
     _post_entry_hint: dict[str, Any] | None = (
         load_session(conv_id, data_dir=data_dir) if (conv_id and transcript_path is not None) else None
@@ -4889,9 +4935,7 @@ def _handle_post_tool_use(
     if not _skip_post_worker_probe and detect_subagent_or_swarm_worker(
         payload, tx_anchors=_post_entry_anchors
     ):
-        return {}
-    tool_call = payload.get("toolCall") or {}
-    tool_name = normalize_tool_name(tool_call.get("name"))
+        return _maybe_redact_command_output(payload, config, conv_id, tool_name, data_dir)
     tool_call_id = str(tool_call.get("id") or "").strip()
     args = tool_call.get("args") or {}
     cmd_text = extract_command_line(args) if tool_name == "run_command" else ""
@@ -6159,7 +6203,7 @@ def _handle_post_tool_use(
         )
     if breaker_triggered:
         _audit_breaker_trip("PostToolUse", config, conv_id, tool_name, data_dir)
-    return {}
+    return _maybe_redact_command_output(payload, config, conv_id, tool_name, data_dir)
 
 
 def _should_skip_repeated_unknown_gap(

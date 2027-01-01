@@ -446,6 +446,216 @@ class TestV13DeepGuards(unittest.TestCase):
         self.assertEqual((err, code), ("Command exited with code 1", 1))
         self.assertEqual(loads_spy.call_count, 1)
 
+    def test_redact_tool_output_precision_and_zero_false_positives(self) -> None:
+        """redact_tool_output 应精准脱敏六类高置信凭据并保留多行日志，对常规日志/URL/占位符零误伤。"""
+        from core.redaction import redact_tool_output  # noqa: PLC0415
+
+        # 拼接构造合成测试凭据，避免静态凭据扫描误报测试源码
+        fake_pem = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestbody12345\n-----END RSA " + "PRIVATE KEY-----"
+        fake_openai = "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWx"
+        fake_gh = "ghp_" + "1234567890abcdefghijKL"
+        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_jwt = "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        fake_bearer = "tok_live_bearer_secret_987654321"
+        fake_dsn_pw = "Sup3rS3cretPw"
+        fake_env_val = "prod_val_9876543210"
+
+        raw = "\n".join(
+            [
+                "Command exited with code 0.",
+                "status=ok retries=3",
+                "docs=https://antigravity.google/docs/hooks",
+                fake_pem,
+                f"openai={fake_openai}",
+                f"github={fake_gh}",
+                f"aws={fake_aws}",
+                f"token={fake_jwt}",
+                f"Authorization: Bearer {fake_bearer}",
+                f"db=postgresql://app:{fake_dsn_pw}@db.internal:5432/prod",
+                f'export SERVICE_API_KEY="{fake_env_val}"',
+                "TEST_API_KEY=not_real_test_secret_12345",
+                "APP_SECRET=<replace_me>",
+                "AUTH_TOKEN=${RUNTIME_TOKEN}",
+            ]
+        )
+        redacted, cats = redact_tool_output(raw)
+        self.assertEqual(
+            cats,
+            ["private_key", "provider_token", "jwt", "auth_header", "dsn_password", "secret_env"],
+        )
+        # 所有合成明文均被清除
+        for secret in (fake_pem, fake_openai, fake_gh, fake_aws, fake_jwt, fake_bearer, fake_dsn_pw, fake_env_val):
+            self.assertNotIn(secret, redacted)
+        # 多行结构、退出码首行、普通键值对、常规 URL 与测试/占位变量均完整保留
+        self.assertTrue(redacted.startswith("Command exited with code 0.\n"))
+        self.assertIn("status=ok retries=3", redacted)
+        self.assertIn("docs=https://antigravity.google/docs/hooks", redacted)
+        self.assertIn("[REDACTED:private_key]", redacted)
+        self.assertIn("openai=[REDACTED:provider_token]", redacted)
+        self.assertIn("Authorization: Bearer [REDACTED:auth_header]", redacted)
+        self.assertIn("db=postgresql://app:[REDACTED:dsn_password]@db.internal:5432/prod", redacted)
+        self.assertIn('export SERVICE_API_KEY="[REDACTED:secret_env]"', redacted)
+        self.assertIn("TEST_API_KEY=not_real_test_secret_12345", redacted)
+        self.assertIn("APP_SECRET=<replace_me>", redacted)
+        self.assertIn("AUTH_TOKEN=${RUNTIME_TOKEN}", redacted)
+
+        # 普通测试输出零误伤
+        benign = "Command exited with code 0.\n\nRan 42 tests in 1.2s\nOK\nhttps://example.com/path?a=1\n"
+        out_benign, cats_benign = redact_tool_output(benign)
+        self.assertEqual(out_benign, benign)
+        self.assertEqual(cats_benign, [])
+
+    def test_post_tool_use_overwrite_result_and_workspace_lock(self) -> None:
+        """PostToolUse 仅对 run_command 输出脱敏并写无明文审计；子 Agent 同样生效；工作区覆盖不可关闭该开关。"""
+        from hooks.config import load_config  # noqa: PLC0415
+
+        ws = self.root / "ws-redact"
+        (ws / ".agents").mkdir(parents=True, exist_ok=True)
+        # 工作区试图关闭 outputRedactionGuard 必须被忽略
+        (ws / ".agents" / "agy-pilot.json").write_text(
+            json.dumps({"outputRedactionGuard": False}), encoding="utf-8"
+        )
+        cfg = load_config(data_dir=self.data_dir, workspace_paths=[str(ws)])
+        self.assertTrue(cfg["outputRedactionGuard"])
+
+        fake_tok = "ghp_" + "ZxCvBnMaSdFgHjKlQwErTy"
+        conv = "c-redact-main"
+        # 先把会话标记为源码脏，验证脱敏不影响测试通过状态对账
+        process_hook_event(
+            {"hookEventName": "PostToolUse", "conversationId": conv, "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "app.py")}}},
+            data_dir=self.data_dir,
+        )
+        raw_out = f"Command exited with code 0.\n\nCommand output:\nRan 1 test\nOK\nleaked={fake_tok}\n"
+        resp = process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "workspacePaths": [str(ws)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                "result": raw_out,
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertIn("overwriteResult", resp)
+        self.assertNotIn(fake_tok, resp["overwriteResult"])
+        self.assertIn("[REDACTED:provider_token]", resp["overwriteResult"])
+        # 对账应已正常记录测试通过并清除脏标记
+        sess_after = load_session(conv, data_dir=self.data_dir)
+        self.assertIs(sess_after.get("lastTestPassed"), True)
+        self.assertIs(sess_after.get("dirtySinceLastTest"), False)
+        # 审计文件必须存在 redact_output 且不包含明文凭据
+        audit_text = (self.data_dir / "audit.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"action": "redact_output"', audit_text)
+        self.assertIn("provider_token", audit_text)
+        self.assertNotIn(fake_tok, audit_text)
+
+        # 子 Agent 的 run_command 输出同样必须触发脱敏
+        sub_resp = process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "c-redact-sub",
+                "rootConversationId": conv,
+                "workspacePaths": [str(ws)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "printenv"}},
+                "result": f"Command exited with code 0.\n\nPROD_SECRET_TOKEN={fake_tok}\n",
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertIn("overwriteResult", sub_resp)
+        self.assertNotIn(fake_tok, sub_resp["overwriteResult"])
+
+        # 非 run_command 工具不走 overwriteResult
+        edit_resp = process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "workspacePaths": [str(ws)],
+                "toolCall": {"name": "edit_file", "args": {"Path": str(ws / "app.py")}},
+                "result": f"edited line containing {fake_tok}",
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(edit_resp, {})
+
+        # 全局显式关闭 outputRedactionGuard 后不覆写结果
+        save_config({"outputRedactionGuard": False}, data_dir=self.data_dir)
+        disabled_resp = process_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "workspacePaths": [str(ws)],
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+                "result": raw_out,
+            },
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(disabled_resp, {})
+
+    def test_define_subagent_guard_in_pre_tool_use_and_hooks_matcher(self) -> None:
+        """hooks.json 匹配 define_subagent；noAgents 下 deny，省额模式下 ask 且不虚增派发计数，普通模式放行。"""
+        hooks_cfg = json.loads((Path(__file__).resolve().parent.parent / "hooks.json").read_text(encoding="utf-8"))
+        pre_matchers = [
+            entry.get("matcher", "")
+            for group in hooks_cfg.values()
+            if isinstance(group, dict)
+            for entry in group.get("PreToolUse", [])
+            if isinstance(entry, dict)
+        ]
+        self.assertTrue(any("define_subagent" in m for m in pre_matchers))
+
+        def _define_payload(conv_id: str, **extra: object) -> dict:
+            base = {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv_id,
+                "toolCall": {
+                    "name": "define_subagent",
+                    "args": {"Name": "custom-helper", "Description": "temp", "SystemPrompt": "help"},
+                },
+            }
+            base.update(extra)
+            return base
+
+        # 1. 普通未开启省额模式 -> allow
+        save_config({"quotaSaverMode": False, "routingMode": "auto"}, data_dir=self.data_dir)
+        conv_ok = "c-define-ok"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv_ok, "lastUserInput": "帮我看下脚本结构"},
+            data_dir=self.data_dir,
+        )
+        res_allow = process_hook_event(_define_payload(conv_ok), data_dir=self.data_dir)
+        self.assertEqual(res_allow.get("decision"), "allow")
+
+        # 2. 用户明确禁多 Agent (noAgents) -> deny
+        conv_no = "c-define-no-agents"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv_no, "lastUserInput": "不要使用子 Agent，直接帮我处理"},
+            data_dir=self.data_dir,
+        )
+        res_deny = process_hook_event(_define_payload(conv_no), data_dir=self.data_dir)
+        self.assertEqual(res_deny.get("decision"), "deny")
+        self.assertIn("禁用多 Agent", res_deny.get("reason", ""))
+
+        # 3. 省额保缓存模式 -> ask，递增 quotaConfirmPrompts 且不增加 turnSubagentCount
+        save_config({"quotaSaverMode": True, "routingMode": "auto", "metricsEnabled": True}, data_dir=self.data_dir)
+        conv_quota = "c-define-quota"
+        process_hook_event(
+            {"hookEventName": "PreInvocation", "conversationId": conv_quota, "lastUserInput": "重构配置加载"},
+            data_dir=self.data_dir,
+        )
+        res_ask = process_hook_event(_define_payload(conv_quota), data_dir=self.data_dir)
+        self.assertEqual(res_ask.get("decision"), "ask")
+        self.assertIn("省额保缓存", res_ask.get("reason", ""))
+        sess_quota = load_session(conv_quota, data_dir=self.data_dir)
+        self.assertEqual(sess_quota.get("turnSubagentCount", 0), 0)
+        self.assertGreaterEqual((sess_quota.get("runtimeMetrics") or {}).get("quotaConfirmPrompts", 0), 1)
+
+        # 4. 子 Agent 自身不触发主会话 define_subagent 路由确认（跳过主会话门禁）
+        res_sub = process_hook_event(
+            _define_payload("c-define-sub", rootConversationId=conv_quota),
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(res_sub.get("decision"), "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

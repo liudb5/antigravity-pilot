@@ -145,6 +145,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "circuitBreakerThreshold": 3,
     "circuitBreakerMode": "force_ask",
     "privacyGuardMode": "deny",
+    "outputRedactionGuard": True,
     "outboundNetworkGuard": "force_ask",
     "dangerousCommandGuard": "force_ask",
     "sensitivePathPatterns": list(DEFAULT_SENSITIVE_PATTERNS),
@@ -284,6 +285,7 @@ _BOOL_FIELDS: frozenset[str] = frozenset(
         "preferBuiltinSubagents",
         "prePlanReview",
         "postPlanBlindReview",
+        "outputRedactionGuard",
         "metricsEnabled",
     }
 )
