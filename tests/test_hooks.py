@@ -4576,6 +4576,17 @@ class TestStage0HookAlignment(unittest.TestCase):
             self.assertIsNotNone(res_unset)
             self.assertIsNotNone(res_empty)
 
+            # Windows 缺失 HOME/USERPROFILE 时 Path.expanduser 抛 RuntimeError，必须安全降级并保持敏感尾段拦截
+            guards._EXPANDED_PATTERN_CACHE.clear()
+            with mock.patch.object(Path, "expanduser", side_effect=RuntimeError("Could not determine home directory.")):
+                self.assertEqual(guards._expand_norm("~/.ssh/"), "~/.ssh/")
+                self.assertTrue(
+                    guards.is_sensitive_path(
+                        r"C:\Users\alice\.ssh\id_rsa",
+                        {"sensitivePathPatterns": ["~/.ssh/"]},
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

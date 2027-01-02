@@ -16,6 +16,8 @@ from hooks.transcript_tail import (
     FALLBACK_TAIL_READ_BYTES,
     NOT_EXECUTED_STATUSES,
     TAIL_READ_BYTES,
+    _evaluate_integrity_from_stat,
+    _probe_official_transcript_stat,
     has_failure_after_step,
     inspect_call_in_transcript,
     inspect_step_results_window,
@@ -5923,24 +5925,40 @@ def _reconcile_settled_conflicts(
     settled_passed: dict[str, dict[str, Any]],
     *,
     allow_fallback_tail: bool,
-    tail_cache: dict[int, tuple[str, bool] | None],
+    tail_cache: dict[Any, Any],
     update_failures: bool,
 ) -> bool:
     """核查已直接结算为 passed 的调用是否在延迟落盘日志中出现取消或明确失败终态，命中时立即撤销或改判失败。"""
     if not settled_passed:
         return False
+    # 顶部仅执行单次安全探针，纯内存逐条校验各记录独立 txPos，彻底避免 128 条循环触发数百次 realpath()
+    probed_stat, _ = _probe_official_transcript_stat(path)
+    if probed_stat is None:
+        return False
+
+    def _is_tx_pos_trusted(raw_tx_pos: Any, limit: int) -> bool:
+        tx_pos = raw_tx_pos if isinstance(raw_tx_pos, dict) else {}
+        integ = _evaluate_integrity_from_stat(
+            probed_stat,
+            prev_dev=tx_pos.get("fileDev") if type(tx_pos.get("fileDev")) is int else None,
+            prev_ino=tx_pos.get("fileIno") if type(tx_pos.get("fileIno")) is int else None,
+            prev_size=tx_pos.get("fileSize") if type(tx_pos.get("fileSize")) is int else None,
+            prev_offset=tx_pos.get("offset") if type(tx_pos.get("offset")) is int else None,
+            max_bytes=limit,
+        )
+        reason = str(integ.get("reason") or "")
+        return not (
+            integ.get("replaced") is True
+            or integ.get("gap") is True
+            or reason in _UNTRUSTED_TX_REASONS
+        )
+
     # 先按 256KiB 主窗逐项校验完整性；仅对未在主窗命中的剩余项在真实执行 1MiB 兜底读取时按兜底窗复核
     primary_trusted: dict[str, dict[str, Any]] = {}
     for ekey, meta in settled_passed.items():
         if not isinstance(meta, dict):
             continue
-        _, _sc_untrusted, _ = _check_tx_pos_integrity(
-            path,
-            meta.get("txPos"),
-            used_fallback=False,
-            base_max_bytes=TAIL_READ_BYTES,
-        )
-        if not _sc_untrusted:
+        if _is_tx_pos_trusted(meta.get("txPos"), TAIL_READ_BYTES):
             primary_trusted[ekey] = meta
     conflicts: dict[str, tuple[str, int | None, int | None, bool]] = {}
     if primary_trusted:
@@ -5956,6 +5974,7 @@ def _reconcile_settled_conflicts(
                     prev_ino=_ptp.get("fileIno") if type(_ptp.get("fileIno")) is int else None,
                     prev_size=_ptp.get("fileSize") if type(_ptp.get("fileSize")) is int else None,
                     prev_offset=_ptp.get("offset") if type(_ptp.get("offset")) is int else None,
+                    _prechecked_stat=probed_stat,
                 )
             )
     if allow_fallback_tail and len(conflicts) < len(settled_passed):
@@ -5963,13 +5982,7 @@ def _reconcile_settled_conflicts(
         for ekey, meta in settled_passed.items():
             if ekey in conflicts or not isinstance(meta, dict):
                 continue
-            _, _fb_untrusted, _ = _check_tx_pos_integrity(
-                path,
-                meta.get("txPos"),
-                used_fallback=True,
-                base_max_bytes=TAIL_READ_BYTES,
-            )
-            if not _fb_untrusted:
+            if _is_tx_pos_trusted(meta.get("txPos"), FALLBACK_TAIL_READ_BYTES):
                 fb_trusted[ekey] = meta
         if fb_trusted:
             for _fk, _fm in fb_trusted.items():
@@ -5984,6 +5997,7 @@ def _reconcile_settled_conflicts(
                         prev_ino=_ftp.get("fileIno") if type(_ftp.get("fileIno")) is int else None,
                         prev_size=_ftp.get("fileSize") if type(_ftp.get("fileSize")) is int else None,
                         prev_offset=_ftp.get("offset") if type(_ftp.get("offset")) is int else None,
+                        _prechecked_stat=probed_stat,
                     )
                 )
     if not conflicts:

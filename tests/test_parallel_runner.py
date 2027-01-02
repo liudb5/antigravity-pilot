@@ -137,6 +137,95 @@ class TestParallelTestRunnerAndLayer2Concurrency(unittest.TestCase):
                 parallel["arms"][arm_name]["deliveryStatusCounts"],
             )
 
+    def test_parallel_runner_buckets_huge_class_and_splits_holdout_class(self) -> None:
+        """超大类应按方法分桶执行，Holdout 重型类拆至单方法粒度，且总用例数严格守恒。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            methods_code = "\n".join(f"    def test_m{i}(self): self.assertEqual({i}, {i})" for i in range(6))
+            (tdir / "test_pr_bucket_mix.py").write_text(
+                "import unittest\n"
+                "class HugeClass(unittest.TestCase):\n"
+                f"{methods_code}\n"
+                "class DemoHoldoutEval(unittest.TestCase):\n"
+                "    def test_h1(self): self.assertTrue(True)\n"
+                "    def test_h2(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            summary = rtp.run_parallel_suite(
+                start_dir=tdir,
+                pattern="test_pr_bucket_*.py",
+                workers=2,
+                repo_root=ROOT,
+                split_test_count=2,
+                split_file_bytes=1024 * 1024,
+                class_bucket_threshold=4,
+            )
+            self.assertTrue(summary["passed"], summary)
+            self.assertEqual(summary["expectedTests"], 8)
+            self.assertEqual(summary["ranTests"], 8)
+            targets = {r["target"] for r in summary["results"]}
+            self.assertIn("test_pr_bucket_mix.DemoHoldoutEval.test_h1", targets)
+            self.assertIn("test_pr_bucket_mix.DemoHoldoutEval.test_h2", targets)
+            bucket_targets = [t for t in targets if t.startswith("test_pr_bucket_mix.HugeClass#")]
+            self.assertGreaterEqual(len(bucket_targets), 2)
+
+    def test_multi_anchor_trust_probes_once_and_rejects_any_invalid_anchor(self) -> None:
+        """is_trusted_transcript_against_anchors 面对多锚点仅执行 1 次 resolve，且任一失配锚点必拒收。"""
+        from hooks import transcript_tail as tt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "transcript.jsonl"
+            tp.write_text('{"step_index":0,"type":"USER_INPUT","content":"hi"}\n', encoding="utf-8")
+            st = tp.stat()
+            anchors = [
+                {"fileDev": st.st_dev, "fileIno": st.st_ino, "fileSize": st.st_size, "offset": 0}
+                for _ in range(64)
+            ]
+            with mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as spy_res:
+                self.assertTrue(tt.is_trusted_transcript_against_anchors(tp, anchors, require_window_coverage=True))
+            self.assertEqual(spy_res.call_count, 1)
+
+            bad_anchors = [*anchors[:-1], {**anchors[-1], "fileIno": st.st_ino + 999}]
+            self.assertFalse(tt.is_trusted_transcript_against_anchors(tp, bad_anchors, require_window_coverage=True))
+
+    def test_settled_conflict_tail_cache_parity_across_fail_cancel_alias_and_anon(self) -> None:
+        """lookup_settled_call_conflicts 复用 tail_cache 时仅建 1 次索引，且与无缓存结果逐位一致。"""
+        import json
+
+        from core.redaction import fingerprint
+        from hooks import transcript_tail as tt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "transcript.jsonl"
+            rows = [
+                {"step_index": 10, "type": "GENERIC", "status": "DONE", "tool_call_id": "c-ok", "content": "Command exited with code 0.\n"},
+                {"step_index": 11, "type": "GENERIC", "status": "DONE", "tool_call_id": "c-fail", "content": "Command exited with code 1.\n"},
+                {"step_index": 12, "type": "GENERIC", "status": "CANCELLED", "tool_call_id": "c-cancel", "content": "User cancelled"},
+                {"step_index": 13, "type": "GENERIC", "status": "DONE", "tool_call_id": "c-alias-a", "toolCallId": "c-alias-b", "content": "Command exited with code 2.\n"},
+                {"step_index": 14, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 1.\n"},
+            ]
+            tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            targets = {
+                fingerprint("c-ok"): {"step": 10, "ok": True},
+                fingerprint("c-fail"): {"step": 11, "ok": True},
+                fingerprint("c-cancel"): {"step": 12, "ok": True},
+                fingerprint("c-alias-a"): {"step": 13, "ok": True},
+                fingerprint("c-alias-b"): {"step": 13, "ok": True},
+                "anon-step-14": {"step": 14, "ok": True, "anon": True},
+            }
+            shared_cache: dict = {}
+            with mock.patch.object(tt, "_build_settled_conflict_index", wraps=tt._build_settled_conflict_index) as spy_idx:
+                for ek, meta in targets.items():
+                    got_cached = tt.lookup_settled_call_conflicts(tp, {ek: meta}, tail_cache=shared_cache)
+                    got_uncached = tt.lookup_settled_call_conflicts(tp, {ek: meta}, tail_cache=None)
+                    self.assertEqual(got_cached, got_uncached, f"缓存索引结果与无缓存不一致: {ek}")
+            # 6 次带缓存查询共仅构建 1 次索引（无缓存对照组各建 1 次共 6 次）
+            self.assertEqual(spy_idx.call_count, 1 + len(targets))
+            self.assertEqual(tt.lookup_settled_call_conflicts(tp, {fingerprint("c-ok"): targets[fingerprint("c-ok")]}, tail_cache=shared_cache), {})
+            self.assertEqual(tt.lookup_settled_call_conflicts(tp, {fingerprint("c-cancel"): targets[fingerprint("c-cancel")]}, tail_cache=shared_cache)[fingerprint("c-cancel")][3], True)
+            self.assertEqual(tt.lookup_settled_call_conflicts(tp, {fingerprint("c-fail"): targets[fingerprint("c-fail")]}, tail_cache=shared_cache)[fingerprint("c-fail")][1], 1)
+            self.assertIn("anon-step-14", tt.lookup_settled_call_conflicts(tp, {"anon-step-14": targets["anon-step-14"]}, tail_cache=shared_cache))
+
 
 if __name__ == "__main__":
     unittest.main()

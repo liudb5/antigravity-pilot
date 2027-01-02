@@ -29,6 +29,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in [0-9]+(?:\.[0-9]+)?s[ \t]*$", re.MULTILINE)
 _SPLIT_TEST_COUNT = 25
 _SPLIT_FILE_BYTES = 40 * 1024
+_CLASS_BUCKET_THRESHOLD = 20
+_CLASS_BUCKET_MAX = 6
 
 
 def _collect_discovered_units(
@@ -37,11 +39,12 @@ def _collect_discovered_units(
     *,
     split_test_count: int = _SPLIT_TEST_COUNT,
     split_file_bytes: int = _SPLIT_FILE_BYTES,
+    class_bucket_threshold: int = _CLASS_BUCKET_THRESHOLD,
 ) -> tuple[list[dict[str, Any]], int, list[str]]:
     """发现全部测试模块与 TestCase 类，返回 (调度单元列表, 精确总用例数, 发现错误列表)。"""
     loader = unittest.TestLoader()
     suite = loader.discover(start_dir=str(start_dir), pattern=pattern)
-    by_mod: dict[str, dict[str, int]] = {}
+    by_mod: dict[str, dict[str, list[str]]] = {}
     discovery_errors: list[str] = []
 
     def _walk(node: Any) -> None:
@@ -52,13 +55,13 @@ def _collect_discovered_units(
         cls = node.__class__
         mod_name = str(getattr(cls, "__module__", "") or "")
         cls_name = str(getattr(cls, "__name__", "") or "")
+        method_name = str(getattr(node, "_testMethodName", "") or "")
         if mod_name == "unittest.loader" or cls_name == "_FailedTest":
-            err_id = str(getattr(node, "_testMethodName", "") or cls_name)
+            err_id = method_name or cls_name
             exc = getattr(node, "_exception", None)
             discovery_errors.append(f"{err_id}: {exc}" if exc else err_id)
             return
-        by_mod.setdefault(mod_name, {})
-        by_mod[mod_name][cls_name] = by_mod[mod_name].get(cls_name, 0) + 1
+        by_mod.setdefault(mod_name, {}).setdefault(cls_name, []).append(method_name)
 
     _walk(suite)
     if discovery_errors:
@@ -67,8 +70,8 @@ def _collect_discovered_units(
     units: list[dict[str, Any]] = []
     expected_total = 0
     for mod_name in sorted(by_mod):
-        class_counts = by_mod[mod_name]
-        mod_total = sum(class_counts.values())
+        class_methods = by_mod[mod_name]
+        mod_total = sum(len(ms) for ms in class_methods.values())
         expected_total += mod_total
         mod_file = start_dir / f"{mod_name}.py"
         try:
@@ -76,28 +79,62 @@ def _collect_discovered_units(
         except OSError:
             file_bytes = 0
 
-        should_split = len(class_counts) >= 2 and (
+        should_split_module = len(class_methods) >= 2 and (
             mod_total >= split_test_count or file_bytes >= split_file_bytes
         )
-        if should_split:
+        if should_split_module:
             per_test_weight = (file_bytes / float(max(mod_total, 1))) if file_bytes else 1024.0
-            for cls_name in sorted(class_counts):
-                cnt = class_counts[cls_name]
-                # 为含随机差分/Layer2/留出评估的重型类略增调度权重，使其最先发车
+            for cls_name in sorted(class_methods):
+                methods = sorted(class_methods[cls_name])
+                cnt = len(methods)
+                cls_low = cls_name.lower()
+                # 为含随机差分/Layer2/留出评估与多轮审计的重型类增加调度权重，使其最先发车避免尾部拖长
                 heavy_boost = 3.0 if any(
-                    kw in cls_name.lower() for kw in ("holdout", "differential", "ar3", "layer2", "a6")
+                    kw in cls_low for kw in ("holdout", "differential", "ar3", "layer2", "a6", "audit")
                 ) else 1.0
-                units.append(
-                    {
-                        "target": f"{mod_name}.{cls_name}",
-                        "expectedTests": cnt,
-                        "weight": cnt * per_test_weight * heavy_boost,
-                    }
-                )
+                if "holdout" in cls_low and 2 <= cnt < class_bucket_threshold and all(methods):
+                    # 重型留出类拆到单方法粒度并行发车，消除单类 290s 长尾
+                    for m_name in methods:
+                        full_target = f"{mod_name}.{cls_name}.{m_name}"
+                        units.append(
+                            {
+                                "target": full_target,
+                                "targets": [full_target],
+                                "expectedTests": 1,
+                                "weight": per_test_weight * heavy_boost * 2.0,
+                            }
+                        )
+                elif cnt >= class_bucket_threshold and all(methods):
+                    # 超大类按轮询分桶为 2–6 批，在单子进程内批量执行多方法，消灭 49 方法单类木桶
+                    buckets = min(_CLASS_BUCKET_MAX, max(2, (cnt + 9) // 10))
+                    for b_idx in range(buckets):
+                        chunk = methods[b_idx::buckets]
+                        if not chunk:
+                            continue
+                        targets = [f"{mod_name}.{cls_name}.{m_name}" for m_name in chunk]
+                        units.append(
+                            {
+                                "target": f"{mod_name}.{cls_name}#{b_idx + 1}/{buckets}",
+                                "targets": targets,
+                                "expectedTests": len(chunk),
+                                "weight": len(chunk) * per_test_weight * heavy_boost,
+                            }
+                        )
+                else:
+                    cls_target = f"{mod_name}.{cls_name}"
+                    units.append(
+                        {
+                            "target": cls_target,
+                            "targets": [cls_target],
+                            "expectedTests": cnt,
+                            "weight": cnt * per_test_weight * heavy_boost,
+                        }
+                    )
         else:
             units.append(
                 {
                     "target": mod_name,
+                    "targets": [mod_name],
                     "expectedTests": mod_total,
                     "weight": float(max(file_bytes, mod_total * 1024)),
                 }
@@ -150,7 +187,8 @@ def _run_unit(
     if workers > 1 and "AGY_PILOT_LAYER2_WORKERS" not in env:
         env["AGY_PILOT_LAYER2_WORKERS"] = "1"
 
-    cmd = [sys.executable, "-m", "unittest", target, "-v" if verbose else "-q"]
+    cmd_targets = [str(t) for t in (unit.get("targets") or [target])]
+    cmd = [sys.executable, "-m", "unittest", "-v" if verbose else "-q", *cmd_targets]
     t0 = time.monotonic()
     proc = subprocess.run(
         cmd,
@@ -186,6 +224,7 @@ def run_parallel_suite(
     repo_root: Path | None = None,
     split_test_count: int = _SPLIT_TEST_COUNT,
     split_file_bytes: int = _SPLIT_FILE_BYTES,
+    class_bucket_threshold: int = _CLASS_BUCKET_THRESHOLD,
 ) -> dict[str, Any]:
     """并行执行指定目录下的全部 unittest 用例并强制校验用例总数守恒。"""
     root = (repo_root or _REPO_ROOT).resolve()
@@ -198,6 +237,7 @@ def run_parallel_suite(
         pattern,
         split_test_count=split_test_count,
         split_file_bytes=split_file_bytes,
+        class_bucket_threshold=class_bucket_threshold,
     )
     if discovery_errors:
         return {

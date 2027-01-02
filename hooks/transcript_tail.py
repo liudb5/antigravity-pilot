@@ -387,8 +387,35 @@ def find_conversation_transcript(conv_id: str | None) -> Path | None:
     return None
 
 
-def inspect_transcript_integrity(
+def _probe_official_transcript_stat(
     path: Path | None,
+) -> tuple[os.stat_result | None, dict[str, Any] | None]:
+    """对官方日志路径执行单次安全探针（官方名、非 symlink、正则文件、resolve 后 dev/ino 一致），零 open。"""
+    if not path or not isinstance(path, Path):
+        return None, {"status": "unknown", "reason": "missing_path", "replaced": False, "truncated": False, "gap": True}
+    if path.name not in _OFFICIAL_TRANSCRIPT_NAMES:
+        return None, {"status": "unknown", "reason": "unofficial_name", "replaced": False, "truncated": False, "gap": True}
+    try:
+        lst = os.lstat(path)
+        if stat.S_ISLNK(lst.st_mode):
+            return None, {"status": "unknown", "reason": "symlink_rejected", "replaced": False, "truncated": False, "gap": True}
+        if not stat.S_ISREG(lst.st_mode):
+            return None, {"status": "unknown", "reason": "not_regular_file", "replaced": False, "truncated": False, "gap": True}
+        resolved = path.resolve(strict=True)
+        if resolved.name not in _OFFICIAL_TRANSCRIPT_NAMES:
+            return None, {"status": "unknown", "reason": "unofficial_name", "replaced": False, "truncated": False, "gap": True}
+        rst = os.stat(resolved)
+        if (lst.st_dev, lst.st_ino) != (rst.st_dev, rst.st_ino):
+            return None, {"status": "unknown", "reason": "symlink_rejected", "replaced": True, "truncated": False, "gap": True}
+    except FileNotFoundError:
+        return None, {"status": "unknown", "reason": "missing_file", "replaced": False, "truncated": False, "gap": True}
+    except OSError:
+        return None, {"status": "unknown", "reason": "io_error", "replaced": False, "truncated": False, "gap": True}
+    return rst, None
+
+
+def _evaluate_integrity_from_stat(
+    rst: os.stat_result,
     *,
     prev_dev: int | None = None,
     prev_ino: int | None = None,
@@ -396,28 +423,7 @@ def inspect_transcript_integrity(
     prev_offset: int | None = None,
     max_bytes: int = TAIL_READ_BYTES,
 ) -> dict[str, Any]:
-    """统一校验双官方日志名完整性：检测符号链接、文件替换、读窗上限截断与日志缺口。"""
-    if not path or not isinstance(path, Path):
-        return {"status": "unknown", "reason": "missing_path", "replaced": False, "truncated": False, "gap": True}
-    if path.name not in _OFFICIAL_TRANSCRIPT_NAMES:
-        return {"status": "unknown", "reason": "unofficial_name", "replaced": False, "truncated": False, "gap": True}
-    try:
-        lst = os.lstat(path)
-        if stat.S_ISLNK(lst.st_mode):
-            return {"status": "unknown", "reason": "symlink_rejected", "replaced": False, "truncated": False, "gap": True}
-        if not stat.S_ISREG(lst.st_mode):
-            return {"status": "unknown", "reason": "not_regular_file", "replaced": False, "truncated": False, "gap": True}
-        resolved = path.resolve(strict=True)
-        if resolved.name not in _OFFICIAL_TRANSCRIPT_NAMES:
-            return {"status": "unknown", "reason": "unofficial_name", "replaced": False, "truncated": False, "gap": True}
-        rst = os.stat(resolved)
-        if (lst.st_dev, lst.st_ino) != (rst.st_dev, rst.st_ino):
-            return {"status": "unknown", "reason": "symlink_rejected", "replaced": True, "truncated": False, "gap": True}
-    except FileNotFoundError:
-        return {"status": "unknown", "reason": "missing_file", "replaced": False, "truncated": False, "gap": True}
-    except OSError:
-        return {"status": "unknown", "reason": "io_error", "replaced": False, "truncated": False, "gap": True}
-
+    """基于已校验的 os.stat_result 在纯内存中比对锚点与读窗覆盖（零额外系统调用）。"""
     replaced = False
     if prev_dev is not None and prev_ino is not None and (rst.st_dev != prev_dev or rst.st_ino != prev_ino):
         replaced = True
@@ -466,6 +472,29 @@ def inspect_transcript_integrity(
     }
 
 
+def inspect_transcript_integrity(
+    path: Path | None,
+    *,
+    prev_dev: int | None = None,
+    prev_ino: int | None = None,
+    prev_size: int | None = None,
+    prev_offset: int | None = None,
+    max_bytes: int = TAIL_READ_BYTES,
+) -> dict[str, Any]:
+    """统一校验双官方日志名完整性：检测符号链接、文件替换、读窗上限截断与日志缺口。"""
+    rst, err_integ = _probe_official_transcript_stat(path)
+    if rst is None:
+        return err_integ or {"status": "unknown", "reason": "io_error", "replaced": False, "truncated": False, "gap": True}
+    return _evaluate_integrity_from_stat(
+        rst,
+        prev_dev=prev_dev,
+        prev_ino=prev_ino,
+        prev_size=prev_size,
+        prev_offset=prev_offset,
+        max_bytes=max_bytes,
+    )
+
+
 _UNTRUSTED_INTEGRITY_REASONS = frozenset(
     {
         "missing_path",
@@ -491,43 +520,26 @@ def _is_untrusted_integrity(integ: dict[str, Any]) -> bool:
 
 def is_safe_official_transcript_path(path: Path | None) -> bool:
     """在任何打开操作之前校验双官方日志名、非符号链接且为普通正则文件（零 open）。"""
-    if not path or not isinstance(path, Path):
-        return False
-    if path.name not in _OFFICIAL_TRANSCRIPT_NAMES:
-        return False
-    try:
-        lst = os.lstat(path)
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-            return False
-        resolved = path.resolve(strict=True)
-        if resolved.name not in _OFFICIAL_TRANSCRIPT_NAMES:
-            return False
-        rst = os.stat(resolved)
-        if (lst.st_dev, lst.st_ino) != (rst.st_dev, rst.st_ino):
-            return False
-    except OSError:
-        return False
-    return True
+    rst, _ = _probe_official_transcript_stat(path)
+    return rst is not None
 
 
-def is_trusted_transcript_for_read(
-    path: Path | None,
-    tx_pos: dict[str, Any] | None = None,
+def _is_anchor_trusted_for_stat(
+    rst: os.stat_result,
+    tx_pos: dict[str, Any] | None,
     *,
-    max_bytes: int = TAIL_READ_BYTES,
-    require_window_coverage: bool = True,
+    max_bytes: int,
+    require_window_coverage: bool,
 ) -> bool:
-    """在打开前校验双官方名、非 symlink、正则文件、未替换/未缩小及可选窗口覆盖。"""
-    if not is_safe_official_transcript_path(path):
-        return False
+    """基于已通过安全探针的 stat，在纯内存中判定单条位置锚点是否可信。"""
     tp = tx_pos if isinstance(tx_pos, dict) else {}
     prev_dev = tp.get("fileDev") if type(tp.get("fileDev")) is int else None
     prev_ino = tp.get("fileIno") if type(tp.get("fileIno")) is int else None
     prev_size = tp.get("fileSize") if type(tp.get("fileSize")) is int else None
     prev_off = tp.get("offset") if type(tp.get("offset")) is int else None
     if require_window_coverage:
-        integ = inspect_transcript_integrity(
-            path,
+        integ = _evaluate_integrity_from_stat(
+            rst,
             prev_dev=prev_dev,
             prev_ino=prev_ino,
             prev_size=prev_size,
@@ -535,11 +547,10 @@ def is_trusted_transcript_for_read(
             max_bytes=max_bytes,
         )
         return not _is_untrusted_integrity(integ)
-    has_anchor = any(v is not None for v in (prev_dev, prev_ino, prev_size, prev_off))
-    if not has_anchor:
+    if prev_dev is None and prev_ino is None and prev_size is None and prev_off is None:
         return True
-    integ = inspect_transcript_integrity(
-        path,
+    integ = _evaluate_integrity_from_stat(
+        rst,
         prev_dev=prev_dev,
         prev_ino=prev_ino,
         prev_size=prev_size,
@@ -552,6 +563,25 @@ def is_trusted_transcript_for_read(
     )
 
 
+def is_trusted_transcript_for_read(
+    path: Path | None,
+    tx_pos: dict[str, Any] | None = None,
+    *,
+    max_bytes: int = TAIL_READ_BYTES,
+    require_window_coverage: bool = True,
+) -> bool:
+    """在打开前校验双官方名、非 symlink、正则文件、未替换/未缩小及可选窗口覆盖。"""
+    rst, _ = _probe_official_transcript_stat(path)
+    if rst is None:
+        return False
+    return _is_anchor_trusted_for_stat(
+        rst,
+        tx_pos,
+        max_bytes=max_bytes,
+        require_window_coverage=require_window_coverage,
+    )
+
+
 def is_trusted_transcript_against_anchors(
     path: Path | None,
     anchors: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
@@ -559,8 +589,9 @@ def is_trusted_transcript_against_anchors(
     max_bytes: int = TAIL_READ_BYTES,
     require_window_coverage: bool = False,
 ) -> bool:
-    """在打开前针对一组可用本地位置锚点统一核验官方日志完整性（零 open）。"""
-    if not is_safe_official_transcript_path(path):
+    """在打开前针对一组可用本地位置锚点统一核验官方日志完整性（单次安全探针，零 open）。"""
+    rst, _ = _probe_official_transcript_stat(path)
+    if rst is None:
         return False
     valid_anchors = [
         a
@@ -569,15 +600,15 @@ def is_trusted_transcript_against_anchors(
         and any(type(a.get(k)) is int for k in ("fileDev", "fileIno", "fileSize", "offset"))
     ]
     if not valid_anchors:
-        return is_trusted_transcript_for_read(
-            path,
+        return _is_anchor_trusted_for_stat(
+            rst,
             None,
             max_bytes=max_bytes,
             require_window_coverage=require_window_coverage,
         )
     for anc in valid_anchors:
-        if not is_trusted_transcript_for_read(
-            path,
+        if not _is_anchor_trusted_for_stat(
+            rst,
             anc,
             max_bytes=max_bytes,
             require_window_coverage=require_window_coverage,
@@ -2910,38 +2941,14 @@ def lookup_orphan_command_cancellation(
     return True, p_step, True
 
 
-def lookup_settled_call_conflicts(
-    path: Path | None,
-    targets: dict[str, dict[str, Any]],
-    *,
-    max_bytes: int = TAIL_READ_BYTES,
-    tail_cache: dict[int, tuple[str, bool] | None] | None = None,
-    prev_dev: int | None = None,
-    prev_ino: int | None = None,
-    prev_size: int | None = None,
-    prev_offset: int | None = None,
-) -> dict[str, tuple[str, int | None, int | None, bool]]:
-    """单次尾读 transcript，核查已结算为 passed 的检查调用是否在日志中存在矛盾的取消或明确失败终态。
-
-    返回 {ekey: (error, code, result_step, is_cancelled)}；取消优先于明确失败，不修改任何无冲突调用。
-    内部严格经 inspect_transcript_integrity 校验双官方名、非 symlink、未替换/缩小及无未覆盖读窗缺口。
-    """
-    if not path or not isinstance(path, Path) or not targets:
-        return {}
-    integ = inspect_transcript_integrity(
-        path,
-        prev_dev=prev_dev,
-        prev_ino=prev_ino,
-        prev_size=prev_size,
-        prev_offset=prev_offset,
-        max_bytes=max_bytes,
-    )
-    if _is_untrusted_integrity(integ):
-        return {}
-    loaded = _read_tail_chunk_cached(path, max_bytes, tail_cache)
-    if loaded is None:
-        return {}
-    raw_text, drop_first = loaded
+def _build_settled_conflict_index(
+    raw_text: str,
+    drop_first: bool,
+) -> tuple[
+    dict[str, list[tuple[int, int | None, str, int | None, bool]]],
+    dict[int, list[tuple[int, int | None, str, int | None, bool]]],
+]:
+    """单趟解析尾窗 JSONL，仅索引可能触发冲突的取消或明确失败终态，避免对 128 条已结算记录重复解析。"""
     bg_results: dict[str, list[tuple[str, int | None, str]]] = {}
     records: list[dict[str, Any]] = []
     for rec in _iter_jsonl_dicts(raw_text, drop_first_partial=drop_first, reverse=True):
@@ -2954,66 +2961,148 @@ def lookup_settled_call_conflicts(
         records.append(rec)
 
     if not records:
-        return {}
-
-    # 预先按精确 step 建立候选匿名/唯一步号映射（仅用于日志行缺失 tool_call_id 时）
-    step_to_ekeys: dict[int, list[str]] = {}
-    for ekey, meta in targets.items():
-        st = meta.get("step")
-        if type(st) is int:
-            step_to_ekeys.setdefault(st, []).append(ekey)
+        return {}, {}
 
     exact_id_steps: set[int] = set()
+    parsed_meta: list[tuple[str, bool, int | None]] = []
     for rec in records:
         rec_cid, rec_cid_err = _extract_strict_id_aliases(rec, _REC_CALL_ID_KEYS)
         has_any_alias = bool(rec_cid or rec_cid_err or any(rec.get(k) not in (None, "") for k in _REC_CALL_ID_KEYS))
         r_step = rec.get("step_index")
-        if has_any_alias and type(r_step) is int:
-            exact_id_steps.add(r_step)
-
-    conflicts: dict[str, tuple[str, int | None, int | None, bool]] = {}
-    for rec in records:
-        rec_cid, rec_cid_err = _extract_strict_id_aliases(rec, _REC_CALL_ID_KEYS)
-        r_step = rec.get("step_index")
         r_step_int = r_step if type(r_step) is int else None
-        matched_ekeys: list[str] = []
-        if rec_cid_err:
-            # 别名冲突/非法类型时，任何命中目标集合的字符串别名均按冲突待核处理，绝不静默丢弃
-            for alias_k in _REC_CALL_ID_KEYS:
-                raw_av = rec.get(alias_k)
-                if isinstance(raw_av, str) and raw_av.strip():
-                    cand_ek = fingerprint(raw_av.strip())
-                    if cand_ek in targets and cand_ek not in matched_ekeys:
-                        matched_ekeys.append(cand_ek)
-        elif rec_cid:
-            cand_ekey = fingerprint(rec_cid)
-            if cand_ekey in targets:
-                matched_ekeys.append(cand_ekey)
-        elif r_step_int is not None and r_step_int not in exact_id_steps:
-            cands = step_to_ekeys.get(r_step_int) or []
-            if len(cands) == 1:
-                matched_ekeys.append(cands[0])
-        if not matched_ekeys:
-            continue
+        if has_any_alias and r_step_int is not None:
+            exact_id_steps.add(r_step_int)
+        parsed_meta.append((rec_cid, rec_cid_err, r_step_int))
 
+    by_ekey: dict[str, list[tuple[int, int | None, str, int | None, bool]]] = {}
+    by_step_anon: dict[int, list[tuple[int, int | None, str, int | None, bool]]] = {}
+    for order_idx, (rec, (rec_cid, rec_cid_err, r_step_int)) in enumerate(zip(records, parsed_meta)):
         rec_status = str(rec.get("status") or "").upper()
         err, code = _extract_result_from_record(rec, bg_results)
         is_cancel = bool(
             rec_status in NOT_EXECUTED_STATUSES or (err == "User cancelled" and code is None)
         )
-        for matched_ekey in matched_ekeys:
-            if is_cancel:
-                conflicts[matched_ekey] = (err or "User cancelled", None, r_step_int, True)
+        if not is_cancel and not err and (code is None or code == 0):
+            continue
+        entry = (order_idx, r_step_int, err, code, is_cancel)
+        if rec_cid_err:
+            seen_cand: set[str] = set()
+            for alias_k in _REC_CALL_ID_KEYS:
+                raw_av = rec.get(alias_k)
+                if isinstance(raw_av, str) and raw_av.strip():
+                    cand_ek = fingerprint(raw_av.strip())
+                    if cand_ek not in seen_cand:
+                        seen_cand.add(cand_ek)
+                        by_ekey.setdefault(cand_ek, []).append(entry)
+        elif rec_cid:
+            by_ekey.setdefault(fingerprint(rec_cid), []).append(entry)
+        elif r_step_int is not None and r_step_int not in exact_id_steps:
+            by_step_anon.setdefault(r_step_int, []).append(entry)
+    return by_ekey, by_step_anon
+
+
+def lookup_settled_call_conflicts(
+    path: Path | None,
+    targets: dict[str, dict[str, Any]],
+    *,
+    max_bytes: int = TAIL_READ_BYTES,
+    tail_cache: dict[Any, Any] | None = None,
+    prev_dev: int | None = None,
+    prev_ino: int | None = None,
+    prev_size: int | None = None,
+    prev_offset: int | None = None,
+    _prechecked_stat: os.stat_result | None = None,
+) -> dict[str, tuple[str, int | None, int | None, bool]]:
+    """单次尾读 transcript，核查已结算为 passed 的检查调用是否在日志中存在矛盾的取消或明确失败终态。
+
+    返回 {ekey: (error, code, result_step, is_cancelled)}；取消优先于明确失败，不修改任何无冲突调用。
+    内部严格经 inspect_transcript_integrity 校验双官方名、非 symlink、未替换/缩小及无未覆盖读窗缺口。
+    """
+    if not path or not isinstance(path, Path) or not targets:
+        return {}
+    if _prechecked_stat is not None:
+        integ = _evaluate_integrity_from_stat(
+            _prechecked_stat,
+            prev_dev=prev_dev,
+            prev_ino=prev_ino,
+            prev_size=prev_size,
+            prev_offset=prev_offset,
+            max_bytes=max_bytes,
+        )
+    else:
+        integ = inspect_transcript_integrity(
+            path,
+            prev_dev=prev_dev,
+            prev_ino=prev_ino,
+            prev_size=prev_size,
+            prev_offset=prev_offset,
+            max_bytes=max_bytes,
+        )
+    if _is_untrusted_integrity(integ):
+        return {}
+    loaded = _read_tail_chunk_cached(path, max_bytes, tail_cache)
+    if loaded is None:
+        return {}
+    raw_text, drop_first = loaded
+
+    idx_key = ("_settled_idx", max_bytes)
+    cached_idx = tail_cache.get(idx_key) if tail_cache is not None else None
+    if (
+        isinstance(cached_idx, tuple)
+        and len(cached_idx) == 3
+        and cached_idx[0] is raw_text
+        and cached_idx[1] == drop_first
+    ):
+        by_ekey, by_step_anon = cached_idx[2]
+    else:
+        by_ekey, by_step_anon = _build_settled_conflict_index(raw_text, drop_first)
+        if tail_cache is not None:
+            tail_cache[idx_key] = (raw_text, drop_first, (by_ekey, by_step_anon))
+
+    if not by_ekey and not by_step_anon:
+        return {}
+
+    matched_events: list[tuple[int, str, int | None, str, int | None, bool]] = []
+    if by_ekey:
+        for ekey in targets:
+            hits = by_ekey.get(ekey)
+            if hits:
+                for order_idx, r_step_int, err, code, is_cancel in hits:
+                    matched_events.append((order_idx, ekey, r_step_int, err, code, is_cancel))
+
+    if by_step_anon:
+        step_to_ekeys: dict[int, list[str]] = {}
+        for ekey, meta in targets.items():
+            st = meta.get("step")
+            if type(st) is int:
+                step_to_ekeys.setdefault(st, []).append(ekey)
+        for st, cands in step_to_ekeys.items():
+            if len(cands) != 1:
                 continue
-            if err or (code is not None and code != 0):
-                prev = conflicts.get(matched_ekey)
-                if prev is None or not prev[3]:
-                    conflicts[matched_ekey] = (
-                        err or f"Command exited with code {code}",
-                        code,
-                        r_step_int,
-                        False,
-                    )
+            hits = by_step_anon.get(st)
+            if hits:
+                sole_ekey = cands[0]
+                for order_idx, r_step_int, err, code, is_cancel in hits:
+                    matched_events.append((order_idx, sole_ekey, r_step_int, err, code, is_cancel))
+
+    if not matched_events:
+        return {}
+    if len(matched_events) > 1:
+        matched_events.sort(key=lambda item: item[0])
+
+    conflicts: dict[str, tuple[str, int | None, int | None, bool]] = {}
+    for _, matched_ekey, r_step_int, err, code, is_cancel in matched_events:
+        if is_cancel:
+            conflicts[matched_ekey] = (err or "User cancelled", None, r_step_int, True)
+            continue
+        prev = conflicts.get(matched_ekey)
+        if prev is None or not prev[3]:
+            conflicts[matched_ekey] = (
+                err or f"Command exited with code {code}",
+                code,
+                r_step_int,
+                False,
+            )
     return conflicts
 
 

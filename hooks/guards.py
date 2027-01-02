@@ -192,7 +192,11 @@ def _expand_norm(path_str: str) -> str:
     if not cleaned:
         return ""
     if cleaned.startswith("~/") or cleaned == "~":
-        cleaned = str(Path(cleaned).expanduser()).replace("\\", "/")
+        try:
+            cleaned = str(Path(cleaned).expanduser()).replace("\\", "/")
+        except RuntimeError:
+            # Windows 缺失 HOME/USERPROFILE/HOMEDRIVE+HOMEPATH 时无法解析家目录，保留 ~/ 字面量降级匹配尾段
+            pass
     had_trailing = cleaned.endswith("/") and cleaned != "/"
     normed = posixpath.normpath(cleaned)
     if normed.startswith("//"):
