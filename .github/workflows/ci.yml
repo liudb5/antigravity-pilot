@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -q
+      - run: python scripts/run_tests_parallel.py --workers 4
       - run: python scripts/eval_skills.py
       - run: python scripts/eval_behavior.py
       - run: python scripts/pilot_cli.py --privacy-audit

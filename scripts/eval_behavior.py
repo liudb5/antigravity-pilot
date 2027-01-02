@@ -1048,22 +1048,51 @@ def _paired_cost_deltas(
     return out
 
 
+def _resolve_layer2_workers(arm_count: int) -> int:
+    """解析 Layer 2 并发度；外层并行测试器可设 AGY_PILOT_LAYER2_WORKERS=1 防止嵌套并发过载。"""
+    if arm_count <= 1:
+        return 1
+    raw = str(os.environ.get("AGY_PILOT_LAYER2_WORKERS", "")).strip()
+    if raw:
+        try:
+            return max(1, min(arm_count, int(raw)))
+        except ValueError:
+            pass
+    return max(1, min(arm_count, os.cpu_count() or 2))
+
+
 def _run_layer2_tasks(tasks: list[dict[str, Any]], *, layer_name: str) -> dict[str, Any]:
     """在隔离 Git 工程执行指定 Layer 2 任务集的五档成对离线评估（无真实模型调用）。"""
     arm_records: dict[str, list[dict[str, Any]]] = {}
     arms_summary: dict[str, Any] = {}
+    arm_items = list(_LAYER2_ARMS.items())
+    workers = _resolve_layer2_workers(len(arm_items))
+
     with tempfile.TemporaryDirectory() as tpl_dir:
         template_repo = Path(tpl_dir) / "template_repo"
         base_head = _init_isolated_git_repo(template_repo)
-        for arm_name, arm_spec in _LAYER2_ARMS.items():
+
+        def _exec_arm(arm_name: str, arm_spec: dict[str, Any]) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
             recs = [
                 _run_layer2_task_for_arm(t, arm_name, arm_spec["config"], template_repo, base_head)
                 for t in tasks
             ]
-            arm_records[arm_name] = recs
             summary = compute_decision_metrics(recs)
             summary["mergedWith"] = arm_spec["mergedWith"]
             summary["offlineNote"] = arm_spec["offlineNote"]
+            return arm_name, recs, summary
+
+        if workers > 1 and tasks:
+            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_exec_arm, name, spec) for name, spec in arm_items]
+                ordered_results = [f.result() for f in futs]
+        else:
+            ordered_results = [_exec_arm(name, spec) for name, spec in arm_items]
+
+        for arm_name, recs, summary in ordered_results:
+            arm_records[arm_name] = recs
             arms_summary[arm_name] = summary
 
     l2_delta_keys = (

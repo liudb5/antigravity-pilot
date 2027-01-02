@@ -4564,6 +4564,18 @@ class TestStage0HookAlignment(unittest.TestCase):
                 )
                 self.assertTrue(guards.is_sensitive_path(f"{home_b_posix}/vault_unique_cfg.ini", cfg_root))
 
+            # 精确区分 HOME 未设置（None）与显式设为空串（""），两者不得共用同一缓存键
+            guards._EXPANDED_PATTERN_CACHE.clear()
+            env_unset = {k: v for k, v in os.environ.items() if k not in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
+            with mock.patch.dict(os.environ, env_unset, clear=True):
+                res_unset = guards._expand_pattern_cached("~/vault_none_vs_empty.ini")
+            with mock.patch.dict(os.environ, {**env_unset, "HOME": "", "USERPROFILE": ""}, clear=True):
+                res_empty = guards._expand_pattern_cached("~/vault_none_vs_empty.ini")
+            keys_for_pat = [k for k in guards._EXPANDED_PATTERN_CACHE if k[0] == "~/vault_none_vs_empty.ini"]
+            self.assertEqual(len(keys_for_pat), 2)
+            self.assertIsNotNone(res_unset)
+            self.assertIsNotNone(res_empty)
+
 
 if __name__ == "__main__":
     unittest.main()

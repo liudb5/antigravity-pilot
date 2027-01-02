@@ -291,7 +291,7 @@ def _is_broad_keyword_pattern(pat: str) -> bool:
 
 
 _ABS_PAT_RE = re.compile(r"^(?:[A-Za-z]:)?/")
-_EXPANDED_PATTERN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
+_EXPANDED_PATTERN_CACHE: dict[tuple[str, str | None, str | None, str | None, str | None], str] = {}
 _EXPANDED_PATTERN_CACHE_MAX = 256
 
 
@@ -301,13 +301,13 @@ def _expand_pattern_cached(pat: str) -> str:
         env = os.environ
         key = (
             pat,
-            env.get("HOME", ""),
-            env.get("USERPROFILE", ""),
-            env.get("HOMEDRIVE", ""),
-            env.get("HOMEPATH", ""),
+            env.get("HOME"),
+            env.get("USERPROFILE"),
+            env.get("HOMEDRIVE"),
+            env.get("HOMEPATH"),
         )
     else:
-        key = (pat, "", "", "", "")
+        key = (pat, None, None, None, None)
     cached = _EXPANDED_PATTERN_CACHE.get(key)
     if cached is not None:
         return cached

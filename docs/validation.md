@@ -10,6 +10,8 @@
 npm --prefix ui-src ci
 npm --prefix ui-src run build
 python3 -m unittest discover -s tests -q
+# 本地快速多核并行全量回归（CI runtime 矩阵默认使用 --workers 4）
+python3 scripts/run_tests_parallel.py
 python3 scripts/eval_skills.py
 python3 scripts/eval_behavior.py
 python3 scripts/pilot_cli.py --privacy-audit

@@ -174,14 +174,39 @@ class FullEvidenceTests(unittest.TestCase):
                     os.utime(sk, (old_ts, old_ts))
 
             # 读取抛 OSError 时返回空摘要并清理旧缓存，后续恢复后正常重算
+            cache_key = str(root.resolve())
             with mock.patch.object(Path, "read_bytes", side_effect=OSError("io fail")):
                 eng.write_text("X = 2\n", encoding="utf-8")
                 failed = er.compute_build_identity(root)
             self.assertEqual(failed["buildDigest"], "")
             self.assertEqual(failed["fileCount"], 0)
+            self.assertNotIn(cache_key, er._BUILD_IDENTITY_CACHE)
             recovered = er.compute_build_identity(root)
             self.assertTrue(recovered["buildDigest"])
             self.assertNotEqual(recovered["buildDigest"], first["buildDigest"])
+
+            # 删除 plugin.json 变为不可缓存时必须清理旧槽位；resolve 抛 RuntimeError 时安全降级
+            pj.unlink()
+            no_pj = er.compute_build_identity(root)
+            self.assertEqual(no_pj["version"], "0.0.0")
+            self.assertNotIn(cache_key, er._BUILD_IDENTITY_CACHE)
+            pj.write_text('{"version":"1.5.2"}', encoding="utf-8")
+            with mock.patch.object(Path, "resolve", side_effect=RuntimeError("symlink loop")):
+                loop_res = er.compute_build_identity(root)
+            self.assertEqual(loop_res["version"], "1.5.2")
+            self.assertTrue(loop_res["buildDigest"])
+
+    def test_build_identity_cache_bounded_fifo_eviction(self):
+        """构建身份缓存条目数不得超过 _BUILD_IDENTITY_CACHE_MAX 上限。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            limit = er._BUILD_IDENTITY_CACHE_MAX
+            for idx in range(limit + 3):
+                r = base / f"plug_{idx}"
+                r.mkdir(parents=True, exist_ok=True)
+                (r / "plugin.json").write_text(f'{{"version":"1.5.{idx}"}}', encoding="utf-8")
+                er.compute_build_identity(r)
+            self.assertLessEqual(len(er._BUILD_IDENTITY_CACHE), limit)
 
     def test_handoff_body_includes_actual_receipt_state(self):
         with tempfile.TemporaryDirectory() as tmp:

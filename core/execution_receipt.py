@@ -183,9 +183,12 @@ def compute_build_identity(plugin_root: Path | None = None) -> dict[str, Any]:
                 files[rel] = (p, st)
 
     sorted_rels = sorted(files)
-    # 仅对含常规 plugin.json 且非空的插件目录启用 stat 校验缓存；异常或符号链接 plugin.json 始终实读
+    try:
+        cache_key = str(root.resolve())
+    except (OSError, RuntimeError):
+        cache_key = str(root)
+    # 仅对含常规 plugin.json 且非空的插件目录启用 stat 校验缓存；异常或符号链接 plugin.json 始终实读并清理旧槽位
     can_cache = bool(sorted_rels) and ("plugin.json" in files)
-    cache_key = ""
     sig: tuple[tuple[str, int, int, int, int, int], ...] = ()
     max_mtime_ns = 0
     if can_cache:
@@ -201,19 +204,19 @@ def compute_build_identity(plugin_root: Path | None = None) -> dict[str, Any]:
             for rel in sorted_rels
         )
         max_mtime_ns = max(files[rel][1].st_mtime_ns for rel in sorted_rels)
-        try:
-            cache_key = str(root.resolve())
-        except OSError:
-            cache_key = str(root)
         with _BUILD_IDENTITY_CACHE_LOCK:
             cached = _BUILD_IDENTITY_CACHE.get(cache_key)
         if (
             cached is not None
             and cached["sig"] == sig
-            and max_mtime_ns <= cached["computedAtNs"] - _BUILD_IDENTITY_RACY_NS
-            and max_mtime_ns <= start_ns - _BUILD_IDENTITY_RACY_NS
+            and bool(cached["result"].get("buildDigest"))
+            and max_mtime_ns < cached["computedAtNs"] - _BUILD_IDENTITY_RACY_NS
+            and max_mtime_ns < start_ns - _BUILD_IDENTITY_RACY_NS
         ):
             return dict(cached["result"])
+    elif cache_key:
+        with _BUILD_IDENTITY_CACHE_LOCK:
+            _BUILD_IDENTITY_CACHE.pop(cache_key, None)
 
     version = "0.0.0"
     try:
