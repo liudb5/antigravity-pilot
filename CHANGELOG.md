@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.5.3（2027-01-02）
+
+### 热路径性能与长会话降延
+
+- **构建身份 Racy-Git 安全缓存与敏感路径预展开**（`core/execution_receipt.py`、`hooks/guards.py`）：`compute_build_identity()` 改用单次 `os.lstat` 并引入线程安全、有界（16 项）的 2 秒 Racy-Git 保护窗 stat 缓存（`OSError` 与非常规 `plugin.json` 自动清槽防脏读），避免单次 Hook 重复读盘 52 文件 / 2.23 MB；`_expand_norm()` 对 `file://` 与 `%XX` 增设快路径短路，`_match_pattern()` 按家目录环境变量组合键（区分 `None` 与 `""`）缓存模式展开，同时捕获 Windows 缺失家目录环境变量时 `Path.expanduser()` 抛出的 `RuntimeError` 并保留 `~/` 尾段兜底敏感拦截。
+- **多锚点单探针与 `tail_cache` 冲突索引**（`hooks/transcript_tail.py`、`hooks/results.py`）：抽离 `_probe_official_transcript_stat()` 与纯内存 `_evaluate_integrity_from_stat()`，使多锚点核验与 `_reconcile_settled_conflicts()` 复用单次路径探针；`lookup_settled_call_conflicts()` 在当次局部 `tail_cache` 内单趟构建只读冲突索引，彻底消除长会话下的百万次 `realpath()` 与 O(N³) JSONL 重复解析。
+
+### 跨平台 CI 并行加速与路由加固
+
+- **纯标准库多核并行单测调度器与 Layer2 五档并发**（`scripts/run_tests_parallel.py`、`scripts/eval_behavior.py`、`.github/workflows/ci.yml`、`docs/validation.md`）：新增零外联、跨平台、兼容 Python 3.8+ 的多核并行单测调度器（支持导入失败 fail-closed、重型模块拆类与超大/留出类按方法分桶 LPT 调度、以及 `Ran N tests` 总数守恒核验），并实现离线 Layer2 五档 arm 并发与 `AGY_PILOT_LAYER2_WORKERS=1` 防嵌套过载控制；跨平台 CI 矩阵全线提速近 5 倍（Windows `32m31s` → `6m35s`、macOS `19m45s` → `4m02s`、Ubuntu 3.11 `11m43s` → `2m23s`、Python 3.8 `15m16s` → `5m03s`）。
+- **子 Agent 路由引号换行解包与仓库维护 Skill**（`hooks/routing.py`、`.agents/skills/stop-worktree-triage/SKILL.md`）：加固 `subagent_model_override()` 对首尾双引号含真实换行、Windows 路径反斜杠或多段独立引用 Prompt 的解包逻辑，防止误跳过降档；新增仓库专属排查与热路径红线 Skill。
+
 ## 1.5.2（2027-01-02）
 
 ### 安全护栏与输出防泄密
