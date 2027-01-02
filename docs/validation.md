@@ -77,7 +77,7 @@ python3 scripts/eval_behavior.py --holdout --holdout-observations holdout_model_
 python3 scripts/package.py
 python3 scripts/verify_package.py
 agy plugin validate --strict .
-agy plugin validate --strict ./dist/agy-pilot-v1.5.1.zip
+agy plugin validate --strict ./dist/agy-pilot-v1.5.2.zip
 ```
 
 `bash scripts/package.sh` 也会调用同一打包逻辑。版本由 `plugin.json` 提供。分发包采用固定的文件次序、时间和权限，附带 `dist/SHA256SUMS.txt`。验证脚本在仓库外解压并检查 SHA-256、隐私自检、Hook 事件、CLI 验收结果和 MCP 面板资源。请只验证自己生成或已确认来源的包。

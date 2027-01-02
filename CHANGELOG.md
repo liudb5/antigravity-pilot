@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.5.2（2027-01-02）
+
+### 安全护栏与输出防泄密
+
+- **`PostToolUse` 命令输出高置信凭据脱敏**（`core/redaction.py`、`hooks/engine.py`、`hooks/config.py`、`ui-src/`）：新增默认开启、工作区不可关闭的 `outputRedactionGuard`（可在控制面板切换），对 `run_command` 返回结果中的六类高置信凭据及截断私钥块（含多行、加密头与单行长 PEM 首行）自动脱敏并写无明文审计日志，对普通日志、URL 与文档占位示例零误伤；子 Agent 同样生效。
+- **`define_subagent` 委派与写权限锁守卫**（`hooks.json`、`hooks/engine.py`、`hooks/guards.py`）：将 `define_subagent` 纳入 `PreToolUse` 监听；在 `noAgents` 下直接 `deny`，省额保缓存模式下弹确认且不虚增派发计数；定义可写子 Agent 时严格校验只读模式（`deny`）与 Plan 锁（`ask`），只读子 Agent 不误拦。
+
+### 性能提速与代码模块化拆分
+
+- **Hook 按需懒加载与意图正则单源收敛**（`core/intent_router.py`、`hooks/engine.py`、`hooks/routing.py`、`rules/AGENTS.md`、`skills/mode-advisor/SKILL.md`）：收敛路由正则与规范文档单源维护、优化热路径按需懒加载启动开销，并清理遗留 Swift 占位测试文件。
+- **控制面板前端模块化拆分**（`ui-src/app.js`、`ui-src/constants.js`、`ui-src/session_guide.js`、`ui-src/views.js`、`ui-src/build.mjs`、`hooks/privacy_scanner.py`）：将控制面板逻辑按常量、会话导航与视图渲染拆分至独立模块，并同步更新源码哈希清单校验，保持单文件离线零外联面板产物。
+- **`hooks/state.py` 拆分与按需懒加载**（`hooks/state.py`、`hooks/state_sanitize.py`、`hooks/state_reports.py`）：将状态净化与历史版本迁移拆分至 `hooks/state_sanitize.py`，将验收报告、回执摘要与交接卡渲染拆分至 `hooks/state_reports.py`，`hooks/state.py` 瘦身至 849 行并完整保留既有公开 API 契约。
+
 ## 1.5.1（2026-12-31）
 
 ### 验收护栏与跨平台工作树稳定性
