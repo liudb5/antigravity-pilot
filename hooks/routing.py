@@ -117,6 +117,21 @@ def task_level_hint(text: str, *, save_quota: bool = False, child: bool = False)
     return "auto"
 
 
+def _unwrap_prompt_text(prompt: str) -> str:
+    """兼容宿主二次 JSON 编码与首尾含双引号的自然语言 Prompt，避免合法正文触发 ValueError 跳过降档。"""
+    if len(prompt) >= 2 and prompt.startswith('"') and prompt.endswith('"'):
+        import json
+        try:
+            decoded = json.loads(prompt, strict=False)
+        except ValueError:
+            # 整段仅被外层单对双引号包裹但含未转义反斜杠（如 Windows 路径）时剥除外层引号；
+            # 若内部含多段独立引号则保留原文，交由后续 _strip_quoted_examples 仅剥离引用片段。
+            return prompt[1:-1] if '"' not in prompt[1:-1] else prompt
+        if isinstance(decoded, str):
+            return decoded
+    return prompt
+
+
 def subagent_model_override(args: dict[str, Any], *, account_tier: str = "free") -> dict[str, str]:
     """Pick for a fresh child from its own prompt, independently of the parent."""
     fields = {key.lower(): key for key in args}
@@ -130,12 +145,7 @@ def subagent_model_override(args: dict[str, Any], *, account_tier: str = "free")
         return {}
     if not isinstance(prompt, str) or len(prompt) > 32768:
         return {}
-    if prompt.startswith('"') and prompt.endswith('"'):
-        import json
-        try:
-            prompt = json.loads(prompt)
-        except ValueError:
-            return {}
+    prompt = _unwrap_prompt_text(prompt)
     if not prompt.strip():
         return {}
     level = task_level_hint(prompt, child=True)

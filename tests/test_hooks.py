@@ -3508,6 +3508,37 @@ class TestAutomaticModelRouting(unittest.TestCase):
         self.assertEqual(denied["decision"], "deny")
         self.assertNotIn("overwrite", denied)
 
+    def test_child_only_handles_quoted_multiline_windows_and_multi_quote_prompts(self):
+        """首尾带双引号且含真实换行、Windows 路径反斜杠或多段引用的 Prompt 不得放弃降档或误降级。"""
+        save_config({"subagentModelRouting": True, "accountTier": "pro_ultra"}, data_dir=self.data)
+        for label, prompt, expected in (
+            ("quoted_multiline", '"排查并发死锁根因\n并给出最小修复"', "Gemini Helium (High)"),
+            ("multi_quote_both_ends", '"foo.py" 的并发死锁根因请对比 "bar.py"', "Gemini Helium (High)"),
+            ("quoted_win_path", r'"排查 C:\work\app.py 中的并发死锁根因"', "Gemini Helium (High)"),
+            (
+                "json_encoded_multiline",
+                json.dumps('对比 "foo.py" 和 "bar.py" 的并发死锁根因\n并给出最小修复'),
+                "Gemini Helium (High)",
+            ),
+        ):
+            with self.subTest(case=label):
+                call = {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "reviewer", "Prompt": prompt}}
+                self.assertEqual(
+                    self.event("PreToolUse", toolCall=call),
+                    {"decision": "allow", "overwrite": {"Model": expected}},
+                )
+
+        # 空引号或纯空白引号仍保守不覆写；单字符双引号不抛异常
+        for empty_prompt in ('""', '"   "', '"\n  "'):
+            with self.subTest(empty_prompt=empty_prompt):
+                call = {"name": "invoke_subagent", "args": {"TypeName": "research", "Prompt": empty_prompt}}
+                self.assertNotIn("overwrite", self.event("PreToolUse", toolCall=call))
+        single_quote_call = {"name": "invoke_subagent", "args": {"TypeName": "research", "Prompt": '"'}}
+        self.assertEqual(
+            self.event("PreToolUse", toolCall=single_quote_call),
+            {"decision": "allow", "overwrite": {"Model": "Gemini Helium (Medium)"}},
+        )
+
     def test_child_only_is_personal_and_inactive_in_guard_mode(self):
         ws = self.data / "workspace"
         (ws / ".agents").mkdir(parents=True)
