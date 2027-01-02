@@ -4529,6 +4529,41 @@ class TestStage0HookAlignment(unittest.TestCase):
         self.assertEqual(state._percentile([10, 20, 30], 0.5), 20.0)
         self.assertEqual(diagnostics._percentile([10, 20, 30], 0.5), 20.0)
 
+    def test_sensitive_path_pattern_cache_respects_home_env_switch_and_fast_paths(self) -> None:
+        """模式展开缓存须随 HOME/USERPROFILE 环境变量切换即时隔离，且保留 URI、%XX 编码、盘符与 .bak 判定。"""
+        from unittest import mock
+
+        from hooks import guards
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home_a = str(Path(tmp) / "agy_home_a")
+            home_b = str(Path(tmp) / "agy_home_b")
+            home_a_posix = Path(home_a).as_posix()
+            home_b_posix = Path(home_b).as_posix()
+            cfg = {"sensitivePathPatterns": ["~/.vault_guard/", ".env", "C:/secure/secrets.txt"]}
+            with mock.patch.dict(os.environ, {"HOME": home_a, "USERPROFILE": home_a}):
+                self.assertTrue(guards.is_sensitive_path(f"{home_a_posix}/.vault_guard/key", cfg))
+                uri_prefix = "file:///" if not home_a_posix.startswith("/") else "file://"
+                self.assertTrue(guards.is_sensitive_path(f"{uri_prefix}{home_a_posix}/.vault_guard/key", cfg))
+                self.assertTrue(guards.is_sensitive_path("/repo/%2eenv", cfg))
+                self.assertTrue(guards.is_sensitive_path("/repo/.env.bak", cfg))
+                self.assertTrue(guards.is_sensitive_path(r"C:\secure\secrets.txt", cfg))
+                self.assertFalse(guards.is_sensitive_path(f"{home_b_posix}/other/file.txt", cfg))
+
+            # 切换 HOME/USERPROFILE 后绝不命中旧家目录缓存
+            cfg_root = {"sensitivePathPatterns": ["~/vault_unique_cfg.ini"]}
+            with mock.patch.dict(os.environ, {"HOME": home_a, "USERPROFILE": home_a}):
+                self.assertEqual(
+                    guards._expand_pattern_cached("~/vault_unique_cfg.ini"),
+                    f"{home_a_posix}/vault_unique_cfg.ini",
+                )
+            with mock.patch.dict(os.environ, {"HOME": home_b, "USERPROFILE": home_b}):
+                self.assertEqual(
+                    guards._expand_pattern_cached("~/vault_unique_cfg.ini"),
+                    f"{home_b_posix}/vault_unique_cfg.ini",
+                )
+                self.assertTrue(guards.is_sensitive_path(f"{home_b_posix}/vault_unique_cfg.ini", cfg_root))
+
 
 if __name__ == "__main__":
     unittest.main()

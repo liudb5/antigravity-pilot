@@ -19,6 +19,8 @@ import os
 import re
 import stat
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -148,9 +150,71 @@ _PYTEST_CASE_RE = re.compile(r"^(\S+::test_\S+)\s+(PASSED|FAILED|SKIPPED|ERROR|X
 _PYTEST_SUMMARY_RE = re.compile(r"\b(\d+)\s+(passed|failed|skipped|error|errors)\b")
 
 
+_BUILD_IDENTITY_CACHE_LOCK = threading.Lock()
+_BUILD_IDENTITY_CACHE: dict[str, dict[str, Any]] = {}
+_BUILD_IDENTITY_CACHE_MAX = 16
+# Racy-Git 保护窗（2 秒）：仅当全部文件 mtime 严格早于计算起点 2 秒时才允许命中 stat 缓存，
+# 防止同毫秒等长覆写（如单测连续写入 "v1" -> "v2"）在粗粒度文件系统时间戳下命中陈旧摘要。
+_BUILD_IDENTITY_RACY_NS = 2_000_000_000
+
+
 def compute_build_identity(plugin_root: Path | None = None) -> dict[str, Any]:
     """计算插件运行时产物的确定性构建身份，确保相同版本号 1.4.1 的不同构建可区分。"""
     root = plugin_root if isinstance(plugin_root, Path) else Path(__file__).resolve().parent.parent
+    start_ns = time.time_ns()
+
+    files: dict[str, tuple[Path, os.stat_result]] = {}
+    for rel in _BUILD_FIXED_FILES:
+        p = root / rel
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            files[rel] = (p, st)
+    for pattern in _BUILD_GLOBS:
+        for p in sorted(root.glob(pattern)):
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                rel = p.relative_to(root).as_posix()
+                files[rel] = (p, st)
+
+    sorted_rels = sorted(files)
+    # 仅对含常规 plugin.json 且非空的插件目录启用 stat 校验缓存；异常或符号链接 plugin.json 始终实读
+    can_cache = bool(sorted_rels) and ("plugin.json" in files)
+    cache_key = ""
+    sig: tuple[tuple[str, int, int, int, int, int], ...] = ()
+    max_mtime_ns = 0
+    if can_cache:
+        sig = tuple(
+            (
+                rel,
+                files[rel][1].st_ino,
+                files[rel][1].st_mode,
+                files[rel][1].st_size,
+                files[rel][1].st_mtime_ns,
+                files[rel][1].st_ctime_ns,
+            )
+            for rel in sorted_rels
+        )
+        max_mtime_ns = max(files[rel][1].st_mtime_ns for rel in sorted_rels)
+        try:
+            cache_key = str(root.resolve())
+        except OSError:
+            cache_key = str(root)
+        with _BUILD_IDENTITY_CACHE_LOCK:
+            cached = _BUILD_IDENTITY_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached["sig"] == sig
+            and max_mtime_ns <= cached["computedAtNs"] - _BUILD_IDENTITY_RACY_NS
+            and max_mtime_ns <= start_ns - _BUILD_IDENTITY_RACY_NS
+        ):
+            return dict(cached["result"])
+
     version = "0.0.0"
     try:
         pj = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
@@ -159,32 +223,34 @@ def compute_build_identity(plugin_root: Path | None = None) -> dict[str, Any]:
     except (OSError, ValueError):
         pass
 
-    files: dict[str, Path] = {}
-    for rel in _BUILD_FIXED_FILES:
-        p = root / rel
-        if p.is_file() and not p.is_symlink():
-            files[rel] = p
-    for pattern in _BUILD_GLOBS:
-        for p in sorted(root.glob(pattern)):
-            if p.is_file() and not p.is_symlink():
-                rel = p.relative_to(root).as_posix()
-                files[rel] = p
-
     hasher = hashlib.sha256()
     hasher.update(f"AGY_BUILD_V1\0{version}\0".encode("utf-8"))
-    for rel in sorted(files):
+    for rel in sorted_rels:
         try:
-            data = files[rel].read_bytes()
+            data = files[rel][0].read_bytes()
         except OSError:
+            if cache_key:
+                with _BUILD_IDENTITY_CACHE_LOCK:
+                    _BUILD_IDENTITY_CACHE.pop(cache_key, None)
             return {"version": version, "buildDigest": "", "fileCount": 0}
         hasher.update(f"{rel}\0{len(data)}\0".encode("utf-8"))
         hasher.update(hashlib.sha256(data).hexdigest().encode("ascii"))
         hasher.update(b"\n")
-    return {
+    result = {
         "version": version,
         "buildDigest": hasher.hexdigest(),
-        "fileCount": len(files),
+        "fileCount": len(sorted_rels),
     }
+    if can_cache and result["buildDigest"]:
+        with _BUILD_IDENTITY_CACHE_LOCK:
+            if len(_BUILD_IDENTITY_CACHE) >= _BUILD_IDENTITY_CACHE_MAX and cache_key not in _BUILD_IDENTITY_CACHE:
+                _BUILD_IDENTITY_CACHE.pop(next(iter(_BUILD_IDENTITY_CACHE)))
+            _BUILD_IDENTITY_CACHE[cache_key] = {
+                "sig": sig,
+                "computedAtNs": start_ns,
+                "result": dict(result),
+            }
+    return result
 
 
 def compute_env_identity() -> dict[str, str]:

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -102,6 +104,84 @@ class FullEvidenceTests(unittest.TestCase):
                     before = er.compute_build_identity(root)
                     f.write_text("v2")
                     self.assertNotEqual(before["buildDigest"], er.compute_build_identity(root)["buildDigest"])
+
+    def test_build_identity_racy_safe_cache_hit_invalidation_and_error_isolation(self):
+        """超过 2 秒保护窗的老文件应命中缓存零重读；增删/改写/符号链接/竞态窗内等长覆写/读取异常均须失效。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pj = root / "plugin.json"
+            eng = root / "hooks" / "engine.py"
+            sk = root / "skills" / "demo" / "SKILL.md"
+            for p, content in (
+                (pj, '{"version":"1.5.2"}'),
+                (eng, "X = 1\n"),
+                (sk, "# skill\n"),
+            ):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            # 将文件 mtime 回拨 10 秒，使其处于 Racy-Git 安全窗之外
+            old_ts = time.time() - 10.0
+            for p in (pj, eng, sk):
+                os.utime(p, (old_ts, old_ts))
+
+            first = er.compute_build_identity(root)
+            self.assertEqual(first["version"], "1.5.2")
+            self.assertEqual(first["fileCount"], 3)
+            self.assertTrue(first["buildDigest"])
+
+            # 二次调用必须命中缓存，严禁再次 read_bytes 读盘；且修改返回 dict 不污染缓存
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("应命中 stat 缓存，不得重读磁盘")):
+                second = er.compute_build_identity(root)
+            self.assertEqual(second, first)
+            second["buildDigest"] = "tampered"
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("缓存副本不得被外部改写")):
+                third = er.compute_build_identity(root)
+            self.assertEqual(third["buildDigest"], first["buildDigest"])
+
+            # 新增文件立即失效重算
+            extra = root / "core" / "extra.py"
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text("A = 1\n", encoding="utf-8")
+            after_add = er.compute_build_identity(root)
+            self.assertEqual(after_add["fileCount"], 4)
+            self.assertNotEqual(after_add["buildDigest"], first["buildDigest"])
+
+            # 2 秒保护窗内同长度连续覆写绝不命中陈旧缓存
+            extra.write_text("A = 2\n", encoding="utf-8")
+            after_racy = er.compute_build_identity(root)
+            self.assertNotEqual(after_racy["buildDigest"], after_add["buildDigest"])
+
+            # 删除文件立即失效重算并恢复原摘要
+            extra.unlink()
+            after_del = er.compute_build_identity(root)
+            self.assertEqual(after_del["buildDigest"], first["buildDigest"])
+
+            # 替换为符号链接时排除符号链接并立即失效
+            if os.name != "nt":
+                real_copy = root / "outside_skill.md"
+                sk.rename(real_copy)
+                try:
+                    sk.symlink_to(real_copy)
+                except OSError:
+                    real_copy.rename(sk)
+                else:
+                    after_symlink = er.compute_build_identity(root)
+                    self.assertEqual(after_symlink["fileCount"], 2)
+                    self.assertNotEqual(after_symlink["buildDigest"], first["buildDigest"])
+                    sk.unlink()
+                    real_copy.rename(sk)
+                    os.utime(sk, (old_ts, old_ts))
+
+            # 读取抛 OSError 时返回空摘要并清理旧缓存，后续恢复后正常重算
+            with mock.patch.object(Path, "read_bytes", side_effect=OSError("io fail")):
+                eng.write_text("X = 2\n", encoding="utf-8")
+                failed = er.compute_build_identity(root)
+            self.assertEqual(failed["buildDigest"], "")
+            self.assertEqual(failed["fileCount"], 0)
+            recovered = er.compute_build_identity(root)
+            self.assertTrue(recovered["buildDigest"])
+            self.assertNotEqual(recovered["buildDigest"], first["buildDigest"])
 
     def test_handoff_body_includes_actual_receipt_state(self):
         with tempfile.TemporaryDirectory() as tmp:

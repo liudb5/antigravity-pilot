@@ -180,12 +180,15 @@ def _expand_norm(path_str: str) -> str:
     cleaned = path_str.strip()
     if not cleaned:
         return ""
-    uri_match = re.match(r"^file://(?:localhost)?(/.*)$", cleaned, re.IGNORECASE)
-    if uri_match:
-        cleaned = uri_match.group(1)
-        if re.match(r"^/[a-zA-Z]:[/\\]", cleaned):
-            cleaned = cleaned[1:]
-    cleaned = _decode_percent_escapes(cleaned).replace("\\", "/")
+    if "://" in cleaned:
+        uri_match = re.match(r"^file://(?:localhost)?(/.*)$", cleaned, re.IGNORECASE)
+        if uri_match:
+            cleaned = uri_match.group(1)
+            if re.match(r"^/[a-zA-Z]:[/\\]", cleaned):
+                cleaned = cleaned[1:]
+    if "%" in cleaned:
+        cleaned = _decode_percent_escapes(cleaned)
+    cleaned = cleaned.replace("\\", "/")
     if not cleaned:
         return ""
     if cleaned.startswith("~/") or cleaned == "~":
@@ -287,6 +290,34 @@ def _is_broad_keyword_pattern(pat: str) -> bool:
     return len(pat_s) > 2 and pat_s.startswith("*") and pat_s.endswith("*") and "/" not in pat_s and "." not in pat_s
 
 
+_ABS_PAT_RE = re.compile(r"^(?:[A-Za-z]:)?/")
+_EXPANDED_PATTERN_CACHE: dict[tuple[str, str, str, str, str], str] = {}
+_EXPANDED_PATTERN_CACHE_MAX = 256
+
+
+def _expand_pattern_cached(pat: str) -> str:
+    """按当前家目录环境变量组合键缓存敏感模式路径展开，避免热点重复 expanduser 与 normpath。"""
+    if pat.startswith("~/"):
+        env = os.environ
+        key = (
+            pat,
+            env.get("HOME", ""),
+            env.get("USERPROFILE", ""),
+            env.get("HOMEDRIVE", ""),
+            env.get("HOMEPATH", ""),
+        )
+    else:
+        key = (pat, "", "", "", "")
+    cached = _EXPANDED_PATTERN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    expanded = _expand_norm(pat)
+    if len(_EXPANDED_PATTERN_CACHE) >= _EXPANDED_PATTERN_CACHE_MAX:
+        _EXPANDED_PATTERN_CACHE.clear()
+    _EXPANDED_PATTERN_CACHE[key] = expanded
+    return expanded
+
+
 def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
     """判断规范化路径是否命中单一模式（支持 ~/ 前缀、绝对路径、目录片段与通配符）。"""
     pat = pattern.strip().replace("\\", "/")
@@ -294,7 +325,7 @@ def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
         return False
 
     if pat.startswith("~/"):
-        expanded_pat = _expand_norm(pat)
+        expanded_pat = _expand_pattern_cached(pat)
         if expanded_pat.endswith("/"):
             if (path_norm + "/").startswith(expanded_pat) or f"/{pat[2:]}" in f"{path_norm}/":
                 return True
@@ -306,8 +337,8 @@ def _match_pattern(path_norm: str, basename: str, pattern: str) -> bool:
         return False
 
     # 工作区会将白名单展开为绝对路径，Windows 盘符路径也必须按完整路径匹配。
-    if re.match(r"^(?:[A-Za-z]:)?/", pat) and "*" not in pat and "?" not in pat:
-        expanded_pat = _expand_norm(pat)
+    if "/" in pat and "*" not in pat and "?" not in pat and _ABS_PAT_RE.match(pat):
+        expanded_pat = _expand_pattern_cached(pat)
         if expanded_pat.endswith("/"):
             return (path_norm + "/").lower().startswith(expanded_pat.lower())
         return path_norm.rstrip("/").lower() == expanded_pat.rstrip("/").lower()
